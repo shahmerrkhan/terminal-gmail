@@ -6,6 +6,7 @@
 //! and never the names of the user's own labels. Nothing here downloads a
 //! message body, so nothing is marked as read.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::pin::pin;
 
@@ -31,8 +32,20 @@ const MARKERS: [&str; 7] = [
     "\\Important",
 ];
 
+/// System label names that may be printed. Anything else is only counted, so a
+/// user's own label name can never reach the screen.
+const SYSTEM_LABELS: [&str; 7] = [
+    "Inbox",
+    "Sent",
+    "Draft",
+    "Important",
+    "Starred",
+    "Trash",
+    "Spam",
+];
+
 /// Why a diagnose run stopped. No server text and no mail content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiagnoseError {
     /// The connection broke.
     Connection,
@@ -48,6 +61,9 @@ pub enum DiagnoseError {
     NotConfirmed,
     /// The inbox has no message to test with. Nothing was changed.
     InboxEmpty,
+    /// The inbox count says there are messages, but the search for the newest
+    /// one found none. Nothing was changed. The clues show what Gmail sent.
+    InboxMessageNotFound(Box<Clues>),
     /// The test removed the Inbox label and could not put it back.
     RestoreFailed { message_id: Option<u64> },
 }
@@ -74,6 +90,13 @@ impl fmt::Display for DiagnoseError {
             Self::InboxEmpty => f.write_str(
                 "The inbox is empty, so there is no message to test with. Nothing was changed.",
             ),
+            Self::InboxMessageNotFound(clues) => {
+                f.write_str(
+                    "The inbox has messages, but the search for the newest one found nothing. \
+                     Nothing was changed.\n",
+                )?;
+                clues.fmt(f)
+            }
             Self::RestoreFailed { message_id } => {
                 write!(
                     f,
@@ -119,6 +142,9 @@ pub struct Folder {
 pub struct Report {
     pub features: Vec<(&'static str, bool)>,
     pub folders: Vec<Folder>,
+    /// The raw folder attribute tokens from LIST, with how often each came.
+    /// Kept for the clues; not part of the normal output.
+    pub list_tokens: Vec<(String, usize)>,
     /// How many folders are the user's own labels. Their names are not kept.
     pub user_labels: usize,
 }
@@ -182,6 +208,13 @@ pub async fn read_only<S: Secure>(session: &mut Session<S>) -> Result<Report, Di
         }
     }
 
+    let mut tokens: BTreeMap<String, usize> = BTreeMap::new();
+    for name in &names {
+        for attribute in name.attributes() {
+            *tokens.entry(attribute_token(attribute)).or_default() += 1;
+        }
+    }
+
     let mut folders = Vec::new();
     let mut user_labels = 0;
     for name in &names {
@@ -213,8 +246,184 @@ pub async fn read_only<S: Secure>(session: &mut Session<S>) -> Result<Report, Di
     Ok(Report {
         features,
         folders,
+        list_tokens: tokens.into_iter().collect(),
         user_labels,
     })
+}
+
+/// A folder attribute as Gmail sent it. Attributes are server flags, not user
+/// text, but anything that does not look like a flag is hidden anyway.
+fn attribute_token(attribute: &NameAttribute<'_>) -> String {
+    let known = match attribute {
+        NameAttribute::NoInferiors => "\\Noinferiors",
+        NameAttribute::NoSelect => "\\Noselect",
+        NameAttribute::Marked => "\\Marked",
+        NameAttribute::Unmarked => "\\Unmarked",
+        NameAttribute::All => "\\All",
+        NameAttribute::Archive => "\\Archive",
+        NameAttribute::Drafts => "\\Drafts",
+        NameAttribute::Flagged => "\\Flagged",
+        NameAttribute::Junk => "\\Junk",
+        NameAttribute::Sent => "\\Sent",
+        NameAttribute::Trash => "\\Trash",
+        NameAttribute::Extension(text) => {
+            let flag = text.starts_with('\\')
+                && text.len() <= 24
+                && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '\\');
+            return if flag {
+                text.to_string()
+            } else {
+                "(other)".to_string()
+            };
+        }
+        _ => "(other)",
+    };
+    known.to_string()
+}
+
+/// What the "newest inbox message not found" stop shows: counts and system
+/// label tokens only. Never a user label name, a subject, a sender or a body.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Clues {
+    /// Message count of INBOX, from STATUS.
+    pub inbox_count: Option<u32>,
+    /// Message count of All Mail, from STATUS.
+    pub all_mail_count: Option<u32>,
+    /// How many messages the Inbox label search returned.
+    pub search_hits: usize,
+    /// False when the labels of All Mail could not be read.
+    pub labels_read: bool,
+    pub messages_read: usize,
+    pub messages_without_labels: usize,
+    /// System label tokens as the library gave them, escaped, with counts.
+    pub system_tokens: Vec<(String, usize)>,
+    /// Tokens that start with a backslash but are not on the system list.
+    pub other_backslash_tokens: usize,
+    /// Labels that are not system labels. Their names are never kept.
+    pub other_labels: usize,
+    /// The raw folder attribute tokens from LIST.
+    pub list_tokens: Vec<(String, usize)>,
+}
+
+enum LabelClass {
+    /// A system label, already escaped for printing.
+    System(String),
+    OtherBackslash,
+    Other,
+}
+
+/// Sorts a label into system, other backslash token, or user label. Only the
+/// first kind ever keeps any text.
+fn classify_label(label: &str) -> LabelClass {
+    let stem = label.trim_matches(['"', '\\']);
+    let prefix = &label[..label.len() - label.trim_start_matches(['"', '\\']).len()];
+    let system = SYSTEM_LABELS.iter().any(|s| s.eq_ignore_ascii_case(stem));
+    if system && prefix.contains('\\') {
+        LabelClass::System(format!("{label:?}"))
+    } else if label.starts_with('\\') {
+        LabelClass::OtherBackslash
+    } else {
+        LabelClass::Other
+    }
+}
+
+/// Reads the labels of every message in the selected All Mail (at most
+/// [`MAX_WRITE_MESSAGES`], checked before) and counts them. Asks for labels
+/// only, so nothing is marked read. Failing here is not fatal: the clues then
+/// say the labels could not be read.
+async fn gather_clues<S: Secure>(
+    session: &mut Session<S>,
+    report: &Report,
+    search_hits: usize,
+) -> Clues {
+    let mut clues = Clues {
+        inbox_count: report.folder("INBOX").map(|f| f.messages),
+        all_mail_count: report.folder("\\All").map(|f| f.messages),
+        search_hits,
+        list_tokens: report.list_tokens.clone(),
+        labels_read: true,
+        ..Clues::default()
+    };
+    let mut system: BTreeMap<String, usize> = BTreeMap::new();
+    match session.uid_fetch("1:*", "(X-GM-LABELS)").await {
+        Err(_) => clues.labels_read = false,
+        Ok(mut stream) => {
+            while let Some(item) = stream.next().await {
+                let Ok(fetch) = item else {
+                    clues.labels_read = false;
+                    break;
+                };
+                clues.messages_read += 1;
+                let labels = fetch.gmail_labels().map_or(&[][..], |l| l.as_slice());
+                if labels.is_empty() {
+                    clues.messages_without_labels += 1;
+                }
+                for label in labels {
+                    match classify_label(label) {
+                        LabelClass::System(token) => *system.entry(token).or_default() += 1,
+                        LabelClass::OtherBackslash => clues.other_backslash_tokens += 1,
+                        LabelClass::Other => clues.other_labels += 1,
+                    }
+                }
+            }
+        }
+    }
+    clues.system_tokens = system.into_iter().collect();
+    log::warn!(
+        "diagnose: inbox search found nothing (inbox={:?} all={:?} read={})",
+        clues.inbox_count,
+        clues.all_mail_count,
+        clues.messages_read
+    );
+    clues
+}
+
+impl fmt::Display for Clues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let show = |v: Option<u32>| v.map_or("unknown".to_string(), |n| n.to_string());
+        writeln!(
+            f,
+            "Clues (counts and system label tokens only, never label names or mail):"
+        )?;
+        writeln!(f, "  INBOX messages (STATUS): {}", show(self.inbox_count))?;
+        writeln!(
+            f,
+            "  All Mail messages (STATUS): {}",
+            show(self.all_mail_count)
+        )?;
+        writeln!(f, "  Inbox label search hits: {}", self.search_hits)?;
+        if self.labels_read {
+            writeln!(
+                f,
+                "  All Mail messages read: {} (without any label: {})",
+                self.messages_read, self.messages_without_labels
+            )?;
+        } else {
+            writeln!(
+                f,
+                "  Labels of All Mail could not be read (messages seen before the stop: {})",
+                self.messages_read
+            )?;
+        }
+        writeln!(f, "  System label tokens, escaped as Rust prints them:")?;
+        if self.system_tokens.is_empty() {
+            writeln!(f, "    none")?;
+        }
+        for (token, count) in &self.system_tokens {
+            writeln!(f, "    {token} x{count}")?;
+        }
+        writeln!(
+            f,
+            "  Other tokens starting with a backslash: {}",
+            self.other_backslash_tokens
+        )?;
+        writeln!(f, "  Other labels (names not shown): {}", self.other_labels)?;
+        writeln!(f, "  LIST attribute tokens:")?;
+        for (token, count) in &self.list_tokens {
+            writeln!(f, "    {token} x{count}")?;
+        }
+        Ok(())
+    }
 }
 
 fn marker_of(name: &Name) -> Option<String> {
@@ -390,13 +599,14 @@ pub async fn write_test<S: Secure>(
     }
 
     let before_box = mailbox_modseq(session, all_mail).await?;
-    let uid = session
+    let hits = session
         .uid_search("X-GM-LABELS \\Inbox")
         .await
-        .map_err(convert)?
-        .into_iter()
-        .max()
-        .ok_or(DiagnoseError::InboxEmpty)?;
+        .map_err(convert)?;
+    let Some(uid) = hits.iter().copied().max() else {
+        let clues = gather_clues(session, report, hits.len()).await;
+        return Err(DiagnoseError::InboxMessageNotFound(Box::new(clues)));
+    };
     let before = message_state(session, uid).await?;
     let message_id = before.message_id;
 
@@ -435,4 +645,46 @@ async fn observe<S: Secure>(
 /// doubled backslash. Compare without any backslashes so both forms match.
 fn is_inbox_label(label: &str) -> bool {
     label.trim_start_matches('\\').eq_ignore_ascii_case("Inbox")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn system(label: &str) -> Option<String> {
+        match classify_label(label) {
+            LabelClass::System(token) => Some(token),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn system_labels_keep_their_escaped_form() {
+        assert_eq!(system("\\Inbox").as_deref(), Some("\"\\\\Inbox\""));
+        assert_eq!(system("\\\\Inbox").as_deref(), Some("\"\\\\\\\\Inbox\""));
+        assert!(system("\"\\Inbox\"").is_some());
+        assert!(system("\\sent").is_some());
+    }
+
+    #[test]
+    fn other_labels_are_only_counted() {
+        assert!(matches!(
+            classify_label("Secret Project"),
+            LabelClass::Other
+        ));
+        // A plain label that happens to be named like a system label.
+        assert!(matches!(classify_label("Inbox"), LabelClass::Other));
+        assert!(matches!(
+            classify_label("\\Secret"),
+            LabelClass::OtherBackslash
+        ));
+    }
+
+    #[test]
+    fn odd_attribute_text_is_hidden() {
+        let odd = NameAttribute::Extension("Secret Project".into());
+        assert_eq!(attribute_token(&odd), "(other)");
+        let flag = NameAttribute::Extension("\\HasNoChildren".into());
+        assert_eq!(attribute_token(&flag), "\\HasNoChildren");
+    }
 }

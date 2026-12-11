@@ -13,3 +13,4 @@
 - Gmail's daily download cap is real: don't re-download what is stored.
 - `vendor/async-imap` is a patched copy (adds `gmail_thr_id`). Nothing goes upstream without the owner's OK.
 - Build output goes outside the project folder (`CARGO_TARGET_DIR`).
+- A fake is trusted only after its replies are checked against real Gmail output (shapes only, never mail content).
