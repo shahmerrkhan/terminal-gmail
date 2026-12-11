@@ -1,7 +1,9 @@
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use terminal_gmail::imap::connect::{connect_gmail, logout};
+use terminal_gmail::diagnose;
+use terminal_gmail::imap::connect::{Secure, connect_gmail, logout};
 use terminal_gmail::secrets::{self, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring};
 use terminal_gmail::store::Store;
 use terminal_gmail::{logging, ui::setup};
@@ -14,6 +16,11 @@ const HELP: &str = "\
 terminal-gmail - Gmail in your terminal
 
 Usage: terminal-gmail [OPTION]
+       terminal-gmail diagnose [--write]
+
+Commands:
+  diagnose           Check what Gmail supports. Prints no mail content.
+  diagnose --write   Also test label removal. Use a throwaway account only.
 
 Options:
   -V, --version  Print the version
@@ -27,7 +34,9 @@ fn main() -> ExitCode {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        [] => run(),
+        [] => run(Command::App),
+        ["diagnose"] => run(Command::Diagnose { write: false }),
+        ["diagnose", "--write"] => run(Command::Diagnose { write: true }),
         ["-V" | "--version"] => {
             println!("terminal-gmail {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -56,7 +65,13 @@ enum KeyMode {
     Passphrase,
 }
 
-fn run() -> ExitCode {
+#[derive(Clone, Copy)]
+enum Command {
+    App,
+    Diagnose { write: bool },
+}
+
+fn run(command: Command) -> ExitCode {
     let Some(dir) = data_dir() else {
         eprintln!("No home folder found.");
         return ExitCode::FAILURE;
@@ -66,7 +81,11 @@ fn run() -> ExitCode {
         eprintln!("Warning: no log file: {error}");
     }
     log::info!("started, version {}", env!("CARGO_PKG_VERSION"));
-    match start(&dir) {
+    let result = match command {
+        Command::App => start(&dir),
+        Command::Diagnose { write } => run_diagnose(&dir, write),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
@@ -75,16 +94,13 @@ fn run() -> ExitCode {
     }
 }
 
-fn start(dir: &Path) -> Result<(), String> {
+/// The opened database, how its key is kept, and the saved login if any.
+type Account = (Store, KeyMode, Option<(String, AppPassword)>);
+
+fn open_account(dir: &Path) -> Result<Account, String> {
     let db_path = dir.join("mail.db");
     let (key, mode) = open_key(!db_path.exists())?;
     let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("Could not start: {e}"))?;
-
     let saved = match (
         store.first_account_email().map_err(|e| e.to_string())?,
         load_password(mode, &store)?,
@@ -92,6 +108,19 @@ fn start(dir: &Path) -> Result<(), String> {
         (Some(address), Some(password)) => Some((address, password)),
         _ => None,
     };
+    Ok((store, mode, saved))
+}
+
+fn new_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Could not start: {e}"))
+}
+
+fn start(dir: &Path) -> Result<(), String> {
+    let (store, mode, saved) = open_account(dir)?;
+    let runtime = new_runtime()?;
 
     let mut next = saved;
     if next.is_none() {
@@ -186,4 +215,53 @@ fn save_password(mode: KeyMode, store: &Store, password: &AppPassword) -> Result
             .set_app_password(password.to_storage_string())
             .map_err(|e| e.to_string()),
     }
+}
+
+/// `diagnose`: uses the saved login, never asks for a new one.
+fn run_diagnose(dir: &Path, write: bool) -> Result<(), String> {
+    if write && !std::io::stdin().is_terminal() {
+        return Err("--write needs a terminal, so you can confirm it by typing.".into());
+    }
+    let (_store, _mode, saved) = open_account(dir)?;
+    let Some((address, password)) = saved else {
+        return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
+    };
+    let runtime = new_runtime()?;
+    runtime.block_on(async {
+        println!("Logging in...");
+        let mut session = connect_gmail(&address, &password)
+            .await
+            .map_err(|e| e.to_string())?;
+        let result = diagnose_checks(&mut session, &address, write).await;
+        logout(&mut session).await;
+        result
+    })
+}
+
+async fn diagnose_checks<S: Secure>(
+    session: &mut async_imap::Session<S>,
+    address: &str,
+    write: bool,
+) -> Result<(), String> {
+    let report = diagnose::read_only(session)
+        .await
+        .map_err(|e| e.to_string())?;
+    print!("{}", report.render());
+    if !write {
+        return Ok(());
+    }
+    // Refuse a big mailbox before asking the user to type anything.
+    diagnose::check_size(&report).map_err(|e| e.to_string())?;
+    println!(
+        "\nThis removes the Inbox label from your newest inbox message and puts it back.\n\
+         Only do this on a throwaway test account."
+    );
+    let typed = setup::read_line("Type the account address to continue: ")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Cancelled. Nothing was changed.".to_string())?;
+    let written = diagnose::write_test(session, &report, address, &typed)
+        .await
+        .map_err(|e| e.to_string())?;
+    print!("{}", written.render());
+    Ok(())
 }

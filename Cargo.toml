@@ -11,6 +11,7 @@ publish = false
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio", "compress"] }
 crossterm = "0.29.0"
 directories = "6"
+futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4.4"
 keyring = "4.2.0"
 log = { version = "0.4", features = ["std"] }
