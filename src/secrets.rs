@@ -9,6 +9,7 @@ use std::fmt;
 
 const SERVICE: &str = "terminal-gmail";
 const DB_KEY_USER: &str = "database-key";
+const APP_PASSWORD_USER: &str = "app-password";
 const KEY_BYTES: usize = 32;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub enum SecretsError {
     BadPassphrase,
     /// The system could not provide random numbers.
     NoRandomness,
+    /// The app password is empty once spaces and control characters are removed.
+    EmptyAppPassword,
 }
 
 impl fmt::Display for SecretsError {
@@ -33,6 +36,7 @@ impl fmt::Display for SecretsError {
             Self::StoredKeyInvalid => "the keyring holds an invalid database key",
             Self::BadPassphrase => "the passphrase must not be empty or contain NUL",
             Self::NoRandomness => "the system could not provide random numbers",
+            Self::EmptyAppPassword => "the app password is empty",
         })
     }
 }
@@ -59,6 +63,41 @@ impl DbKey {
 impl fmt::Debug for DbKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("DbKey(..)")
+    }
+}
+
+/// The Gmail app password. It has no `Display`, and `Debug` hides it, so it
+/// cannot end up in a log or an error message by accident.
+pub struct AppPassword(String);
+
+impl AppPassword {
+    /// From what the user typed. Google shows the code in groups with spaces,
+    /// so every whitespace and control character is removed.
+    pub fn from_typed(text: &str) -> Result<Self, SecretsError> {
+        let cleaned: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && !c.is_control())
+            .collect();
+        if cleaned.is_empty() {
+            return Err(SecretsError::EmptyAppPassword);
+        }
+        Ok(Self(cleaned))
+    }
+
+    /// For the one place that sends it to Gmail.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// For storing. Never log the result.
+    pub fn to_storage_string(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AppPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AppPassword(..)")
     }
 }
 
@@ -106,6 +145,14 @@ pub struct SystemKeyring {
 impl SystemKeyring {
     pub fn database_key() -> Self {
         Self { user: DB_KEY_USER }
+    }
+
+    /// The slot for the Gmail app password, next to the database key. Used only
+    /// in keyring mode; without a keyring it lives in the encrypted database.
+    pub fn app_password() -> Self {
+        Self {
+            user: APP_PASSWORD_USER,
+        }
     }
 
     fn entry(&self) -> Result<keyring::Entry, SecretsError> {
@@ -244,6 +291,22 @@ mod tests {
             key_from_passphrase("a\0b").unwrap_err(),
             SecretsError::BadPassphrase
         );
+    }
+
+    #[test]
+    fn secrets_app_password_drops_spaces_and_control_characters() {
+        let password = AppPassword::from_typed(" abcd efgh\tijkl\u{7}mnop\n").unwrap();
+        assert_eq!(password.expose(), "abcdefghijklmnop");
+        assert_eq!(
+            AppPassword::from_typed(" \t\n").unwrap_err(),
+            SecretsError::EmptyAppPassword
+        );
+    }
+
+    #[test]
+    fn secrets_app_password_is_never_printed() {
+        let password = AppPassword::from_typed("hunter2hunter2").unwrap();
+        assert!(!format!("{password:?}").contains("hunter2"));
     }
 
     #[test]

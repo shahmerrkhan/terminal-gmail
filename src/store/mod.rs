@@ -93,6 +93,31 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// The id of the account with this address, made if it is not there yet.
+    pub fn ensure_account(&self, email: &str) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO accounts (email) VALUES (?1) ON CONFLICT (email) DO NOTHING",
+            [email],
+        )?;
+        Ok(self
+            .conn
+            .query_row("SELECT id FROM accounts WHERE email = ?1", [email], |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// The address of the first account, if one has been set up.
+    pub fn first_account_email(&self) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT email FROM accounts ORDER BY id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Adds or updates one message. Mail text is untrusted, so control
     /// characters are removed from the subject.
     pub fn put_message(
@@ -313,6 +338,22 @@ mod tests {
         store.set_app_password("first").unwrap();
         store.set_app_password("second").unwrap();
         assert_eq!(store.app_password().unwrap().as_deref(), Some("second"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_ensure_account_is_idempotent() {
+        let dir = temp_dir("account");
+        let store = Store::open(&dir.join("mail.db"), &key("k")).unwrap();
+        assert_eq!(store.first_account_email().unwrap(), None);
+        let first = store.ensure_account("a@example.test").unwrap();
+        let again = store.ensure_account("a@example.test").unwrap();
+        assert_eq!(first, again);
+        assert_eq!(
+            store.first_account_email().unwrap().as_deref(),
+            Some("a@example.test")
+        );
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
