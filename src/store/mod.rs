@@ -4,6 +4,7 @@
 //! the file is left exactly as it was. Never log what is stored here: only
 //! errors, counts and internal ID numbers.
 
+pub mod messages;
 pub mod schema;
 
 use std::fmt;
@@ -13,9 +14,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use crate::secrets::DbKey;
-
-const APP_PASSWORD_NAME: &str = "app_password";
+use crate::secrets::{AccountKey, DbKey};
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -26,6 +25,9 @@ pub enum StoreError {
         found: u32,
         known: u32,
     },
+    /// A Gmail ID is too big for the database's signed 64-bit column. Nothing
+    /// is stored for it.
+    IdTooBig,
     Io(io::Error),
     Sqlite(rusqlite::Error),
 }
@@ -38,6 +40,7 @@ impl fmt::Display for StoreError {
                 f,
                 "the database is version {found} but this app only knows up to {known}"
             ),
+            Self::IdTooBig => f.write_str("a Gmail ID is too big for the database"),
             Self::Io(error) => write!(f, "database file error: {error}"),
             Self::Sqlite(error) => write!(f, "database error: {error}"),
         }
@@ -123,10 +126,12 @@ impl Store {
     pub fn put_message(
         &self,
         account_id: i64,
-        gm_msgid: i64,
-        gm_thrid: i64,
+        gm_msgid: u64,
+        gm_thrid: u64,
         subject: &str,
     ) -> Result<(), StoreError> {
+        let gm_msgid = messages::gmail_id_to_i64(gm_msgid).map_err(|_| StoreError::IdTooBig)?;
+        let gm_thrid = messages::gmail_id_to_i64(gm_thrid).map_err(|_| StoreError::IdTooBig)?;
         let subject: String = subject.chars().filter(|c| !c.is_control()).collect();
         self.conn.execute(
             "INSERT INTO messages (account_id, gm_msgid, gm_thrid, subject)
@@ -141,8 +146,12 @@ impl Store {
     pub fn message_subject(
         &self,
         account_id: i64,
-        gm_msgid: i64,
+        gm_msgid: u64,
     ) -> Result<Option<String>, StoreError> {
+        // An ID that does not fit was never stored.
+        let Ok(gm_msgid) = messages::gmail_id_to_i64(gm_msgid) else {
+            return Ok(None);
+        };
         Ok(self
             .conn
             .query_row(
@@ -161,22 +170,22 @@ impl Store {
     }
 
     /// Only used when there is no keyring: the app password lives in the
-    /// encrypted database instead.
-    pub fn set_app_password(&self, password: &str) -> Result<(), StoreError> {
+    /// encrypted database instead, one row per account.
+    pub fn set_app_password(&self, account: &AccountKey, password: &str) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO secrets (name, value) VALUES (?1, ?2)
              ON CONFLICT (name) DO UPDATE SET value = ?2",
-            params![APP_PASSWORD_NAME, password],
+            params![account.row_name(), password],
         )?;
         Ok(())
     }
 
-    pub fn app_password(&self) -> Result<Option<String>, StoreError> {
+    pub fn app_password(&self, account: &AccountKey) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn
             .query_row(
                 "SELECT value FROM secrets WHERE name = ?1",
-                [APP_PASSWORD_NAME],
+                [account.row_name()],
                 |row| row.get(0),
             )
             .optional()?)
@@ -226,6 +235,10 @@ mod tests {
 
     fn key(text: &str) -> DbKey {
         key_from_passphrase(text).unwrap()
+    }
+
+    fn account_key(address: &str) -> AccountKey {
+        AccountKey::new(address).unwrap()
     }
 
     #[test]
@@ -283,7 +296,9 @@ mod tests {
         let store = Store::open(&path, &key("right")).unwrap();
         let account = store.add_account("me@example.test").unwrap();
         store.put_message(account, 1, 1, SUBJECT).unwrap();
-        store.set_app_password("test-app-password-0000").unwrap();
+        store
+            .set_app_password(&account_key("me@example.test"), "test-app-password-0000")
+            .unwrap();
 
         // While open, recent writes sit in the -wal file: check it is real.
         let wal_bytes = fs::read(&wal).unwrap();
@@ -334,10 +349,59 @@ mod tests {
     fn store_app_password_round_trips() {
         let dir = temp_dir("password");
         let store = Store::open(&dir.join("mail.db"), &key("k")).unwrap();
-        assert_eq!(store.app_password().unwrap(), None);
-        store.set_app_password("first").unwrap();
-        store.set_app_password("second").unwrap();
-        assert_eq!(store.app_password().unwrap().as_deref(), Some("second"));
+        let me = account_key("me@example.test");
+        assert_eq!(store.app_password(&me).unwrap(), None);
+        store.set_app_password(&me, "first").unwrap();
+        store.set_app_password(&me, "second").unwrap();
+        assert_eq!(store.app_password(&me).unwrap().as_deref(), Some("second"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_app_password_second_account_does_not_overwrite_the_first() {
+        let dir = temp_dir("two-passwords");
+        let store = Store::open(&dir.join("mail.db"), &key("k")).unwrap();
+        let (a, b) = (account_key("a@example.test"), account_key("b@example.test"));
+        store.set_app_password(&a, "password-of-a").unwrap();
+        store.set_app_password(&b, "password-of-b").unwrap();
+        assert_eq!(
+            store.app_password(&a).unwrap().as_deref(),
+            Some("password-of-a")
+        );
+        assert_eq!(
+            store.app_password(&b).unwrap().as_deref(),
+            Some("password-of-b")
+        );
+        // Same address in another case is the same account.
+        assert_eq!(
+            store
+                .app_password(&account_key("A@Example.test"))
+                .unwrap()
+                .as_deref(),
+            Some("password-of-a")
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_id_too_big_for_the_database_is_refused_not_wrapped() {
+        let dir = temp_dir("id-too-big");
+        let store = Store::open(&dir.join("mail.db"), &key("k")).unwrap();
+        let account = store.add_account("me@example.test").unwrap();
+        for big in [u64::MAX, u64::try_from(i64::MAX).unwrap() + 1] {
+            assert!(matches!(
+                store.put_message(account, big, 1, "x"),
+                Err(StoreError::IdTooBig)
+            ));
+            assert!(matches!(
+                store.put_message(account, 1, big, "x"),
+                Err(StoreError::IdTooBig)
+            ));
+        }
+        assert_eq!(store.message_count().unwrap(), 0);
+        assert_eq!(store.message_subject(account, u64::MAX).unwrap(), None);
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
