@@ -3,9 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use terminal_gmail::diagnose;
+use terminal_gmail::imap::ImapError;
 use terminal_gmail::imap::connect::{Secure, connect_gmail, logout};
-use terminal_gmail::secrets::{self, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring};
+use terminal_gmail::secrets::{
+    self, AccountKey, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring,
+};
 use terminal_gmail::store::Store;
+use terminal_gmail::sync::{self, Progress, SyncError};
 use terminal_gmail::{logging, ui::setup};
 
 /// Where the app keeps its files. The variable is for manual tests, so they
@@ -94,19 +98,31 @@ fn run(command: Command) -> ExitCode {
     }
 }
 
+/// A saved login. `fallback` is a second password to try once if Gmail says
+/// the first is wrong: it is only set when the account's own slot and the old
+/// shared slot held different passwords.
+struct SavedLogin {
+    address: String,
+    password: AppPassword,
+    fallback: Option<AppPassword>,
+}
+
 /// The opened database, how its key is kept, and the saved login if any.
-type Account = (Store, KeyMode, Option<(String, AppPassword)>);
+type Account = (Store, KeyMode, Option<SavedLogin>);
 
 fn open_account(dir: &Path) -> Result<Account, String> {
     let db_path = dir.join("mail.db");
     let (key, mode) = open_key(!db_path.exists())?;
     let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
-    let saved = match (
-        store.first_account_email().map_err(|e| e.to_string())?,
-        load_password(mode, &store)?,
-    ) {
-        (Some(address), Some(password)) => Some((address, password)),
-        _ => None,
+    let saved = match store.first_account_email().map_err(|e| e.to_string())? {
+        None => None,
+        Some(address) => {
+            load_password(mode, &store, &address)?.map(|(password, fallback)| SavedLogin {
+                address,
+                password,
+                fallback,
+            })
+        }
     };
     Ok((store, mode, saved))
 }
@@ -127,29 +143,40 @@ fn start(dir: &Path) -> Result<(), String> {
         println!("{}", setup::INTRO);
     }
     loop {
-        let (address, password, from_setup) = match next.take() {
-            Some((address, password)) => (address, password, false),
+        let (address, mut password, mut fallback, from_setup) = match next.take() {
+            Some(login) => (login.address, login.password, login.fallback, false),
             None => match setup::ask_credentials().map_err(|e| e.to_string())? {
-                Some((address, password)) => (address, password, true),
+                Some((address, password)) => (address, password, None, true),
                 None => return Err("Setup cancelled. Nothing was saved.".into()),
             },
         };
         println!("Logging in...");
+        let mut used_fallback = false;
         loop {
             match runtime.block_on(connect_gmail(&address, &password)) {
                 Ok(mut session) => {
-                    runtime.block_on(logout(&mut session));
+                    let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
                     if from_setup {
-                        store.ensure_account(&address).map_err(|e| e.to_string())?;
-                        save_password(mode, &store, &password)?;
+                        save_password(mode, &store, &address, &password)?;
                         println!("Logged in. Your app password is saved.");
                     } else {
                         println!("Logged in.");
+                        if used_fallback {
+                            repair_password_slot(mode, &address);
+                        }
                     }
-                    println!("There is nothing more to show yet.");
-                    return Ok(());
+                    return download_after_login(&runtime, &store, account_id, &mut session);
                 }
                 Err(error) => {
+                    // The account's own slot and the old shared slot held
+                    // different passwords: try the other one once.
+                    if error == ImapError::WrongPassword
+                        && let Some(other) = fallback.take()
+                    {
+                        password = other;
+                        used_fallback = true;
+                        continue;
+                    }
                     println!("{error}");
                     if error.is_temporary() && setup::ask_retry().map_err(|e| e.to_string())? {
                         continue;
@@ -164,8 +191,110 @@ fn start(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// The database key from the keyring, or from a passphrase when there is no
-/// keyring. A locked keyring is an error, never a reason to switch.
+/// The first download, started right after a successful login. It prints
+/// counts only. Ctrl-C stops it: the batch in flight is thrown away and
+/// everything saved before it stays, so the next start continues.
+fn download_after_login<S: Secure>(
+    runtime: &tokio::runtime::Runtime,
+    store: &Store,
+    account_id: i64,
+    session: &mut async_imap::Session<S>,
+) -> Result<(), String> {
+    println!(
+        "Downloading your mail, newest first. Press Ctrl-C to stop; the next start continues."
+    );
+    let on_terminal = std::io::stdout().is_terminal();
+    let mut showed_progress = false;
+    let mut progress = |p: Progress| {
+        showed_progress = true;
+        let line = format!(
+            "Saved {} of {} ({} skipped)",
+            sync::format_count(p.done),
+            sync::format_count(p.total),
+            sync::format_count(p.skipped)
+        );
+        if on_terminal {
+            print!("\r{line}   ");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        } else {
+            println!("{line}");
+        }
+    };
+    let result = runtime.block_on(async {
+        tokio::select! {
+            outcome = sync::initial_sync(session, store, account_id, &mut progress) => Some(outcome),
+            _ = tokio::signal::ctrl_c() => None,
+        }
+    });
+    if on_terminal && showed_progress {
+        println!();
+    }
+    match result {
+        None => {
+            // The session is dropped, not logged out: it was cut in the middle
+            // of a command.
+            let saved = store.account_message_count(account_id).unwrap_or(0);
+            log::info!("sync: stopped by the user, {saved} messages stored");
+            println!(
+                "Stopped. {} messages are saved. Start the app again to continue.",
+                sync::format_count(saved)
+            );
+            Ok(())
+        }
+        Some(Ok(summary)) => {
+            runtime.block_on(logout(session));
+            println!("{}", describe(&summary));
+            Ok(())
+        }
+        Some(Err(error @ SyncError::TooManyMessages { .. })) => {
+            runtime.block_on(logout(session));
+            println!("{error}");
+            Ok(())
+        }
+        Some(Err(error)) => Err(error.to_string()),
+    }
+}
+
+fn describe(summary: &sync::Summary) -> String {
+    let n = sync::format_count;
+    if summary.listed == 0 {
+        return "Your All Mail is empty. Nothing to download.".into();
+    }
+    if summary.saved == 0 && summary.skipped() == 0 && summary.not_returned == 0 {
+        return format!(
+            "Up to date. {} messages are saved.",
+            n(summary.already_stored)
+        );
+    }
+    let mut text = format!("Done: {} saved", n(summary.saved));
+    if summary.already_stored > 0 {
+        text.push_str(&format!(
+            " ({} were already saved)",
+            n(summary.already_stored)
+        ));
+    }
+    if summary.partly_stored > 0 {
+        text.push_str(&format!(
+            ", {} only partly readable",
+            n(summary.partly_stored)
+        ));
+    }
+    text.push('.');
+    if summary.complete() {
+        if summary.skipped() > 0 {
+            text.push_str(&format!(" Complete with {} skipped.", n(summary.skipped())));
+        } else {
+            text.push_str(" Complete.");
+        }
+    } else {
+        text.push_str(&format!(
+            " Not complete: Gmail did not return {} messages. They are tried again at the next start.",
+            n(summary.not_returned)
+        ));
+    }
+    text
+}
+
 fn open_key(first_run: bool) -> Result<(DbKey, KeyMode), String> {
     match secrets::key_from_keyring(&SystemKeyring::database_key()) {
         Ok(key) => Ok((key, KeyMode::Keyring)),
@@ -195,25 +324,66 @@ fn ask_passphrase(confirm: bool) -> Result<String, String> {
     Ok(first)
 }
 
-fn load_password(mode: KeyMode, store: &Store) -> Result<Option<AppPassword>, String> {
-    let stored = match mode {
-        KeyMode::Keyring => SystemKeyring::app_password()
-            .load()
-            .map_err(|e| e.to_string())?,
-        KeyMode::Passphrase => store.app_password().map_err(|e| e.to_string())?,
-    };
+/// The saved password for one account, and a second one to try if the first
+/// is wrong (see [`SavedLogin`]). In keyring mode this first moves the password
+/// from the old shared slot to the account's own slot, if that has not been
+/// done yet. A failed move never blocks the login and never loses the password.
+fn load_password(
+    mode: KeyMode,
+    store: &Store,
+    address: &str,
+) -> Result<Option<(AppPassword, Option<AppPassword>)>, String> {
+    let account = AccountKey::new(address).map_err(|e| e.to_string())?;
     // A stored value that no longer cleans up to anything is treated as missing.
-    Ok(stored.and_then(|text| AppPassword::from_typed(&text).ok()))
+    let clean = |text: Option<String>| text.and_then(|t| AppPassword::from_typed(&t).ok());
+    let (first, second) = match mode {
+        KeyMode::Keyring => {
+            let current = SystemKeyring::app_password(&account);
+            let legacy = SystemKeyring::legacy_app_password();
+            let outcome =
+                secrets::move_legacy_password(&legacy, &current).map_err(|e| e.to_string())?;
+            log::info!("saved password move: {}", outcome.name());
+            secrets::passwords_after_move(&legacy, &current, outcome).map_err(|e| e.to_string())?
+        }
+        KeyMode::Passphrase => (
+            store.app_password(&account).map_err(|e| e.to_string())?,
+            None,
+        ),
+    };
+    Ok(clean(first).map(|password| (password, clean(second))))
 }
 
-fn save_password(mode: KeyMode, store: &Store, password: &AppPassword) -> Result<(), String> {
+fn save_password(
+    mode: KeyMode,
+    store: &Store,
+    address: &str,
+    password: &AppPassword,
+) -> Result<(), String> {
+    let account = AccountKey::new(address).map_err(|e| e.to_string())?;
     match mode {
-        KeyMode::Keyring => SystemKeyring::app_password()
+        KeyMode::Keyring => SystemKeyring::app_password(&account)
             .save(password.to_storage_string())
             .map_err(|e| e.to_string()),
         KeyMode::Passphrase => store
-            .set_app_password(password.to_storage_string())
+            .set_app_password(&account, password.to_storage_string())
             .map_err(|e| e.to_string()),
+    }
+}
+
+/// A login with the old shared password just worked while the account's own
+/// slot was wrong: copy it over, check it, and only then remove the old slot.
+fn repair_password_slot(mode: KeyMode, address: &str) {
+    if mode != KeyMode::Keyring {
+        return;
+    }
+    let Ok(account) = AccountKey::new(address) else {
+        return;
+    };
+    let legacy = SystemKeyring::legacy_app_password();
+    let current = SystemKeyring::app_password(&account);
+    match secrets::replace_with_legacy_password(&legacy, &current) {
+        Ok(outcome) => log::info!("saved password repair: {}", outcome.name()),
+        Err(error) => log::warn!("saved password repair failed: {error}"),
     }
 }
 
@@ -223,7 +393,10 @@ fn run_diagnose(dir: &Path, write: bool) -> Result<(), String> {
         return Err("--write needs a terminal, so you can confirm it by typing.".into());
     }
     let (_store, _mode, saved) = open_account(dir)?;
-    let Some((address, password)) = saved else {
+    let Some(SavedLogin {
+        address, password, ..
+    }) = saved
+    else {
         return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
     };
     let runtime = new_runtime()?;

@@ -1,0 +1,598 @@
+//! The first download.
+//!
+//! Lists every message ID in All Mail, then works from the newest to the
+//! oldest in batches (50 first, so mail shows up quickly, then 200). Each
+//! batch is saved, with the progress, in one database transaction. Nothing in
+//! a batch is written until the whole batch has been read, so stopping at any
+//! moment (Ctrl-C, a lost connection, a crash) loses at most the batch in
+//! flight. The next run lists again and skips every ID already stored, so it
+//! resumes without downloading anything twice.
+//!
+//! Only `BODY.PEEK` is used, so nothing is marked read. Attachments are
+//! never requested. Mail content is never logged: only counts.
+//!
+//! Until step 7 adds the daily download budget, the download refuses
+//! mailboxes of more than [`MAX_AUTO_MESSAGES`] messages.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::pin::pin;
+
+use async_imap::Session;
+use async_imap::error::Error as ImapLibError;
+use async_imap::imap_proto::SectionPath;
+use async_imap::types::{Fetch, Flag, NameAttribute};
+use futures_util::StreamExt;
+
+use crate::imap::connect::Secure;
+use crate::mime::{self, Headers, Plan};
+use crate::store::Store;
+use crate::store::messages::{NewMessage, body_state, flag, gmail_id_to_i64};
+
+/// Until step 7 (the daily budget) exists, a bigger All Mail is refused.
+pub const MAX_AUTO_MESSAGES: u32 = 2000;
+/// The first batch is small so that mail appears quickly.
+pub const FIRST_BATCH: usize = 50;
+/// Later batches. To be tuned in step 15.
+pub const LATER_BATCH: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncError {
+    /// No folder carries the `\All` marker.
+    NoAllMail,
+    /// All Mail is bigger than [`MAX_AUTO_MESSAGES`]. Nothing was downloaded.
+    TooManyMessages { count: u32 },
+    /// The list of IDs did not match the folder's size. Nothing was saved.
+    IncompleteListing,
+    /// The connection broke.
+    Connection,
+    /// Gmail answered no message of a whole batch (a download limit, most
+    /// likely). Progress is kept.
+    ServerStopped,
+    /// The local database failed.
+    Store(String),
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoAllMail => f.write_str(
+                "Gmail shows no All Mail folder over IMAP, so nothing can be downloaded. Check \
+                 Gmail settings under Forwarding and POP/IMAP.",
+            ),
+            Self::TooManyMessages { count } => write!(
+                f,
+                "Your All Mail holds {} messages. Until the daily download limit is handled (a \
+                 later step), the automatic download only runs for mailboxes of up to {} \
+                 messages. Nothing was downloaded.",
+                format_count(*count),
+                format_count(MAX_AUTO_MESSAGES)
+            ),
+            Self::IncompleteListing => f.write_str(
+                "Gmail's list of messages was incomplete, so nothing was saved this time. Start \
+                 the app again to retry.",
+            ),
+            Self::Connection => f.write_str(
+                "The connection to Gmail broke. What was already saved is kept. Start the app \
+                 again to continue.",
+            ),
+            Self::ServerStopped => f.write_str(
+                "Gmail stopped answering download requests. What was already saved is kept. Try \
+                 again later: Gmail limits how much mail can be downloaded per day.",
+            ),
+            Self::Store(text) => write!(f, "The local database failed: {text}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<crate::store::StoreError> for SyncError {
+    fn from(error: crate::store::StoreError) -> Self {
+        log::warn!("sync: database error");
+        Self::Store(error.to_string())
+    }
+}
+
+/// What a run did. Counts only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Messages Gmail listed.
+    pub listed: u32,
+    pub already_stored: u32,
+    /// Saved in this run.
+    pub saved: u32,
+    /// Not saved because an ID does not fit the database.
+    pub skipped_too_big: u32,
+    /// Not saved because Gmail would not serve them one by one.
+    pub skipped_broken: u32,
+    /// Saved, but something could not be read exactly.
+    pub partly_stored: u32,
+    /// Asked for but never answered, even one by one. Retried next run.
+    pub not_returned: u32,
+    /// Stored messages whose UID changed.
+    pub uids_updated: u32,
+}
+
+impl Summary {
+    pub fn skipped(&self) -> u32 {
+        self.skipped_too_big + self.skipped_broken
+    }
+
+    /// Every listed message was either saved or skipped and counted.
+    pub fn complete(&self) -> bool {
+        self.not_returned == 0
+    }
+}
+
+/// Progress after a batch is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// Messages handled so far in this run (saved or skipped).
+    pub done: u32,
+    /// Messages this run set out to download.
+    pub total: u32,
+    pub skipped: u32,
+}
+
+/// `1834` as `1,834`.
+pub fn format_count(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn count(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// The connection is gone. Stop.
+    Fatal,
+    /// Gmail refused or sent something unreadable. Try smaller pieces.
+    Soft,
+}
+
+fn classify(error: &ImapLibError) -> Failure {
+    let failure = match error {
+        ImapLibError::Io(_) | ImapLibError::ConnectionLost => Failure::Fatal,
+        _ => Failure::Soft,
+    };
+    log::warn!("sync: fetch failed ({failure:?})");
+    failure
+}
+
+/// What one metadata FETCH returned for one message.
+struct Meta {
+    uid: u32,
+    msgid: Option<u64>,
+    thrid: Option<u64>,
+    labels: String,
+    flags: i64,
+    internal_date: Option<i64>,
+    headers: Option<Headers>,
+    plan: Option<Plan>,
+}
+
+impl Meta {
+    fn from_fetch(fetch: &Fetch) -> Option<Self> {
+        let mut flags = 0;
+        for f in fetch.flags() {
+            flags |= match f {
+                Flag::Seen => flag::SEEN,
+                Flag::Answered => flag::ANSWERED,
+                Flag::Flagged => flag::FLAGGED,
+                Flag::Draft => flag::DRAFT,
+                Flag::Deleted => flag::DELETED,
+                _ => 0,
+            };
+        }
+        Some(Self {
+            uid: fetch.uid?,
+            msgid: fetch.gmail_msg_id().copied(),
+            thrid: fetch.gmail_thr_id().copied(),
+            labels: fetch
+                .gmail_labels()
+                .map(|labels| {
+                    labels
+                        .iter()
+                        .map(|l| l.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default(),
+            flags,
+            internal_date: fetch.internal_date().map(|d| d.timestamp()),
+            headers: fetch.header().map(mime::parse_headers),
+            plan: fetch.bodystructure().map(mime::plan_parts),
+        })
+    }
+}
+
+fn uid_set(uids: &[u32]) -> String {
+    uids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Reads what the stream gives. Stops at the first error and says which kind.
+async fn fetch_meta<S: Secure>(
+    session: &mut Session<S>,
+    uids: &[u32],
+) -> (Vec<Meta>, Option<Failure>) {
+    let query = format!(
+        "(UID X-GM-MSGID X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE BODYSTRUCTURE \
+         BODY.PEEK[HEADER.FIELDS ({})])",
+        mime::HEADER_FIELDS
+    );
+    let mut rows = Vec::new();
+    let stream = match session.uid_fetch(uid_set(uids), query).await {
+        Ok(stream) => stream,
+        Err(error) => return (rows, Some(classify(&error))),
+    };
+    let mut stream = pin!(stream);
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(fetch) => rows.extend(Meta::from_fetch(&fetch)),
+            Err(error) => return (rows, Some(classify(&error))),
+        }
+    }
+    (rows, None)
+}
+
+/// The raw bytes of the wanted text parts of one message, by section.
+async fn fetch_sections<S: Secure>(
+    session: &mut Session<S>,
+    uid: u32,
+    sections: &[&str],
+) -> Result<Vec<Option<Vec<u8>>>, Failure> {
+    let query = format!(
+        "({})",
+        sections
+            .iter()
+            .map(|s| format!("BODY.PEEK[{s}]"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let stream = session
+        .uid_fetch(uid.to_string(), query)
+        .await
+        .map_err(|e| classify(&e))?;
+    let mut stream = pin!(stream);
+    let mut found: Vec<Option<Vec<u8>>> = vec![None; sections.len()];
+    while let Some(item) = stream.next().await {
+        let fetch = item.map_err(|e| classify(&e))?;
+        for (slot, section) in found.iter_mut().zip(sections) {
+            let path: Vec<u32> = section.split('.').filter_map(|n| n.parse().ok()).collect();
+            if let Some(data) = fetch.section(&SectionPath::Part(path, None)) {
+                *slot = Some(data.to_vec());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The name of the folder marked `\All`, never found by its name.
+async fn all_mail_name<S: Secure>(session: &mut Session<S>) -> Result<String, SyncError> {
+    let stream = session.list(Some(""), Some("*")).await.map_err(|e| {
+        classify(&e);
+        SyncError::Connection
+    })?;
+    let mut stream = pin!(stream);
+    let mut found = None;
+    while let Some(item) = stream.next().await {
+        let name = item.map_err(|e| {
+            classify(&e);
+            SyncError::Connection
+        })?;
+        if name
+            .attributes()
+            .iter()
+            .any(|a| matches!(a, NameAttribute::All))
+        {
+            found = Some(name.name().to_string());
+        }
+    }
+    found.ok_or(SyncError::NoAllMail)
+}
+
+struct Listed {
+    uid: u32,
+    msgid: u64,
+    thrid: u64,
+}
+
+impl Listed {
+    /// Both IDs must fit the database, or the message cannot be stored.
+    fn fits_the_database(&self) -> bool {
+        gmail_id_to_i64(self.msgid).is_ok() && gmail_id_to_i64(self.thrid).is_ok()
+    }
+}
+
+/// Every message of the selected folder: UID, message ID, thread ID. Returns
+/// how many rows had to be left out because an ID was missing.
+async fn list_ids<S: Secure>(session: &mut Session<S>) -> Result<(Vec<Listed>, u32), SyncError> {
+    let stream = session
+        .uid_fetch("1:*", "(X-GM-MSGID X-GM-THRID)")
+        .await
+        .map_err(|e| {
+            classify(&e);
+            SyncError::Connection
+        })?;
+    let mut stream = pin!(stream);
+    let (mut rows, mut unreadable) = (Vec::new(), 0);
+    while let Some(item) = stream.next().await {
+        let fetch = item.map_err(|e| {
+            classify(&e);
+            SyncError::Connection
+        })?;
+        match (fetch.uid, fetch.gmail_msg_id(), fetch.gmail_thr_id()) {
+            (Some(uid), Some(&msgid), Some(&thrid)) => rows.push(Listed { uid, msgid, thrid }),
+            _ => unreadable += 1,
+        }
+    }
+    Ok((rows, unreadable))
+}
+
+/// Runs the first download for one account. Calls `on_progress` after every
+/// saved batch. If the future is dropped (Ctrl-C), the batch in flight is
+/// discarded and everything saved before it stays.
+pub async fn initial_sync<S: Secure>(
+    session: &mut Session<S>,
+    store: &Store,
+    account_id: i64,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Summary, SyncError> {
+    let folder = all_mail_name(session).await?;
+    let mailbox = session.examine(&folder).await.map_err(|e| {
+        classify(&e);
+        SyncError::Connection
+    })?;
+    if mailbox.exists > MAX_AUTO_MESSAGES {
+        log::info!(
+            "sync: refused, {} messages is over the limit",
+            mailbox.exists
+        );
+        return Err(SyncError::TooManyMessages {
+            count: mailbox.exists,
+        });
+    }
+    let mut summary = Summary::default();
+    let (listing, unreadable) = if mailbox.exists == 0 {
+        (Vec::new(), 0)
+    } else {
+        list_ids(session).await?
+    };
+    if count(listing.len()) + unreadable != mailbox.exists {
+        log::warn!(
+            "sync: listing has {} rows (+{unreadable} unreadable) but the folder has {}",
+            listing.len(),
+            mailbox.exists
+        );
+        return Err(SyncError::IncompleteListing);
+    }
+    summary.listed = count(listing.len());
+    summary.skipped_broken = unreadable;
+
+    // Match by Gmail ID: a stored message is never fetched again, and a
+    // changed UID is only written down.
+    let stored = store.stored_ids(account_id)?;
+    let changed: Vec<(u64, u32)> = listing
+        .iter()
+        .filter(|l| stored.get(&l.msgid).is_some_and(|uid| *uid != Some(l.uid)))
+        .map(|l| (l.msgid, l.uid))
+        .collect();
+    if !changed.is_empty() {
+        summary.uids_updated = store.refresh_uids(account_id, &changed)?;
+    }
+    let not_stored: Vec<&Listed> = listing
+        .iter()
+        .filter(|l| !stored.contains_key(&l.msgid))
+        .collect();
+    summary.already_stored = summary.listed - count(not_stored.len());
+    // An ID that does not fit the database is skipped and counted before
+    // anything is downloaded for it. It is never wrapped or cut.
+    let (mut todo, too_big): (Vec<&Listed>, Vec<&Listed>) =
+        not_stored.into_iter().partition(|l| l.fits_the_database());
+    summary.skipped_too_big = count(too_big.len());
+    // UIDs in All Mail grow with arrival, so the highest UID is the newest.
+    todo.sort_by_key(|l| std::cmp::Reverse(l.uid));
+    let total = count(todo.len());
+    store.start_run(
+        account_id,
+        mailbox.uid_validity.unwrap_or(0),
+        summary.listed,
+        summary.skipped_too_big,
+    )?;
+    log::info!(
+        "sync: {} listed, {} stored, {} too big for the database, {total} to download",
+        summary.listed,
+        summary.already_stored,
+        summary.skipped_too_big
+    );
+
+    let mut done = 0u32;
+    let mut first = true;
+    let mut rest: &[&Listed] = &todo;
+    while !rest.is_empty() {
+        let size = if first { FIRST_BATCH } else { LATER_BATCH };
+        first = false;
+        let (chunk, tail) = rest.split_at(size.min(rest.len()));
+        rest = tail;
+        let uids: Vec<u32> = chunk.iter().map(|l| l.uid).collect();
+        let outcome = run_batch(session, store, account_id, &uids, &mut summary).await?;
+        done += count(chunk.len()) - outcome.not_returned;
+        summary.not_returned += outcome.not_returned;
+        on_progress(Progress {
+            done,
+            total,
+            skipped: summary.skipped(),
+        });
+    }
+    store.finish_run(account_id, summary.complete())?;
+    log::info!(
+        "sync: done, {} saved, {} skipped, {} partly stored, {} not returned",
+        summary.saved,
+        summary.skipped(),
+        summary.partly_stored,
+        summary.not_returned
+    );
+    Ok(summary)
+}
+
+struct BatchOutcome {
+    not_returned: u32,
+}
+
+/// Fetches, decodes and saves one batch.
+async fn run_batch<S: Secure>(
+    session: &mut Session<S>,
+    store: &Store,
+    account_id: i64,
+    uids: &[u32],
+    summary: &mut Summary,
+) -> Result<BatchOutcome, SyncError> {
+    // 1. Metadata for the whole batch. The count is checked: a stream can end
+    //    early without an error.
+    let (mut metas, failure) = fetch_meta(session, uids).await;
+    if failure == Some(Failure::Fatal) {
+        return Err(SyncError::Connection);
+    }
+    let have: HashSet<u32> = metas.iter().map(|m| m.uid).collect();
+    let missing: Vec<u32> = uids.iter().copied().filter(|u| !have.contains(u)).collect();
+    if !missing.is_empty() {
+        log::warn!(
+            "sync: batch of {} returned {}, fetching {} one by one",
+            uids.len(),
+            metas.len(),
+            missing.len()
+        );
+    }
+    // 2. What is missing is asked for one by one, so one message Gmail will
+    //    not serve cannot stop the rest.
+    let (mut broken, mut not_returned) = (0u32, 0u32);
+    for uid in missing {
+        let (rows, failure) = fetch_meta(session, &[uid]).await;
+        match (rows.is_empty(), failure) {
+            (_, Some(Failure::Fatal)) => return Err(SyncError::Connection),
+            (false, _) => metas.extend(rows),
+            (true, Some(Failure::Soft)) => broken += 1,
+            (true, None) => not_returned += 1,
+        }
+    }
+    if metas.is_empty() {
+        // Not one message of the batch could be read: a limit or an outage.
+        return Err(SyncError::ServerStopped);
+    }
+
+    // 3. The text parts, one message at a time. A failure here leaves that
+    //    message partly stored; it never stops the batch.
+    let mut batch = Vec::with_capacity(metas.len());
+    for meta in metas {
+        let (Some(msgid), Some(thrid)) = (meta.msgid, meta.thrid) else {
+            broken += 1;
+            continue;
+        };
+        let headers = meta.headers.clone().unwrap_or_default();
+        let plan = meta.plan.clone().unwrap_or_default();
+        let mut message = NewMessage {
+            gm_msgid: msgid,
+            gm_thrid: thrid,
+            uid: meta.uid,
+            labels: meta.labels.clone(),
+            flags: meta.flags,
+            internal_date: meta.internal_date,
+            subject: headers.subject,
+            from_addr: headers.from,
+            to_addr: headers.to,
+            cc_addr: headers.cc,
+            reply_to: headers.reply_to,
+            date_header: headers.date,
+            message_id_header: headers.message_id,
+            in_reply_to: headers.in_reply_to,
+            references: headers.references,
+            structure: plan.summary.clone(),
+            attachment_count: plan.attachments,
+            ..NewMessage::default()
+        };
+        let mut partly = meta.headers.is_none() || meta.plan.is_none() || plan.left_out_too_big;
+        if !plan.wanted.is_empty() {
+            let sections: Vec<&str> = plan.wanted.iter().map(|p| p.section.as_str()).collect();
+            match fetch_sections(session, meta.uid, &sections).await {
+                Ok(parts) => {
+                    for (part, raw) in plan.wanted.iter().zip(parts) {
+                        let Some(raw) = raw else {
+                            partly = true;
+                            continue;
+                        };
+                        let (text, broken_text) = mime::decode_part(part, &raw);
+                        partly |= broken_text;
+                        if part.html {
+                            message.body_html = text;
+                        } else {
+                            message.body_text = text;
+                        }
+                    }
+                }
+                Err(Failure::Fatal) => return Err(SyncError::Connection),
+                Err(Failure::Soft) => partly = true,
+            }
+        }
+        message.body_state = if partly {
+            body_state::PARTLY
+        } else {
+            body_state::COMPLETE
+        };
+        batch.push(message);
+    }
+
+    // 4. One transaction: the batch and the progress together.
+    let saved = store.save_batch(account_id, &batch)?;
+    summary.saved += saved.saved;
+    // `save_batch` checks the IDs again; the sync already left out any that
+    // do not fit, so this is normally 0.
+    summary.skipped_too_big += saved.skipped_too_big;
+    summary.skipped_broken += broken;
+    summary.partly_stored += count(
+        batch
+            .iter()
+            .filter(|m| m.body_state == body_state::PARTLY)
+            .count(),
+    );
+    Ok(BatchOutcome { not_returned })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_counts_are_written_with_thousands_separators() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1000), "1,000");
+        assert_eq!(format_count(1_834), "1,834");
+        assert_eq!(format_count(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn sync_error_text_has_no_room_for_mail_or_secrets() {
+        for error in [
+            SyncError::NoAllMail,
+            SyncError::TooManyMessages { count: 5000 },
+            SyncError::IncompleteListing,
+            SyncError::Connection,
+            SyncError::ServerStopped,
+        ] {
+            assert!(!error.to_string().is_empty());
+        }
+    }
+}

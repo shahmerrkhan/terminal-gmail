@@ -148,6 +148,15 @@ pub struct GmailOptions {
     pub refuse_restore_atom: bool,
     /// Every attempt to add a label is refused.
     pub refuse_restore: bool,
+    /// A FETCH that names one of these UIDs is refused as a whole, like a
+    /// message the server cannot serve.
+    pub fail_uids: Vec<u32>,
+    /// The connection is closed, without an answer, when this many metadata
+    /// fetches (BODYSTRUCTURE) have already been served.
+    pub drop_after_meta_fetches: Option<usize>,
+    /// The first metadata fetch silently leaves this UID out of its answer,
+    /// as a stream that ends early would.
+    pub omit_once_uid: Option<u32>,
 }
 
 impl Default for GmailOptions {
@@ -165,6 +174,9 @@ impl Default for GmailOptions {
             refuse_removal: false,
             refuse_restore_atom: false,
             refuse_restore: false,
+            fail_uids: Vec::new(),
+            drop_after_meta_fetches: None,
+            omit_once_uid: None,
         }
     }
 }
@@ -183,17 +195,92 @@ pub struct GmailMessage {
     /// space from `all_uid`.
     pub inbox_uid: Option<u32>,
     pub msg_id: u64,
-    /// The Gmail conversation ID (X-GM-THRID). Gives each message its own
-    /// thread unless a test sets two messages to the same number.
-    /// GUESS, not yet confirmed: that Gmail answers `X-GM-THRID n` in FETCH
-    /// in this shape, and that the first message of a thread has a number
-    /// different from its message ID. Check against the next real
-    /// `diagnose` run (step 5).
+    /// The Gmail conversation ID (X-GM-THRID). Confirmed by a real Gmail run
+    /// (step 5): FETCH answers `X-GM-THRID n`, a reply shares the thread ID of
+    /// the message it answers, and the first message of a thread has a thread
+    /// ID equal to its own message ID (3 of 4 real messages).
     pub thread_id: u64,
     pub in_inbox: bool,
     pub modseq: u64,
     /// Other system labels, exactly as Gmail writes them in FETCH.
     pub extra_labels: Vec<&'static str>,
+    /// IMAP flags such as `\\Seen`, as written in FETCH.
+    pub flags: Vec<&'static str>,
+    /// `INTERNALDATE`, in IMAP's `dd-Mon-yyyy hh:mm:ss +zzzz` form.
+    pub internal_date: String,
+    /// Header lines of the message, name and value.
+    pub headers: Vec<(String, String)>,
+    /// The parts of the message, in order. One part is a plain message; more
+    /// than one is a multipart message. Section numbers are 1, 2, ...
+    pub parts: Vec<FakePart>,
+}
+
+/// One part of a fake message. `body` is stored the way the server holds it,
+/// already transfer-encoded (and ASCII or UTF-8, so the fake can print it).
+#[derive(Clone, Debug)]
+pub struct FakePart {
+    pub content_type: &'static str,
+    pub charset: &'static str,
+    pub encoding: &'static str,
+    pub body: String,
+    /// Set for an attachment. The fake never needs the name for a path.
+    pub attachment_name: Option<String>,
+}
+
+impl FakePart {
+    pub fn text(content_type: &'static str, body: &str) -> Self {
+        Self {
+            content_type,
+            charset: "UTF-8",
+            encoding: "7BIT",
+            body: body.to_string(),
+            attachment_name: None,
+        }
+    }
+
+    pub fn attachment(name: &str, size: usize) -> Self {
+        Self {
+            content_type: "application/pdf",
+            charset: "",
+            encoding: "BASE64",
+            body: "QQ==".repeat(size / 4),
+            attachment_name: Some(name.to_string()),
+        }
+    }
+}
+
+impl GmailMessage {
+    /// A message that is only in All Mail, with a plain text body.
+    pub fn simple(all_uid: u32, msg_id: u64, thread_id: u64) -> Self {
+        Self {
+            all_uid,
+            inbox_uid: None,
+            msg_id,
+            thread_id,
+            in_inbox: false,
+            modseq: 50,
+            extra_labels: Vec::new(),
+            flags: vec!["\\Seen"],
+            internal_date: format!("{:02}-Nov-2026 10:00:00 +0000", 1 + all_uid % 28),
+            headers: vec![
+                ("Subject".to_string(), format!("Subject {msg_id}")),
+                (
+                    "From".to_string(),
+                    "Sender <sender@example.test>".to_string(),
+                ),
+                ("To".to_string(), "someone@example.test".to_string()),
+                (
+                    "Date".to_string(),
+                    "Sun, 01 Nov 2026 10:00:00 +0000".to_string(),
+                ),
+                ("Message-ID".to_string(), format!("<{msg_id}@example.test>")),
+            ],
+            parts: vec![FakePart::text(
+                "text/plain",
+                &format!("Body of {msg_id}\r\n"),
+            )],
+        }
+    }
 }
 
 /// One STORE the client sent.
@@ -212,12 +299,35 @@ pub struct GmailState {
     pub stores: Vec<StoreCall>,
     /// Commands refused because no folder was selected.
     pub unselected_refusals: u32,
+    /// FETCH commands that read a body section without PEEK, which marks the
+    /// message read on a real server.
+    pub non_peek_fetches: u32,
+    /// Every body section the client asked for: (UID, section as sent).
+    pub sections_fetched: Vec<(u32, String)>,
+    /// How many metadata fetches (BODYSTRUCTURE) were served.
+    pub meta_fetches: usize,
+    omitted_once: bool,
     next_inbox_uid: u32,
 }
 
 impl GmailState {
     pub fn message(&self, msg_id: u64) -> &GmailMessage {
         self.messages.iter().find(|m| m.msg_id == msg_id).unwrap()
+    }
+
+    /// Adds `count` plain messages to All Mail with UIDs after the highest one.
+    /// Each is the first message of its own thread.
+    pub fn add_simple(&mut self, count: u32) {
+        let top = self.messages.iter().map(|m| m.all_uid).max().unwrap_or(0);
+        for uid in top + 1..=top + count {
+            let id = 2_000_000 + u64::from(uid);
+            self.messages.push(GmailMessage::simple(uid, id, id));
+        }
+    }
+
+    /// The message with this UID in All Mail.
+    pub fn by_uid(&mut self, uid: u32) -> &mut GmailMessage {
+        self.messages.iter_mut().find(|m| m.all_uid == uid).unwrap()
     }
 }
 
@@ -232,37 +342,40 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
     let mut next_inbox_uid = 1;
     if !options.inbox_empty {
         for all_uid in [10u32, 11, 12] {
-            messages.push(GmailMessage {
-                all_uid,
-                inbox_uid: Some(next_inbox_uid),
-                msg_id: 1_000_000 + u64::from(all_uid),
-                thread_id: 1_000_000 + u64::from(all_uid) + 5_000_000,
-                in_inbox: true,
-                modseq: 100 + u64::from(all_uid),
-                extra_labels: if all_uid == 11 {
-                    vec!["\"\\\\Important\""]
-                } else {
-                    Vec::new()
-                },
-            });
+            let msg_id = 1_000_000 + u64::from(all_uid);
+            // Real Gmail shape: the first message of a thread has a thread ID
+            // equal to its message ID, and a reply shares the thread ID of the
+            // message it answers. Message 12 answers message 11.
+            let thread_id = if all_uid == 12 { 1_000_011 } else { msg_id };
+            let mut message = GmailMessage::simple(all_uid, msg_id, thread_id);
+            message.inbox_uid = Some(next_inbox_uid);
+            message.in_inbox = true;
+            message.modseq = 100 + u64::from(all_uid);
+            if all_uid == 11 {
+                message.extra_labels = vec!["\"\\\\Important\""];
+                message.flags = Vec::new();
+            }
+            if all_uid == 12 {
+                message.flags = vec!["\\Seen", "\\Flagged"];
+            }
+            messages.push(message);
             next_inbox_uid += 1;
         }
     }
-    messages.push(GmailMessage {
-        all_uid: 13,
-        inbox_uid: None,
-        msg_id: 1_000_013,
-        thread_id: 1_000_013 + 5_000_000,
-        in_inbox: false,
-        modseq: 90,
-        extra_labels: vec!["\"\\\\Sent\""],
-    });
+    let mut sent = GmailMessage::simple(13, 1_000_013, 1_000_013);
+    sent.modseq = 90;
+    sent.extra_labels = vec!["\"\\\\Sent\""];
+    messages.push(sent);
     let state = Arc::new(Mutex::new(GmailState {
         messages,
         modseq: 200,
         commands: Vec::new(),
         stores: Vec::new(),
         unselected_refusals: 0,
+        non_peek_fetches: 0,
+        sections_fetched: Vec::new(),
+        meta_fetches: 0,
+        omitted_once: false,
         next_inbox_uid,
     }));
     let shared = Arc::clone(&state);
@@ -308,6 +421,18 @@ async fn serve_gmail(
                 rest.clone()
             };
             st.commands.push(kept);
+            let is_meta = upper.starts_with("UID FETCH ") && upper.contains("BODYSTRUCTURE");
+            if is_meta
+                && options
+                    .drop_after_meta_fetches
+                    .is_some_and(|limit| st.meta_fetches >= limit)
+            {
+                // The connection ends with no answer.
+                break;
+            }
+            if is_meta {
+                st.meta_fetches += 1;
+            }
             gmail_reply(&tag, &rest, &upper, &options, &mut st, &mut conn)
         };
         write.write_all(reply.as_bytes()).await.ok()?;
@@ -393,7 +518,7 @@ fn search(rest: &str, options: &GmailOptions, st: &GmailState, folder: FakeFolde
             let id: u64 = arg.parse().unwrap_or(0);
             keep(&|m| m.msg_id == id)
         }
-        // Thread IDs: the fake gives each message its own thread.
+        // Thread IDs: messages of one thread share the number.
         "X-GM-THRID" if is_digits(arg) => {
             let id: u64 = arg.parse().unwrap_or(0);
             keep(&|m| m.thread_id == id)
@@ -412,6 +537,96 @@ fn search(rest: &str, options: &GmailOptions, st: &GmailState, folder: FakeFolde
         },
         _ => Vec::new(),
     }
+}
+
+/// The body sections a FETCH asks for: (was PEEK used, section text). The
+/// section is upper case, as Gmail writes it back.
+fn body_sections(upper: &str) -> Vec<(bool, String)> {
+    let bytes = upper.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let (peek, skip) = if bytes[i..].starts_with(b"BODY.PEEK[") {
+            (true, 10)
+        } else if bytes[i..].starts_with(b"BODY[") {
+            (false, 5)
+        } else {
+            i += 1;
+            continue;
+        };
+        let Some(end) = upper[i + skip..].find(']') else {
+            break;
+        };
+        out.push((peek, upper[i + skip..i + skip + end].to_string()));
+        i += skip + end + 1;
+    }
+    out
+}
+
+/// The bytes of one section: `HEADER`, `HEADER.FIELDS (...)`, or a part
+/// number such as `1` or `2`.
+fn section_data(m: &GmailMessage, section: &str) -> Option<String> {
+    if let Some(list) = section.strip_prefix("HEADER.FIELDS (") {
+        let wanted: Vec<&str> = list.trim_end_matches(')').split_whitespace().collect();
+        let mut text = String::new();
+        for (name, value) in &m.headers {
+            if wanted.iter().any(|w| w.eq_ignore_ascii_case(name)) {
+                text.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+        text.push_str("\r\n");
+        return Some(text);
+    }
+    if section == "HEADER" {
+        let mut text = String::new();
+        for (name, value) in &m.headers {
+            text.push_str(&format!("{name}: {value}\r\n"));
+        }
+        text.push_str("\r\n");
+        return Some(text);
+    }
+    let number: usize = section.parse().ok()?;
+    m.parts.get(number.checked_sub(1)?).map(|p| p.body.clone())
+}
+
+/// BODYSTRUCTURE in the shape RFC 3501 describes. NOT yet checked against
+/// real Gmail output: the first real run must compare it.
+fn bodystructure(m: &GmailMessage) -> String {
+    let one = |p: &FakePart| -> String {
+        let (ty, sub) = p.content_type.split_once('/').unwrap_or(("TEXT", "PLAIN"));
+        let (ty, sub) = (ty.to_ascii_uppercase(), sub.to_ascii_uppercase());
+        let params = if ty == "TEXT" {
+            format!("(\"CHARSET\" \"{}\")", p.charset)
+        } else if let Some(name) = &p.attachment_name {
+            format!("(\"NAME\" \"{name}\")")
+        } else {
+            "NIL".to_string()
+        };
+        let disposition = match &p.attachment_name {
+            Some(name) => format!("(\"ATTACHMENT\" (\"FILENAME\" \"{name}\"))"),
+            None => "NIL".to_string(),
+        };
+        let size = p.body.len();
+        if ty == "TEXT" {
+            let lines = p.body.matches('\n').count();
+            format!(
+                "(\"{ty}\" \"{sub}\" {params} NIL NIL \"{}\" {size} {lines} NIL {disposition} NIL NIL)",
+                p.encoding
+            )
+        } else {
+            format!(
+                "(\"{ty}\" \"{sub}\" {params} NIL NIL \"{}\" {size} NIL {disposition} NIL NIL)",
+                p.encoding
+            )
+        }
+    };
+    if m.parts.len() == 1 {
+        return one(&m.parts[0]);
+    }
+    let all_text = m.parts.iter().all(|p| p.attachment_name.is_none());
+    let kind = if all_text { "ALTERNATIVE" } else { "MIXED" };
+    let joined: String = m.parts.iter().map(one).collect();
+    format!("({joined} \"{kind}\" (\"BOUNDARY\" \"b1\") NIL NIL NIL)")
 }
 
 /// How a label was written in a STORE command.
@@ -529,9 +744,24 @@ fn gmail_reply(
         let set = rest.split_whitespace().nth(2).unwrap_or("");
         let rows = visible(st, folder);
         let max = rows.last().map_or(0, |r| r.0);
+        let sections = body_sections(upper);
+        // Only fetches that read a message are refused, not the ID listing.
+        let reads_messages = upper.contains("BODYSTRUCTURE") || !sections.is_empty();
+        if reads_messages && options.fail_uids.iter().any(|u| in_set(set, *u, max)) {
+            return format!("{tag} NO [SERVERBUG] Temporary error, try later\r\n");
+        }
+        let non_peek = upper.contains("RFC822") || sections.iter().any(|(peek, _)| !peek);
+        let is_meta = upper.contains("BODYSTRUCTURE");
         let mut out = String::new();
+        let mut marked_read = Vec::new();
+        let mut asked = Vec::new();
+        let mut omitted = false;
         for (seq, (uid, i)) in rows.iter().enumerate() {
             if !in_set(set, *uid, max) {
+                continue;
+            }
+            if is_meta && options.omit_once_uid == Some(*uid) && !st.omitted_once {
+                omitted = true;
                 continue;
             }
             let m = &st.messages[*i];
@@ -551,7 +781,40 @@ fn gmail_reply(
             if upper.contains("MODSEQ") {
                 items.push_str(&format!(" MODSEQ ({})", m.modseq));
             }
+            if upper.contains(" FLAGS") || upper.contains("(FLAGS") {
+                items.push_str(&format!(" FLAGS ({})", m.flags.join(" ")));
+            }
+            if upper.contains("INTERNALDATE") {
+                items.push_str(&format!(" INTERNALDATE \"{}\"", m.internal_date));
+            }
+            if is_meta {
+                items.push_str(&format!(" BODYSTRUCTURE {}", bodystructure(m)));
+            }
+            for (_, section) in &sections {
+                asked.push((*uid, section.clone()));
+                match section_data(m, section) {
+                    Some(data) => {
+                        items.push_str(&format!(" BODY[{section}] {{{}}}\r\n{data}", data.len()))
+                    }
+                    None => items.push_str(&format!(" BODY[{section}] NIL")),
+                }
+            }
+            if non_peek {
+                marked_read.push(*i);
+            }
             out.push_str(&format!("* {} FETCH ({items})\r\n", seq + 1));
+        }
+        st.sections_fetched.extend(asked);
+        if omitted {
+            st.omitted_once = true;
+        }
+        if non_peek {
+            st.non_peek_fetches += 1;
+            for i in marked_read {
+                if !st.messages[i].flags.contains(&"\\Seen") {
+                    st.messages[i].flags.push("\\Seen");
+                }
+            }
         }
         format!("{out}{tag} OK Success\r\n")
     } else if upper.starts_with("UID STORE ") {
