@@ -124,6 +124,10 @@ pub struct GmailOptions {
     pub modseq_static: bool,
     /// FETCH is refused while the Inbox label is removed.
     pub fail_fetch_while_removed: bool,
+    /// Opt-in, off by default: the label search finds nothing.
+    pub search_finds_nothing: bool,
+    /// Opt-in, off by default: inbox messages also carry a user label.
+    pub user_label_on_inbox: bool,
 }
 
 impl Default for GmailOptions {
@@ -135,6 +139,8 @@ impl Default for GmailOptions {
             inbox_empty: false,
             modseq_static: false,
             fail_fetch_while_removed: false,
+            search_finds_nothing: false,
+            user_label_on_inbox: false,
         }
     }
 }
@@ -283,13 +289,33 @@ fn gmail_reply(
         let uids: Vec<String> = st
             .messages
             .iter()
-            .filter(|m| m.in_inbox)
+            .filter(|m| m.in_inbox && !options.search_finds_nothing)
             .map(|m| m.uid.to_string())
             .collect();
         format!("* SEARCH {}\r\n{tag} OK Success\r\n", uids.join(" "))
     } else if upper.starts_with("UID FETCH ") {
         if options.fail_fetch_while_removed && *removed {
             return format!("{tag} NO [SERVERBUG] try later\r\n");
+        }
+        if rest.contains(" 1:* ") {
+            // Labels of every message, as the clue gathering asks for them.
+            let mut out = String::new();
+            for (i, m) in st.messages.iter().enumerate() {
+                let mut labels: Vec<&str> = Vec::new();
+                if m.in_inbox {
+                    labels.push("\"\\\\Inbox\"");
+                    if options.user_label_on_inbox {
+                        labels.push("\"Secret Project\"");
+                    }
+                }
+                out.push_str(&format!(
+                    "* {} FETCH (UID {} X-GM-LABELS ({}))\r\n",
+                    i + 1,
+                    m.uid,
+                    labels.join(" ")
+                ));
+            }
+            return format!("{out}{tag} OK Success\r\n");
         }
         let uid = uid_arg(rest);
         match st.messages.iter().find(|m| m.uid == uid) {
