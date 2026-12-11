@@ -54,6 +54,17 @@ Counts only, no real IDs.
 - Meaning: a reply shares its thread ID with the original (4 messages, 3 threads). The first message of a thread has a thread ID equal to its own message ID. The reply has its own message ID but the original's thread ID.
 - Real IDs fit in i64 in this run. Step 6 must still convert u64 to i64 with a checked conversion.
 
+## Step 6 real run (throwaway Gmail)
+
+Counts and findings only. No addresses, no real IDs.
+
+- All Mail held 4 messages. All 4 were saved, 0 skipped, and the run ended "Complete".
+- The second start printed "Up to date" and downloaded nothing.
+- The saved password moved from the shared slot to the per-account slot. The log said "moved", then "nothing to move" on the next start, and login kept working.
+- Unseen counts (inbox 1, All Mail 1) and the highest change counter (unchanged) were identical before and after, so BODY.PEEK left everything unread on real Gmail.
+- Real Gmail's BODYSTRUCTURE, BODY.PEEK section replies, FLAGS and INTERNALDATE were all read correctly: no message ended up "not returned".
+- Not tested on real Gmail: Ctrl-C mid-run, the 2,000-message guard, and a refused message (the mailbox only has 4 messages).
+
 ## What this means for the plan's assumptions
 
 - **Open question 1 is answered.** Label changes do move MODSEQ, and removing the Inbox label archives the message as expected (it stays in All Mail).
