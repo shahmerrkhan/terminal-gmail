@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio", "compress"] }
+async-imap = { path = "vendor/async-imap", default-features = false, features = ["runtime-tokio", "compress"] }
 crossterm = "0.29.0"
 directories = "6"
 futures-util = { version = "0.3", default-features = false }

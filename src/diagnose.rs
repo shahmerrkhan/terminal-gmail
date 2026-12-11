@@ -6,7 +6,7 @@
 //! and never the names of the user's own labels. Nothing here downloads a
 //! message body, so nothing is marked as read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::pin::pin;
 
@@ -250,6 +250,91 @@ pub async fn read_only<S: Secure>(session: &mut Session<S>) -> Result<Report, Di
         list_tokens: tokens.into_iter().collect(),
         user_labels,
     })
+}
+
+/// The thread check reads only message and thread IDs. It skips All Mail
+/// when it holds more messages than this.
+pub const MAX_THREAD_MESSAGES: u32 = 2000;
+
+/// What the thread-ID check saw: counts only, never an ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadReport {
+    /// Set when All Mail was too big and nothing was read.
+    pub skipped_messages: Option<u32>,
+    pub messages_read: usize,
+    pub with_thread_id: usize,
+    pub distinct_threads: usize,
+    /// How many thread IDs are the same number as their message's own ID.
+    pub same_as_message_id: usize,
+    /// How many thread IDs are too big for the database column (i64).
+    pub too_big_for_database: usize,
+}
+
+impl ThreadReport {
+    pub fn render(&self) -> String {
+        if let Some(count) = self.skipped_messages {
+            return format!(
+                "Thread IDs: skipped (All Mail has {count} messages, over {MAX_THREAD_MESSAGES})\n"
+            );
+        }
+        format!(
+            "Thread IDs:\n  messages read: {}\n  with a thread ID: {}\n  distinct threads: {}\n  \
+             thread ID same as message ID: {}\n  too big for the database: {}\n",
+            self.messages_read,
+            self.with_thread_id,
+            self.distinct_threads,
+            self.same_as_message_id,
+            self.too_big_for_database
+        )
+    }
+}
+
+/// Reads the message ID and thread ID of every message in All Mail and
+/// counts them. Opens All Mail with EXAMINE (read-only) and asks for IDs
+/// only: no body, no flags, nothing is marked read and nothing is written.
+/// Separate from [`read_only`], which selects no folder.
+pub async fn thread_counts<S: Secure>(
+    session: &mut Session<S>,
+    report: &Report,
+) -> Result<ThreadReport, DiagnoseError> {
+    let all_mail = report.folder("\\All").ok_or(DiagnoseError::NoAllMail)?;
+    let mut out = ThreadReport {
+        skipped_messages: None,
+        messages_read: 0,
+        with_thread_id: 0,
+        distinct_threads: 0,
+        same_as_message_id: 0,
+        too_big_for_database: 0,
+    };
+    if all_mail.messages > MAX_THREAD_MESSAGES {
+        out.skipped_messages = Some(all_mail.messages);
+        return Ok(out);
+    }
+    session.examine(&all_mail.name).await.map_err(convert)?;
+    if all_mail.messages == 0 {
+        return Ok(out);
+    }
+    let mut threads = BTreeSet::new();
+    let mut stream = session
+        .uid_fetch("1:*", "(X-GM-MSGID X-GM-THRID)")
+        .await
+        .map_err(convert)?;
+    while let Some(item) = stream.next().await {
+        let fetch = item.map_err(convert)?;
+        out.messages_read += 1;
+        if let Some(&thread) = fetch.gmail_thr_id() {
+            out.with_thread_id += 1;
+            threads.insert(thread);
+            if fetch.gmail_msg_id() == Some(&thread) {
+                out.same_as_message_id += 1;
+            }
+            if i64::try_from(thread).is_err() {
+                out.too_big_for_database += 1;
+            }
+        }
+    }
+    out.distinct_threads = threads.len();
+    Ok(out)
 }
 
 /// A folder attribute as Gmail sent it. Attributes are server flags, not user
