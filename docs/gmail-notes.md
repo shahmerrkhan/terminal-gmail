@@ -1,0 +1,55 @@
+# Gmail notes from a real run
+
+Results from one real run against a throwaway Gmail account. Shapes and counts only: no address, no message ID, no mail content.
+
+## Features advertised
+
+| Feature | Advertised |
+|---|---|
+| CONDSTORE | yes |
+| MOVE | yes |
+| UIDPLUS | yes |
+| COMPRESS=DEFLATE | yes |
+| X-GM-EXT-1 | yes |
+
+QRESYNC was not on the list we recorded, which matches the plan's assumption that it is unavailable.
+
+## Folders
+
+- INBOX and All Mail: 2 messages each, 2 unseen each.
+- Drafts, Important, Sent, Junk, Flagged, Trash: 0 messages.
+- User labels: 0.
+
+Every folder reports the same highestmodseq (1529 before the test). Gmail keeps one change counter for the whole account, not one per folder.
+
+## Label removal test
+
+Run on the newest inbox message.
+
+| Point | Message modseq | All Mail highestmodseq |
+|---|---|---|
+| Before | 1529 | 1529 |
+| After removing the Inbox label | 1535 | 1547 |
+| After restoring it | 1580 | 1592 |
+
+- Modseq moved on label removal: yes, for both the message and the folder.
+- Inbox label gone after removal: yes.
+- Message still in All Mail: yes.
+- Label restored: yes.
+
+The numbers jump by more than 1 per change. The counter is account-wide, so other activity moves it too. Treat modseq as "higher means newer", never as a count of changes.
+
+## Quirks found while building step 4
+
+- The library gives the label as `\\Inbox`, with two backslashes.
+- `UID SEARCH X-GM-LABELS \Inbox` found nothing on real Gmail. We read labels with FETCH and filter locally.
+- The library hides a refused STORE. We verify a change by reading the message back.
+
+## What this means for the plan's assumptions
+
+- **Open question 1 is answered.** Label changes do move MODSEQ, and removing the Inbox label archives the message as expected (it stays in All Mail).
+- **Step 8 (finding removed mail by comparing ID lists, no QRESYNC):** still the right approach. CONDSTORE is available, so modseq can tell sync which messages changed. Removals still need the ID-list comparison. Because modseq is one counter for the whole account, one saved value is enough, not one per folder.
+- **Step 10:** MOVE and UIDPLUS are advertised, so they can be used. A label change is visible in modseq, so sync can notice changes made elsewhere. Writes must be verified by reading back, since a refused STORE is hidden by the library.
+- **Step 13:** COMPRESS=DEFLATE is available. Open question 2 (does Gmail count compressed or uncompressed bytes) is not answered by this run, so we keep counting uncompressed.
+- No result contradicts the plan lines read for this note.
+- Not answered: open questions 2 to 5.
