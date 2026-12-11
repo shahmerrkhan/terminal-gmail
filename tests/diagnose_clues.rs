@@ -32,9 +32,9 @@ async fn connect(fake: GmailFake) -> (Session<DuplexStream>, GmailFake) {
     )
 }
 
-fn search_misses() -> GmailOptions {
+fn label_hidden() -> GmailOptions {
     GmailOptions {
-        search_finds_nothing: true,
+        hide_inbox_label: true,
         user_label_on_inbox: true,
         ..GmailOptions::default()
     }
@@ -51,7 +51,7 @@ async fn run(options: GmailOptions) -> (DiagnoseError, GmailFake) {
 
 #[tokio::test]
 async fn diagnose_clues_replace_the_inbox_empty_message() {
-    let (error, fake) = run(search_misses()).await;
+    let (error, fake) = run(label_hidden()).await;
     assert!(
         matches!(error, DiagnoseError::InboxMessageNotFound(_)),
         "got {error:?}"
@@ -61,9 +61,9 @@ async fn diagnose_clues_replace_the_inbox_empty_message() {
     for expected in [
         "INBOX messages (STATUS): 3",
         "All Mail messages (STATUS): 4",
-        "Inbox label search hits: 0",
-        "All Mail messages read: 4 (without any label: 1)",
-        "x3",
+        "Messages with the Inbox label found: 0",
+        "All Mail messages read: 4 (without any label: 0)",
+        "Sent\" x1",
         "Other labels (names not shown): 3",
         "\\All x1",
         "\\HasNoChildren x",
@@ -78,7 +78,7 @@ async fn diagnose_clues_replace_the_inbox_empty_message() {
         .commands
         .join("\n")
         .to_uppercase();
-    assert!(commands.contains("UID FETCH 1:* (X-GM-LABELS)"));
+    assert!(commands.contains("UID FETCH 1:* (X-GM-MSGID X-GM-LABELS)"));
     for word in ["STORE", "BODY", "RFC822", "\\SEEN", "FLAGS", "ENVELOPE"] {
         assert!(!commands.contains(word), "clue run sent {word}");
     }
@@ -90,12 +90,12 @@ async fn diagnose_clues_show_no_label_names_and_log_stays_clean() {
     let _ = fs::remove_dir_all(&dir);
     logging::init_with_level(&dir, LevelFilter::Trace).unwrap();
 
-    let (error, _) = run(search_misses()).await;
+    let (error, _) = run(label_hidden()).await;
     let shown = format!("{error}\n{error:?}");
     log::logger().flush();
     let log = fs::read_to_string(logging::log_path(&dir)).unwrap_or_default();
     assert!(
-        log.contains("inbox search found nothing"),
+        log.contains("no inbox-labelled message found"),
         "the log has the count line"
     );
     for needle in ["Secret Project", SECRET, ADDRESS] {

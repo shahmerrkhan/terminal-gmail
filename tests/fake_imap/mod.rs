@@ -3,7 +3,7 @@
 //! just enough to greet, take a LOGIN, and say goodbye.
 //! No real mailbox and no network are involved.
 //!
-//! `start_gmail` further down is a richer fake that behaves like Gmail.
+//! `start_gmail` further down is a richer, Gmail-strict fake.
 
 #![allow(dead_code)]
 
@@ -108,9 +108,20 @@ fn parse_quoted(text: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------
-// A fake that behaves like Gmail: capabilities, folders with markers,
-// MODSEQ, X-GM-LABELS and label changes. It keeps its mailbox in memory
-// and records every command so tests can check what was (not) asked.
+// A fake that behaves like Gmail: capabilities, the full set of special-use
+// folders, a selected folder, separate UID numbers for INBOX and All Mail,
+// MODSEQ, X-GM-LABELS as Gmail sends them, and strict search and label
+// commands. It keeps its mailbox in memory and records every command so
+// tests can check what was (not) asked.
+//
+// Rule of thumb for strictness: a search criterion the fake does not know
+// returns an empty answer, like Gmail does, instead of an error.
+//
+// GUESS, not yet confirmed: `X-GM-LABELS \Inbox` finds nothing in the fake
+// unless `label_search_finds_inbox` is set. This is based on ONE real
+// observation (`diagnose --write` on a throwaway account, commit 929bfb8:
+// 2 messages carried the Inbox label, the search returned 0 hits). The cause
+// on the real server is not known. Check it against the next real run.
 // ---------------------------------------------------------------------
 
 pub struct GmailOptions {
@@ -124,10 +135,19 @@ pub struct GmailOptions {
     pub modseq_static: bool,
     /// FETCH is refused while the Inbox label is removed.
     pub fail_fetch_while_removed: bool,
-    /// Opt-in, off by default: the label search finds nothing.
-    pub search_finds_nothing: bool,
+    /// Opt-in, off by default: FETCH leaves the Inbox label out of the list.
+    pub hide_inbox_label: bool,
     /// Opt-in, off by default: inbox messages also carry a user label.
     pub user_label_on_inbox: bool,
+    /// GUESS (see above): off, so `X-GM-LABELS \Inbox` finds nothing.
+    pub label_search_finds_inbox: bool,
+    /// Removing a label is refused.
+    pub refuse_removal: bool,
+    /// Adding a label with the plain `\Inbox` form is refused (the quoted
+    /// form works).
+    pub refuse_restore_atom: bool,
+    /// Every attempt to add a label is refused.
+    pub refuse_restore: bool,
 }
 
 impl Default for GmailOptions {
@@ -139,17 +159,42 @@ impl Default for GmailOptions {
             inbox_empty: false,
             modseq_static: false,
             fail_fetch_while_removed: false,
-            search_finds_nothing: false,
+            hide_inbox_label: false,
             user_label_on_inbox: false,
+            label_search_finds_inbox: false,
+            refuse_removal: false,
+            refuse_restore_atom: false,
+            refuse_restore: false,
         }
     }
 }
 
+/// The two folders the fake can select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FakeFolder {
+    Inbox,
+    AllMail,
+}
+
 pub struct GmailMessage {
-    pub uid: u32,
+    /// The UID in All Mail.
+    pub all_uid: u32,
+    /// The UID in INBOX, if the message is in the inbox. A different number
+    /// space from `all_uid`.
+    pub inbox_uid: Option<u32>,
     pub msg_id: u64,
     pub in_inbox: bool,
     pub modseq: u64,
+    /// Other system labels, exactly as Gmail writes them in FETCH.
+    pub extra_labels: Vec<&'static str>,
+}
+
+/// One STORE the client sent.
+#[derive(Clone, Debug)]
+pub struct StoreCall {
+    pub folder: FakeFolder,
+    pub uid: u32,
+    pub command: String,
 }
 
 pub struct GmailState {
@@ -157,11 +202,15 @@ pub struct GmailState {
     pub modseq: u64,
     /// Every command line the client sent, tag removed.
     pub commands: Vec<String>,
+    pub stores: Vec<StoreCall>,
+    /// Commands refused because no folder was selected.
+    pub unselected_refusals: u32,
+    next_inbox_uid: u32,
 }
 
 impl GmailState {
-    pub fn message(&self, uid: u32) -> &GmailMessage {
-        self.messages.iter().find(|m| m.uid == uid).unwrap()
+    pub fn message(&self, msg_id: u64) -> &GmailMessage {
+        self.messages.iter().find(|m| m.msg_id == msg_id).unwrap()
     }
 }
 
@@ -173,26 +222,39 @@ pub struct GmailFake {
 pub fn start_gmail(options: GmailOptions) -> GmailFake {
     let (client, server) = duplex(64 * 1024);
     let mut messages = Vec::new();
+    let mut next_inbox_uid = 1;
     if !options.inbox_empty {
-        for uid in [10, 11, 12] {
+        for all_uid in [10u32, 11, 12] {
             messages.push(GmailMessage {
-                uid,
-                msg_id: 1_000_000 + u64::from(uid),
+                all_uid,
+                inbox_uid: Some(next_inbox_uid),
+                msg_id: 1_000_000 + u64::from(all_uid),
                 in_inbox: true,
-                modseq: 100 + u64::from(uid),
+                modseq: 100 + u64::from(all_uid),
+                extra_labels: if all_uid == 11 {
+                    vec!["\"\\\\Important\""]
+                } else {
+                    Vec::new()
+                },
             });
+            next_inbox_uid += 1;
         }
     }
     messages.push(GmailMessage {
-        uid: 13,
+        all_uid: 13,
+        inbox_uid: None,
         msg_id: 1_000_013,
         in_inbox: false,
         modseq: 90,
+        extra_labels: vec!["\"\\\\Sent\""],
     });
     let state = Arc::new(Mutex::new(GmailState {
         messages,
         modseq: 200,
         commands: Vec::new(),
+        stores: Vec::new(),
+        unselected_refusals: 0,
+        next_inbox_uid,
     }));
     let shared = Arc::clone(&state);
     tokio::spawn(async move {
@@ -204,6 +266,13 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
     }
 }
 
+/// What one connection remembers.
+struct Conn {
+    /// The Inbox label was removed and not yet put back.
+    removed: bool,
+    selected: Option<FakeFolder>,
+}
+
 async fn serve_gmail(
     stream: DuplexStream,
     options: GmailOptions,
@@ -212,7 +281,10 @@ async fn serve_gmail(
     let (read, mut write) = tokio::io::split(stream);
     let mut lines = BufReader::new(read).lines();
     write.write_all(b"* OK Fake Gmail ready\r\n").await.ok()?;
-    let mut removed = false;
+    let mut conn = Conn {
+        removed: false,
+        selected: None,
+    };
     while let Ok(Some(line)) = lines.next_line().await {
         let mut parts = line.splitn(2, ' ');
         let tag = parts.next()?.to_string();
@@ -227,7 +299,7 @@ async fn serve_gmail(
                 rest.clone()
             };
             st.commands.push(kept);
-            gmail_reply(&tag, &rest, &upper, &options, &mut st, &mut removed)
+            gmail_reply(&tag, &rest, &upper, &options, &mut st, &mut conn)
         };
         write.write_all(reply.as_bytes()).await.ok()?;
         if upper.starts_with("LOGOUT") {
@@ -237,16 +309,143 @@ async fn serve_gmail(
     Some(())
 }
 
+/// The messages visible in a folder with their UID there, lowest UID first.
+fn visible(st: &GmailState, folder: FakeFolder) -> Vec<(u32, usize)> {
+    let mut out: Vec<(u32, usize)> = st
+        .messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| match folder {
+            FakeFolder::AllMail => Some((m.all_uid, i)),
+            FakeFolder::Inbox => m.inbox_uid.map(|u| (u, i)),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The labels of a message as FETCH writes them.
+fn labels_of(m: &GmailMessage, options: &GmailOptions) -> Vec<String> {
+    let mut labels = Vec::new();
+    if m.in_inbox {
+        if !options.hide_inbox_label {
+            labels.push("\"\\\\Inbox\"".to_string());
+        }
+        if options.user_label_on_inbox {
+            labels.push("\"Secret Project\"".to_string());
+        }
+    }
+    labels.extend(m.extra_labels.iter().map(|l| (*l).to_string()));
+    labels
+}
+
+fn number(text: &str, max: u32) -> u32 {
+    if text == "*" {
+        max
+    } else {
+        text.parse().unwrap_or(0)
+    }
+}
+
+/// Is `uid` in an IMAP sequence set such as `5`, `1:*` or `3,7:9`?
+fn in_set(set: &str, uid: u32, max: u32) -> bool {
+    set.split(',').any(|part| match part.split_once(':') {
+        Some((a, b)) => {
+            let (a, b) = (number(a, max), number(b, max));
+            (a.min(b)..=a.max(b)).contains(&uid)
+        }
+        None => number(part, max) == uid,
+    })
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Gmail-strict search: one known criterion, written the way Gmail takes it.
+/// Anything else matches nothing. Returns UIDs in the selected folder.
+fn search(rest: &str, options: &GmailOptions, st: &GmailState, folder: FakeFolder) -> Vec<u32> {
+    let criterion = rest.get("UID SEARCH ".len()..).unwrap_or("").trim();
+    let (word, arg) = match criterion.split_once(' ') {
+        Some((w, a)) => (w.to_ascii_uppercase(), a.trim()),
+        None => (criterion.to_ascii_uppercase(), ""),
+    };
+    let rows = visible(st, folder);
+    let max = rows.last().map_or(0, |r| r.0);
+    let keep = |test: &dyn Fn(&GmailMessage) -> bool| -> Vec<u32> {
+        rows.iter()
+            .filter(|(_, i)| test(&st.messages[*i]))
+            .map(|(u, _)| *u)
+            .collect()
+    };
+    match word.as_str() {
+        "ALL" if arg.is_empty() => keep(&|_| true),
+        "X-GM-MSGID" if is_digits(arg) => {
+            let id: u64 = arg.parse().unwrap_or(0);
+            keep(&|m| m.msg_id == id)
+        }
+        // Thread IDs: the fake gives each message its own thread.
+        "X-GM-THRID" if is_digits(arg) => {
+            let id: u64 = arg.parse().unwrap_or(0);
+            keep(&|m| m.msg_id + 5_000_000 == id)
+        }
+        "UID" if !arg.is_empty() => rows
+            .iter()
+            .filter(|(u, _)| in_set(arg, *u, max))
+            .map(|(u, _)| *u)
+            .collect(),
+        "X-GM-LABELS" => match arg {
+            "\\Inbox" | "\"\\\\Inbox\"" if options.label_search_finds_inbox => {
+                keep(&|m| m.in_inbox)
+            }
+            "\"Secret Project\"" if options.user_label_on_inbox => keep(&|m| m.in_inbox),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// How a label was written in a STORE command.
+#[derive(PartialEq, Eq)]
+enum LabelForm {
+    /// `\Inbox`
+    Atom,
+    /// `"\\Inbox"`
+    Quoted,
+    /// Anything else. Not the system Inbox label.
+    Other,
+}
+
+fn label_form(rest: &str) -> LabelForm {
+    let inner = match (rest.find('('), rest.rfind(')')) {
+        (Some(a), Some(b)) if a < b => rest[a + 1..b].trim(),
+        _ => "",
+    };
+    match inner {
+        "\\Inbox" => LabelForm::Atom,
+        "\"\\\\Inbox\"" => LabelForm::Quoted,
+        _ => LabelForm::Other,
+    }
+}
+
 fn gmail_reply(
     tag: &str,
     rest: &str,
     upper: &str,
     options: &GmailOptions,
     st: &mut GmailState,
-    removed: &mut bool,
+    conn: &mut Conn,
 ) -> String {
     let inbox_count = st.messages.iter().filter(|m| m.in_inbox).count() as u32;
     let all_count = st.messages.len() as u32 + options.extra_all_mail;
+    let needs_folder = upper.starts_with("UID ");
+    let folder = match (needs_folder, conn.selected) {
+        (true, None) => {
+            st.unselected_refusals += 1;
+            return format!("{tag} BAD [CLIENTBUG] Command received in Invalid state.\r\n");
+        }
+        (_, f) => f.unwrap_or(FakeFolder::AllMail),
+    };
     if upper.starts_with("LOGIN ") {
         format!("{tag} OK LOGIN completed\r\n")
     } else if upper.starts_with("CAPABILITY") {
@@ -258,8 +457,13 @@ fn gmail_reply(
         format!(
             "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
              * LIST (\\Noselect \\HasChildren) \"/\" \"[Gmail]\"\r\n\
-             * LIST (\\HasNoChildren \\All) \"/\" \"{}\"\r\n\
+             * LIST (\\All \\HasNoChildren) \"/\" \"{}\"\r\n\
+             * LIST (\\Drafts \\HasNoChildren) \"/\" \"[Gmail]/Drafts\"\r\n\
+             * LIST (\\HasNoChildren \\Important) \"/\" \"[Gmail]/Important\"\r\n\
              * LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Sent Mail\"\r\n\
+             * LIST (\\HasNoChildren \\Junk) \"/\" \"[Gmail]/Spam\"\r\n\
+             * LIST (\\Flagged \\HasNoChildren) \"/\" \"[Gmail]/Starred\"\r\n\
+             * LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Bin\"\r\n\
              * LIST (\\HasNoChildren) \"/\" \"Secret Project\"\r\n\
              {tag} OK Success\r\n",
             options.all_mail_name
@@ -278,80 +482,119 @@ fn gmail_reply(
              {tag} OK Success\r\n",
             st.modseq
         )
-    } else if upper.starts_with("SELECT ") {
+    } else if upper.starts_with("SELECT ") || upper.starts_with("EXAMINE ") {
+        let name = parse_quoted(rest).into_iter().next().unwrap_or_default();
+        let (picked, count) = if name == "INBOX" {
+            (FakeFolder::Inbox, inbox_count)
+        } else if name == options.all_mail_name {
+            (FakeFolder::AllMail, all_count)
+        } else {
+            return format!("{tag} NO [NONEXISTENT] Unknown Mailbox\r\n");
+        };
+        conn.selected = Some(picked);
+        let mode = if upper.starts_with("SELECT ") {
+            "READ-WRITE] SELECT"
+        } else {
+            "READ-ONLY] EXAMINE"
+        };
         format!(
-            "* {all_count} EXISTS\r\n* FLAGS (\\Seen)\r\n\
+            "* {count} EXISTS\r\n* FLAGS (\\Seen)\r\n\
              * OK [UIDVALIDITY 1] ok\r\n* OK [HIGHESTMODSEQ {}] ok\r\n\
-             {tag} OK [READ-WRITE] SELECT completed\r\n",
+             {tag} OK [{mode} completed\r\n",
             st.modseq
         )
     } else if upper.starts_with("UID SEARCH") {
-        let uids: Vec<String> = st
-            .messages
+        let uids: Vec<String> = search(rest, options, st, folder)
             .iter()
-            .filter(|m| m.in_inbox && !options.search_finds_nothing)
-            .map(|m| m.uid.to_string())
+            .map(u32::to_string)
             .collect();
-        format!("* SEARCH {}\r\n{tag} OK Success\r\n", uids.join(" "))
+        if uids.is_empty() {
+            format!("* SEARCH\r\n{tag} OK Success\r\n")
+        } else {
+            format!("* SEARCH {}\r\n{tag} OK Success\r\n", uids.join(" "))
+        }
     } else if upper.starts_with("UID FETCH ") {
-        if options.fail_fetch_while_removed && *removed {
+        if options.fail_fetch_while_removed && conn.removed {
             return format!("{tag} NO [SERVERBUG] try later\r\n");
         }
-        if rest.contains(" 1:* ") {
-            // Labels of every message, as the clue gathering asks for them.
-            let mut out = String::new();
-            for (i, m) in st.messages.iter().enumerate() {
-                let mut labels: Vec<&str> = Vec::new();
-                if m.in_inbox {
-                    labels.push("\"\\\\Inbox\"");
-                    if options.user_label_on_inbox {
-                        labels.push("\"Secret Project\"");
-                    }
-                }
-                out.push_str(&format!(
-                    "* {} FETCH (UID {} X-GM-LABELS ({}))\r\n",
-                    i + 1,
-                    m.uid,
-                    labels.join(" ")
+        let set = rest.split_whitespace().nth(2).unwrap_or("");
+        let rows = visible(st, folder);
+        let max = rows.last().map_or(0, |r| r.0);
+        let mut out = String::new();
+        for (seq, (uid, i)) in rows.iter().enumerate() {
+            if !in_set(set, *uid, max) {
+                continue;
+            }
+            let m = &st.messages[*i];
+            let mut items = format!("UID {uid}");
+            if upper.contains("X-GM-MSGID") {
+                items.push_str(&format!(" X-GM-MSGID {}", m.msg_id));
+            }
+            if upper.contains("X-GM-LABELS") {
+                items.push_str(&format!(
+                    " X-GM-LABELS ({})",
+                    labels_of(m, options).join(" ")
                 ));
             }
-            return format!("{out}{tag} OK Success\r\n");
-        }
-        let uid = uid_arg(rest);
-        match st.messages.iter().find(|m| m.uid == uid) {
-            Some(m) => {
-                let labels = if m.in_inbox { "(\"\\\\Inbox\")" } else { "()" };
-                format!(
-                    "* 1 FETCH (UID {} X-GM-MSGID {} X-GM-LABELS {labels} MODSEQ ({}))\r\n\
-                     {tag} OK Success\r\n",
-                    m.uid, m.msg_id, m.modseq
-                )
+            if upper.contains("MODSEQ") {
+                items.push_str(&format!(" MODSEQ ({})", m.modseq));
             }
-            None => format!("{tag} OK Success\r\n"),
+            out.push_str(&format!("* {} FETCH ({items})\r\n", seq + 1));
         }
+        format!("{out}{tag} OK Success\r\n")
     } else if upper.starts_with("UID STORE ") {
-        let uid = uid_arg(rest);
-        let add = upper.contains(" +X-GM-LABELS");
-        let bump = if options.modseq_static { 0 } else { 1 };
-        st.modseq += bump;
-        let modseq = st.modseq;
-        if let Some(m) = st.messages.iter_mut().find(|m| m.uid == uid) {
-            m.in_inbox = add;
-            m.modseq += bump;
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let uid: u32 = words.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);
+        let add = match words.get(3).map(|w| w.to_ascii_uppercase()).as_deref() {
+            Some("+X-GM-LABELS") => true,
+            Some("-X-GM-LABELS") => false,
+            _ => return format!("{tag} BAD [CLIENTBUG] Could not parse command\r\n"),
+        };
+        let form = label_form(rest);
+        st.stores.push(StoreCall {
+            folder,
+            uid,
+            command: rest.to_string(),
+        });
+        let refused = (!add && options.refuse_removal)
+            || add
+                && (options.refuse_restore
+                    || (options.refuse_restore_atom && form == LabelForm::Atom));
+        if refused {
+            return format!("{tag} NO [SERVERBUG] try later\r\n");
         }
-        *removed = !add;
-        format!("* 1 FETCH (UID {uid} MODSEQ ({modseq}))\r\n{tag} OK Success\r\n")
+        let target = visible(st, folder)
+            .into_iter()
+            .find(|(u, _)| *u == uid)
+            .map(|(_, i)| i);
+        let mut seq = 0;
+        if let (Some(i), true) = (target, form != LabelForm::Other) {
+            let bump = if options.modseq_static { 0 } else { 1 };
+            st.modseq += bump;
+            seq = i + 1;
+            let fresh_uid = st.next_inbox_uid;
+            let m = &mut st.messages[i];
+            m.modseq += bump;
+            m.in_inbox = add;
+            if add {
+                m.inbox_uid = Some(fresh_uid);
+            } else {
+                m.inbox_uid = None;
+            }
+            if add {
+                st.next_inbox_uid += 1;
+            }
+            conn.removed = !add;
+        }
+        let modseq = st.modseq;
+        if seq == 0 {
+            format!("{tag} OK Success\r\n")
+        } else {
+            format!("* {seq} FETCH (UID {uid} MODSEQ ({modseq}))\r\n{tag} OK Success\r\n")
+        }
     } else if upper.starts_with("LOGOUT") {
         format!("* BYE Fake Gmail signing off\r\n{tag} OK LOGOUT completed\r\n")
     } else {
         format!("{tag} BAD unknown command\r\n")
     }
-}
-
-/// The UID in `UID FETCH 12 (...)` or `UID STORE 12 ...`.
-fn uid_arg(rest: &str) -> u32 {
-    rest.split_whitespace()
-        .nth(2)
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
 }
