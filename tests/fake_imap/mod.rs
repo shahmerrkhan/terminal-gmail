@@ -183,6 +183,13 @@ pub struct GmailMessage {
     /// space from `all_uid`.
     pub inbox_uid: Option<u32>,
     pub msg_id: u64,
+    /// The Gmail conversation ID (X-GM-THRID). Gives each message its own
+    /// thread unless a test sets two messages to the same number.
+    /// GUESS, not yet confirmed: that Gmail answers `X-GM-THRID n` in FETCH
+    /// in this shape, and that the first message of a thread has a number
+    /// different from its message ID. Check against the next real
+    /// `diagnose` run (step 5).
+    pub thread_id: u64,
     pub in_inbox: bool,
     pub modseq: u64,
     /// Other system labels, exactly as Gmail writes them in FETCH.
@@ -229,6 +236,7 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
                 all_uid,
                 inbox_uid: Some(next_inbox_uid),
                 msg_id: 1_000_000 + u64::from(all_uid),
+                thread_id: 1_000_000 + u64::from(all_uid) + 5_000_000,
                 in_inbox: true,
                 modseq: 100 + u64::from(all_uid),
                 extra_labels: if all_uid == 11 {
@@ -244,6 +252,7 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
         all_uid: 13,
         inbox_uid: None,
         msg_id: 1_000_013,
+        thread_id: 1_000_013 + 5_000_000,
         in_inbox: false,
         modseq: 90,
         extra_labels: vec!["\"\\\\Sent\""],
@@ -387,7 +396,7 @@ fn search(rest: &str, options: &GmailOptions, st: &GmailState, folder: FakeFolde
         // Thread IDs: the fake gives each message its own thread.
         "X-GM-THRID" if is_digits(arg) => {
             let id: u64 = arg.parse().unwrap_or(0);
-            keep(&|m| m.msg_id + 5_000_000 == id)
+            keep(&|m| m.thread_id == id)
         }
         "UID" if !arg.is_empty() => rows
             .iter()
@@ -529,6 +538,9 @@ fn gmail_reply(
             let mut items = format!("UID {uid}");
             if upper.contains("X-GM-MSGID") {
                 items.push_str(&format!(" X-GM-MSGID {}", m.msg_id));
+            }
+            if upper.contains("X-GM-THRID") {
+                items.push_str(&format!(" X-GM-THRID {}", m.thread_id));
             }
             if upper.contains("X-GM-LABELS") {
                 items.push_str(&format!(

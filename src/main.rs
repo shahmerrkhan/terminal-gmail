@@ -247,6 +247,10 @@ async fn diagnose_checks<S: Secure>(
         .await
         .map_err(|e| e.to_string())?;
     print!("{}", report.render());
+    match diagnose::thread_counts(session, &report).await {
+        Ok(threads) => print!("{}", threads.render()),
+        Err(error) => println!("Thread IDs: not read. {error}"),
+    }
     if !write {
         return Ok(());
     }
