@@ -55,12 +55,22 @@ pub fn default_dir() -> Option<PathBuf> {
 }
 
 pub fn init(dir: &Path) -> io::Result<()> {
+    init_with_level(dir, LevelFilter::Info)
+}
+
+/// Like `init`, with a chosen level. Tests use `Trace`, the highest, to prove
+/// that nothing secret reaches the file even when everything is switched on.
+pub fn init_with_level(dir: &Path, level: LevelFilter) -> io::Result<()> {
     let logger = FileLogger {
         file: Mutex::new(open_log_file(dir)?),
     };
     log::set_boxed_logger(Box::new(logger)).map_err(io::Error::other)?;
-    log::set_max_level(LevelFilter::Info);
+    log::set_max_level(level);
     Ok(())
+}
+
+pub fn log_path(dir: &Path) -> PathBuf {
+    dir.join(FILE_NAME)
 }
 
 /// Opens the log for appending, readable only by the current user on Unix.

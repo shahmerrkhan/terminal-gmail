@@ -1,0 +1,7 @@
+//! Terminal Gmail. The program in `main.rs` is a thin shell around this.
+
+pub mod imap;
+pub mod logging;
+pub mod secrets;
+pub mod store;
+pub mod ui;
