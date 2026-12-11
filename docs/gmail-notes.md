@@ -65,6 +65,18 @@ Counts and findings only. No addresses, no real IDs.
 - Real Gmail's BODYSTRUCTURE, BODY.PEEK section replies, FLAGS and INTERNALDATE were all read correctly: no message ended up "not returned".
 - Not tested on real Gmail: Ctrl-C mid-run, the 2,000-message guard, and a refused message (the mailbox only has 4 messages).
 
+## Step 7a real run (throwaway Gmail)
+
+Counts and findings only. No addresses, no real IDs.
+
+- Test values (the three test-only variables): limit 3,000 bytes, batch size 1, window 60 s. All Mail held 4 messages.
+- 1 message was saved, the limit was hit, and the app printed that the limit was reached with a retry time. It waited, resumed by itself, and reached 4 of 4. The run ended "Complete".
+- Ctrl-C during the wait stopped cleanly: the messages saved so far were kept and the prompt came back.
+- A restart remembered the spent budget: the saved bytes still counted, so it waited again before downloading, and what was already saved was not downloaded again.
+- Unseen counts (inbox 1, All Mail 1) matched the step 6 run, so nothing was marked read.
+- Wording problems the run showed, fixed in the next commit: "1 messages" (wrong singular), "in about less than a minute", a confusing "0 of 3 saved" after a restart (the count was for that run only, so it is now for the whole mailbox), and a retry time in UTC (it is now in the computer's local time).
+- Not tested on real Gmail: Gmail's real reply when it throttles (reaching the daily cap takes about 2.5 GB), Ctrl-C in the middle of a batch, and a wait of hours (the keep-alive and reconnect during a wait were only tested against the fake).
+
 ## What this means for the plan's assumptions
 
 - **Open question 1 is answered.** Label changes do move MODSEQ, and removing the Inbox label archives the message as expected (it stays in All Mail).
