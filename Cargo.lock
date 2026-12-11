@@ -1589,6 +1589,7 @@ dependencies = [
  "async-imap",
  "crossterm",
  "directories",
+ "futures-util",
  "getrandom 0.4.4",
  "keyring",
  "log",
