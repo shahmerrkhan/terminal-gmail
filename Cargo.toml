@@ -8,8 +8,14 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio", "compress"] }
+crossterm = "0.29.0"
 directories = "6"
 getrandom = "0.4.4"
 keyring = "4.2.0"
 log = { version = "0.4", features = ["std"] }
 rusqlite = { version = "0.40.2", features = ["bundled-sqlcipher-vendored-openssl"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.12"
