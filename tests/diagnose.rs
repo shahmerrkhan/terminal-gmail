@@ -7,7 +7,8 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 
 use async_imap::Session;
-use fake_imap::{GmailFake, GmailOptions, GmailState, start_gmail};
+use fake_imap::{FakeFolder, GmailFake, GmailOptions, GmailState, start_gmail};
+use futures_util::StreamExt;
 use log::LevelFilter;
 use terminal_gmail::diagnose::{DiagnoseError, MAX_WRITE_MESSAGES, read_only, write_test};
 use terminal_gmail::imap::connect::login;
@@ -101,9 +102,148 @@ async fn diagnose_write_moves_modseq_and_restores() {
     assert!(written.restored);
     assert!(written.render().contains("message=yes folder=yes"));
     let st = fake.state.lock().unwrap();
-    assert!(st.message(12).in_inbox, "the label is back");
-    assert!(st.message(11).in_inbox, "other messages are untouched");
+    assert!(st.message(1_000_012).in_inbox, "the label is back");
+    assert!(
+        st.message(1_000_011).in_inbox,
+        "other messages are untouched"
+    );
     assert_eq!(st.modseq, 202, "one removal and one restore");
+    assert_eq!(
+        st.unselected_refusals, 0,
+        "no command before a folder was selected"
+    );
+}
+
+/// The bug from the first real run: Gmail's label search for the Inbox
+/// finds nothing, yet the inbox has messages. The fake models that (a guess
+/// from one real observation, see `tests/fake_imap/mod.rs`). The write test
+/// must not depend on that search.
+#[tokio::test]
+async fn diagnose_write_works_when_gmail_label_search_finds_nothing() {
+    let (mut session, fake) = connect(start_gmail(GmailOptions::default())).await;
+    let report = read_only(&mut session).await.unwrap();
+
+    // The fake really does answer that search with nothing.
+    let all_mail = report.all_mail_name().unwrap().to_string();
+    session.select(&all_mail).await.unwrap();
+    let hits = session.uid_search("X-GM-LABELS \\Inbox").await.unwrap();
+    assert!(
+        hits.is_empty(),
+        "the fake's label search should find nothing"
+    );
+
+    let written = write_test(&mut session, &report, ADDRESS, ADDRESS)
+        .await
+        .unwrap();
+    assert_eq!(written.message_id, Some(1_000_012));
+    assert!(written.left_inbox);
+    assert!(written.restored);
+    assert!(fake.state.lock().unwrap().message(1_000_012).in_inbox);
+}
+
+/// INBOX and All Mail number their messages differently. Message 1_000_012 is
+/// UID 12 in All Mail but UID 3 in INBOX; the label change must use 12.
+#[tokio::test]
+async fn diagnose_write_stores_with_all_mail_uid() {
+    let (mut session, fake) = connect(start_gmail(GmailOptions::default())).await;
+    let report = read_only(&mut session).await.unwrap();
+    write_test(&mut session, &report, ADDRESS, ADDRESS)
+        .await
+        .unwrap();
+    let st = fake.state.lock().unwrap();
+    assert!(!st.stores.is_empty());
+    for call in &st.stores {
+        assert_eq!(call.folder, FakeFolder::AllMail, "{}", call.command);
+        assert_eq!(call.uid, 12, "{}", call.command);
+    }
+}
+
+/// The fake refuses folder commands before a folder is selected, so a
+/// forgotten SELECT shows up as a failure.
+#[tokio::test]
+async fn diagnose_fake_refuses_commands_before_select() {
+    let (mut session, fake) = connect(start_gmail(GmailOptions::default())).await;
+    let mut rows = 0;
+    if let Ok(mut stream) = session.uid_fetch("1:*", "(X-GM-LABELS)").await {
+        while let Some(item) = stream.next().await {
+            if item.is_ok() {
+                rows += 1;
+            }
+        }
+    }
+    assert_eq!(rows, 0, "nothing may come back before SELECT");
+    assert_eq!(fake.state.lock().unwrap().unselected_refusals, 1);
+}
+
+/// The plain `\Inbox` form is refused when putting the label back: the
+/// quoted form is tried once and works.
+#[tokio::test]
+async fn diagnose_restore_retries_with_quoted_label() {
+    let options = GmailOptions {
+        refuse_restore_atom: true,
+        ..GmailOptions::default()
+    };
+    let (mut session, fake) = connect(start_gmail(options)).await;
+    let report = read_only(&mut session).await.unwrap();
+    let written = write_test(&mut session, &report, ADDRESS, ADDRESS)
+        .await
+        .unwrap();
+    assert!(written.restored);
+    let st = fake.state.lock().unwrap();
+    assert!(st.message(1_000_012).in_inbox);
+    let adds: Vec<&str> = st
+        .stores
+        .iter()
+        .map(|c| c.command.as_str())
+        .filter(|c| c.contains("+X-GM-LABELS"))
+        .collect();
+    assert_eq!(adds.len(), 2, "one refused try and one retry: {adds:?}");
+    assert!(adds[0].ends_with("(\\Inbox)"));
+    assert!(adds[1].ends_with("(\"\\\\Inbox\")"));
+}
+
+/// Gmail refuses the removal: the run stops with nothing changed. (The
+/// library drops the server's NO, so the run notices by reading the message.)
+#[tokio::test]
+async fn diagnose_refused_removal_stops_with_nothing_changed() {
+    let options = GmailOptions {
+        refuse_removal: true,
+        ..GmailOptions::default()
+    };
+    let (mut session, fake) = connect(start_gmail(options)).await;
+    let report = read_only(&mut session).await.unwrap();
+    let error = write_test(&mut session, &report, ADDRESS, ADDRESS)
+        .await
+        .unwrap_err();
+    assert_eq!(error, DiagnoseError::Refused);
+    let st = fake.state.lock().unwrap();
+    assert!(st.message(1_000_012).in_inbox);
+    assert_eq!(st.modseq, 200, "nothing was changed");
+}
+
+/// Every restore attempt is refused: the run says so, with the message ID.
+#[tokio::test]
+async fn diagnose_restore_failed_names_the_message() {
+    let options = GmailOptions {
+        refuse_restore: true,
+        ..GmailOptions::default()
+    };
+    let (mut session, fake) = connect(start_gmail(options)).await;
+    let report = read_only(&mut session).await.unwrap();
+    let error = write_test(&mut session, &report, ADDRESS, ADDRESS)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        DiagnoseError::RestoreFailed {
+            message_id: Some(1_000_012)
+        }
+    );
+    assert!(error.to_string().contains("1000012"));
+    assert!(
+        !fake.state.lock().unwrap().message(1_000_012).in_inbox,
+        "the fake refused, so the label really is still removed"
+    );
 }
 
 #[tokio::test]
@@ -138,7 +278,7 @@ async fn diagnose_write_restores_label_after_error() {
         DiagnoseError::Refused | DiagnoseError::Unexpected
     ));
     assert!(
-        fake.state.lock().unwrap().message(12).in_inbox,
+        fake.state.lock().unwrap().message(1_000_012).in_inbox,
         "the label must be put back even though a step failed"
     );
 }
