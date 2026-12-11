@@ -1,0 +1,350 @@
+//! The encrypted local mail database (SQLCipher).
+//!
+//! Opening never deletes or recreates anything: a wrong key is an error and
+//! the file is left exactly as it was. Never log what is stored here: only
+//! errors, counts and internal ID numbers.
+
+pub mod schema;
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+
+use crate::secrets::DbKey;
+
+const APP_PASSWORD_NAME: &str = "app_password";
+
+#[derive(Debug)]
+pub enum StoreError {
+    /// The key does not open this file (or it is not one of our databases).
+    WrongKey,
+    /// The database was made by a newer version of the app.
+    NewerSchema {
+        found: u32,
+        known: u32,
+    },
+    Io(io::Error),
+    Sqlite(rusqlite::Error),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongKey => f.write_str("the database key is wrong; nothing was changed"),
+            Self::NewerSchema { found, known } => write!(
+                f,
+                "the database is version {found} but this app only knows up to {known}"
+            ),
+            Self::Io(error) => write!(f, "database file error: {error}"),
+            Self::Sqlite(error) => write!(f, "database error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<io::Error> for StoreError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens the database at `path`, making it if it does not exist yet, and
+    /// brings it up to the latest layout.
+    pub fn open(path: &Path, key: &DbKey) -> Result<Self, StoreError> {
+        create_private_file(path)?;
+        let mut conn = Connection::open(path)?;
+        conn.execute_batch(&format!("PRAGMA key = {};", key.pragma_literal()))?;
+        // The first read is where a wrong key shows up.
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .map_err(|error| match error {
+                rusqlite::Error::SqliteFailure(e, _) if e.code == ErrorCode::NotADatabase => {
+                    StoreError::WrongKey
+                }
+                other => StoreError::Sqlite(other),
+            })?;
+        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+        schema::migrate(&mut conn)?;
+        Ok(Self { conn })
+    }
+
+    pub fn schema_version(&self) -> Result<u32, StoreError> {
+        schema::current_version(&self.conn)
+    }
+
+    pub fn add_account(&self, email: &str) -> Result<i64, StoreError> {
+        self.conn
+            .execute("INSERT INTO accounts (email) VALUES (?1)", [email])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Adds or updates one message. Mail text is untrusted, so control
+    /// characters are removed from the subject.
+    pub fn put_message(
+        &self,
+        account_id: i64,
+        gm_msgid: i64,
+        gm_thrid: i64,
+        subject: &str,
+    ) -> Result<(), StoreError> {
+        let subject: String = subject.chars().filter(|c| !c.is_control()).collect();
+        self.conn.execute(
+            "INSERT INTO messages (account_id, gm_msgid, gm_thrid, subject)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (account_id, gm_msgid)
+             DO UPDATE SET gm_thrid = ?3, subject = ?4",
+            params![account_id, gm_msgid, gm_thrid, subject],
+        )?;
+        Ok(())
+    }
+
+    pub fn message_subject(
+        &self,
+        account_id: i64,
+        gm_msgid: i64,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT subject FROM messages WHERE account_id = ?1 AND gm_msgid = ?2",
+                params![account_id, gm_msgid],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn message_count(&self) -> Result<u64, StoreError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))?;
+        Ok(count.unsigned_abs())
+    }
+
+    /// Only used when there is no keyring: the app password lives in the
+    /// encrypted database instead.
+    pub fn set_app_password(&self, password: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO secrets (name, value) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET value = ?2",
+            params![APP_PASSWORD_NAME, password],
+        )?;
+        Ok(())
+    }
+
+    pub fn app_password(&self) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM secrets WHERE name = ?1",
+                [APP_PASSWORD_NAME],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+}
+
+/// Makes the file, readable only by the current user on Unix, if it is not
+/// there yet. SQLite gives its `-wal` file the same permissions.
+fn create_private_file(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::key_from_passphrase;
+    use std::path::PathBuf;
+
+    const SUBJECT: &str = "Zebra-Quartz-7731 quarterly numbers";
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tg-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    }
+
+    fn key(text: &str) -> DbKey {
+        key_from_passphrase(text).unwrap()
+    }
+
+    #[test]
+    fn store_reopens_with_the_right_key() {
+        let dir = temp_dir("reopen");
+        let path = dir.join("mail.db");
+        {
+            let store = Store::open(&path, &key("right")).unwrap();
+            let account = store.add_account("me@example.test").unwrap();
+            store
+                .put_message(account, 1_700_000_000_000_000_001, 5, SUBJECT)
+                .unwrap();
+        }
+        let store = Store::open(&path, &key("right")).unwrap();
+        assert_eq!(store.schema_version().unwrap(), schema::latest_version());
+        assert_eq!(
+            store
+                .message_subject(1, 1_700_000_000_000_000_001)
+                .unwrap()
+                .as_deref(),
+            Some(SUBJECT)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_wrong_key_fails_and_deletes_nothing() {
+        let dir = temp_dir("wrong");
+        let path = dir.join("mail.db");
+        {
+            let store = Store::open(&path, &key("right")).unwrap();
+            let account = store.add_account("me@example.test").unwrap();
+            store.put_message(account, 1, 1, SUBJECT).unwrap();
+        }
+        let wal = dir.join("mail.db-wal");
+        let before: Vec<_> = [&path, &wal].iter().map(|p| fs::read(p).ok()).collect();
+
+        let error = Store::open(&path, &key("wrong")).err().unwrap();
+        assert!(matches!(error, StoreError::WrongKey));
+
+        let after: Vec<_> = [&path, &wal].iter().map(|p| fs::read(p).ok()).collect();
+        assert_eq!(before, after, "a failed open must not touch any file");
+        assert!(path.exists());
+        // The right key still works afterwards.
+        let store = Store::open(&path, &key("right")).unwrap();
+        assert_eq!(store.message_count().unwrap(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_subject_is_not_in_the_raw_files() {
+        let dir = temp_dir("raw");
+        let path = dir.join("mail.db");
+        let wal = dir.join("mail.db-wal");
+        let store = Store::open(&path, &key("right")).unwrap();
+        let account = store.add_account("me@example.test").unwrap();
+        store.put_message(account, 1, 1, SUBJECT).unwrap();
+        store.set_app_password("test-app-password-0000").unwrap();
+
+        // While open, recent writes sit in the -wal file: check it is real.
+        let wal_bytes = fs::read(&wal).unwrap();
+        assert!(!wal_bytes.is_empty());
+        let db_bytes = fs::read(&path).unwrap();
+        for bytes in [&wal_bytes, &db_bytes] {
+            assert!(!contains(bytes, "Zebra-Quartz-7731"));
+            assert!(!contains(bytes, "test-app-password"));
+            assert!(!contains(bytes, "SQLite format 3"));
+        }
+        drop(store);
+        for file in [&path, &wal] {
+            if let Ok(bytes) = fs::read(file) {
+                assert!(!contains(&bytes, "Zebra-Quartz-7731"));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_search_method_finds_text_in_an_unencrypted_file() {
+        // Control: proves the byte search above can find text when it is there.
+        let dir = temp_dir("control");
+        let path = dir.join("plain.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t (s TEXT);").unwrap();
+        conn.execute("INSERT INTO t VALUES (?1)", [SUBJECT])
+            .unwrap();
+        conn.close().unwrap();
+        assert!(contains(&fs::read(&path).unwrap(), "Zebra-Quartz-7731"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_uses_write_ahead_log() {
+        let dir = temp_dir("wal");
+        let store = Store::open(&dir.join("mail.db"), &key("k")).unwrap();
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_app_password_round_trips() {
+        let dir = temp_dir("password");
+        let store = Store::open(&dir.join("mail.db"), &key("k")).unwrap();
+        assert_eq!(store.app_password().unwrap(), None);
+        store.set_app_password("first").unwrap();
+        store.set_app_password("second").unwrap();
+        assert_eq!(store.app_password().unwrap().as_deref(), Some("second"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_control_characters_are_removed_from_subjects() {
+        let dir = temp_dir("control-chars");
+        let store = Store::open(&dir.join("mail.db"), &key("k")).unwrap();
+        let account = store.add_account("me@example.test").unwrap();
+        store
+            .put_message(account, 2, 2, "Hi\x1b[31m there\r\n\0")
+            .unwrap();
+        assert_eq!(
+            store.message_subject(account, 2).unwrap().as_deref(),
+            Some("Hi[31m there")
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private");
+        let path = dir.join("mail.db");
+        let store = Store::open(&path, &key("k")).unwrap();
+        store.add_account("me@example.test").unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&dir.join("mail.db-wal")), 0o600);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

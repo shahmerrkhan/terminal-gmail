@@ -1,4 +1,9 @@
 mod logging;
+// Nothing calls these yet; the first screen and sync steps will.
+#[allow(dead_code)]
+mod secrets;
+#[allow(dead_code)]
+mod store;
 
 use std::process::ExitCode;
 
