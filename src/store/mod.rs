@@ -4,6 +4,7 @@
 //! the file is left exactly as it was. Never log what is stored here: only
 //! errors, counts and internal ID numbers.
 
+pub mod budget;
 pub mod messages;
 pub mod schema;
 

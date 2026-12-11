@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 async-imap = { path = "vendor/async-imap", default-features = false, features = ["runtime-tokio", "compress"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossterm = "0.29.0"
 directories = "6"
 futures-util = { version = "0.3", default-features = false }
