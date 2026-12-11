@@ -2,6 +2,12 @@
 //! client's end of a pipe, and the server runs on the other end. It speaks
 //! just enough to greet, take a LOGIN, and say goodbye.
 //! No real mailbox and no network are involved.
+//!
+//! `start_gmail` further down is a richer fake that behaves like Gmail.
+
+#![allow(dead_code)]
+
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 use tokio::sync::oneshot;
@@ -99,4 +105,227 @@ fn parse_quoted(text: &str) -> Vec<String> {
         out.push(item);
     }
     out
+}
+
+// ---------------------------------------------------------------------
+// A fake that behaves like Gmail: capabilities, folders with markers,
+// MODSEQ, X-GM-LABELS and label changes. It keeps its mailbox in memory
+// and records every command so tests can check what was (not) asked.
+// ---------------------------------------------------------------------
+
+pub struct GmailOptions {
+    /// Words after `IMAP4rev1` in the CAPABILITY answer.
+    pub features: &'static str,
+    pub all_mail_name: &'static str,
+    /// Messages in All Mail beyond the ones the fake lists.
+    pub extra_all_mail: u32,
+    pub inbox_empty: bool,
+    /// MODSEQ stays the same when labels change.
+    pub modseq_static: bool,
+    /// FETCH is refused while the Inbox label is removed.
+    pub fail_fetch_while_removed: bool,
+}
+
+impl Default for GmailOptions {
+    fn default() -> Self {
+        Self {
+            features: "X-GM-EXT-1 CONDSTORE MOVE UIDPLUS COMPRESS=DEFLATE",
+            all_mail_name: "[Gmail]/All Mail",
+            extra_all_mail: 0,
+            inbox_empty: false,
+            modseq_static: false,
+            fail_fetch_while_removed: false,
+        }
+    }
+}
+
+pub struct GmailMessage {
+    pub uid: u32,
+    pub msg_id: u64,
+    pub in_inbox: bool,
+    pub modseq: u64,
+}
+
+pub struct GmailState {
+    pub messages: Vec<GmailMessage>,
+    pub modseq: u64,
+    /// Every command line the client sent, tag removed.
+    pub commands: Vec<String>,
+}
+
+impl GmailState {
+    pub fn message(&self, uid: u32) -> &GmailMessage {
+        self.messages.iter().find(|m| m.uid == uid).unwrap()
+    }
+}
+
+pub struct GmailFake {
+    pub stream: DuplexStream,
+    pub state: Arc<Mutex<GmailState>>,
+}
+
+pub fn start_gmail(options: GmailOptions) -> GmailFake {
+    let (client, server) = duplex(64 * 1024);
+    let mut messages = Vec::new();
+    if !options.inbox_empty {
+        for uid in [10, 11, 12] {
+            messages.push(GmailMessage {
+                uid,
+                msg_id: 1_000_000 + u64::from(uid),
+                in_inbox: true,
+                modseq: 100 + u64::from(uid),
+            });
+        }
+    }
+    messages.push(GmailMessage {
+        uid: 13,
+        msg_id: 1_000_013,
+        in_inbox: false,
+        modseq: 90,
+    });
+    let state = Arc::new(Mutex::new(GmailState {
+        messages,
+        modseq: 200,
+        commands: Vec::new(),
+    }));
+    let shared = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = serve_gmail(server, options, shared).await;
+    });
+    GmailFake {
+        stream: client,
+        state,
+    }
+}
+
+async fn serve_gmail(
+    stream: DuplexStream,
+    options: GmailOptions,
+    state: Arc<Mutex<GmailState>>,
+) -> Option<()> {
+    let (read, mut write) = tokio::io::split(stream);
+    let mut lines = BufReader::new(read).lines();
+    write.write_all(b"* OK Fake Gmail ready\r\n").await.ok()?;
+    let mut removed = false;
+    while let Ok(Some(line)) = lines.next_line().await {
+        let mut parts = line.splitn(2, ' ');
+        let tag = parts.next()?.to_string();
+        let rest = parts.next().unwrap_or("").to_string();
+        let upper = rest.to_ascii_uppercase();
+        let reply = {
+            let mut st = state.lock().unwrap();
+            // The password must not be kept, even in a test fake.
+            let kept = if upper.starts_with("LOGIN ") {
+                "LOGIN".to_string()
+            } else {
+                rest.clone()
+            };
+            st.commands.push(kept);
+            gmail_reply(&tag, &rest, &upper, &options, &mut st, &mut removed)
+        };
+        write.write_all(reply.as_bytes()).await.ok()?;
+        if upper.starts_with("LOGOUT") {
+            break;
+        }
+    }
+    Some(())
+}
+
+fn gmail_reply(
+    tag: &str,
+    rest: &str,
+    upper: &str,
+    options: &GmailOptions,
+    st: &mut GmailState,
+    removed: &mut bool,
+) -> String {
+    let inbox_count = st.messages.iter().filter(|m| m.in_inbox).count() as u32;
+    let all_count = st.messages.len() as u32 + options.extra_all_mail;
+    if upper.starts_with("LOGIN ") {
+        format!("{tag} OK LOGIN completed\r\n")
+    } else if upper.starts_with("CAPABILITY") {
+        format!(
+            "* CAPABILITY IMAP4rev1 {}\r\n{tag} OK Success\r\n",
+            options.features
+        )
+    } else if upper.starts_with("LIST ") {
+        format!(
+            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+             * LIST (\\Noselect \\HasChildren) \"/\" \"[Gmail]\"\r\n\
+             * LIST (\\HasNoChildren \\All) \"/\" \"{}\"\r\n\
+             * LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Sent Mail\"\r\n\
+             * LIST (\\HasNoChildren) \"/\" \"Secret Project\"\r\n\
+             {tag} OK Success\r\n",
+            options.all_mail_name
+        )
+    } else if upper.starts_with("STATUS ") {
+        let name = parse_quoted(rest).into_iter().next().unwrap_or_default();
+        let messages = if name == "INBOX" {
+            inbox_count
+        } else if name == options.all_mail_name {
+            all_count
+        } else {
+            2
+        };
+        format!(
+            "* STATUS \"{name}\" (MESSAGES {messages} UNSEEN 1 HIGHESTMODSEQ {})\r\n\
+             {tag} OK Success\r\n",
+            st.modseq
+        )
+    } else if upper.starts_with("SELECT ") {
+        format!(
+            "* {all_count} EXISTS\r\n* FLAGS (\\Seen)\r\n\
+             * OK [UIDVALIDITY 1] ok\r\n* OK [HIGHESTMODSEQ {}] ok\r\n\
+             {tag} OK [READ-WRITE] SELECT completed\r\n",
+            st.modseq
+        )
+    } else if upper.starts_with("UID SEARCH") {
+        let uids: Vec<String> = st
+            .messages
+            .iter()
+            .filter(|m| m.in_inbox)
+            .map(|m| m.uid.to_string())
+            .collect();
+        format!("* SEARCH {}\r\n{tag} OK Success\r\n", uids.join(" "))
+    } else if upper.starts_with("UID FETCH ") {
+        if options.fail_fetch_while_removed && *removed {
+            return format!("{tag} NO [SERVERBUG] try later\r\n");
+        }
+        let uid = uid_arg(rest);
+        match st.messages.iter().find(|m| m.uid == uid) {
+            Some(m) => {
+                let labels = if m.in_inbox { "(\"\\\\Inbox\")" } else { "()" };
+                format!(
+                    "* 1 FETCH (UID {} X-GM-MSGID {} X-GM-LABELS {labels} MODSEQ ({}))\r\n\
+                     {tag} OK Success\r\n",
+                    m.uid, m.msg_id, m.modseq
+                )
+            }
+            None => format!("{tag} OK Success\r\n"),
+        }
+    } else if upper.starts_with("UID STORE ") {
+        let uid = uid_arg(rest);
+        let add = upper.contains(" +X-GM-LABELS");
+        let bump = if options.modseq_static { 0 } else { 1 };
+        st.modseq += bump;
+        let modseq = st.modseq;
+        if let Some(m) = st.messages.iter_mut().find(|m| m.uid == uid) {
+            m.in_inbox = add;
+            m.modseq += bump;
+        }
+        *removed = !add;
+        format!("* 1 FETCH (UID {uid} MODSEQ ({modseq}))\r\n{tag} OK Success\r\n")
+    } else if upper.starts_with("LOGOUT") {
+        format!("* BYE Fake Gmail signing off\r\n{tag} OK LOGOUT completed\r\n")
+    } else {
+        format!("{tag} BAD unknown command\r\n")
+    }
+}
+
+/// The UID in `UID FETCH 12 (...)` or `UID STORE 12 ...`.
+fn uid_arg(rest: &str) -> u32 {
+    rest.split_whitespace()
+        .nth(2)
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
 }
