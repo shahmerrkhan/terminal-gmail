@@ -68,6 +68,22 @@ const MIGRATIONS: &[&str] = &[
             lower(trim((SELECT email FROM accounts ORDER BY id LIMIT 1)))
       WHERE name = 'app_password'
         AND EXISTS (SELECT 1 FROM accounts);",
+    // 4: step 7's daily download budget. `download_log` holds bytes read from
+    // Gmail, added up per time slot (`at` is unix seconds, rounded down), so
+    // the last 24 hours can be added up again after a restart. `backoff_state`
+    // remembers how many throttling errors came in a row and until when the
+    // app must stay quiet. Numbers only, never mail.
+    "CREATE TABLE download_log (
+         account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+         at         INTEGER NOT NULL,
+         bytes      INTEGER NOT NULL,
+         PRIMARY KEY (account_id, at)
+     ) WITHOUT ROWID;
+     CREATE TABLE backoff_state (
+         account_id    INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+         failures      INTEGER NOT NULL,
+         blocked_until INTEGER NOT NULL
+     );",
 ];
 
 pub fn latest_version() -> u32 {

@@ -157,6 +157,10 @@ pub struct GmailOptions {
     /// The first metadata fetch silently leaves this UID out of its answer,
     /// as a stream that ends early would.
     pub omit_once_uid: Option<u32>,
+    /// The connection is closed, without an answer, at the first NOOP.
+    pub drop_on_noop: bool,
+    /// The UIDVALIDITY that SELECT and EXAMINE report.
+    pub uid_validity: u32,
 }
 
 impl Default for GmailOptions {
@@ -177,6 +181,8 @@ impl Default for GmailOptions {
             fail_uids: Vec::new(),
             drop_after_meta_fetches: None,
             omit_once_uid: None,
+            drop_on_noop: false,
+            uid_validity: 1,
         }
     }
 }
@@ -308,6 +314,14 @@ pub struct GmailState {
     pub meta_fetches: usize,
     omitted_once: bool,
     next_inbox_uid: u32,
+    /// While set, every FETCH that reads messages is refused as a download
+    /// limit would be. GUESS: the words of the refusal are made up, because
+    /// the real throttling answer has never been seen (see docs/gmail-notes.md,
+    /// step 7a). Tests may switch it off to say "Gmail has recovered".
+    pub throttled: bool,
+    /// Every byte the server wrote, greeting included. What a client that
+    /// counts what it reads should arrive at.
+    pub bytes_written: u64,
 }
 
 impl GmailState {
@@ -377,6 +391,8 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
         meta_fetches: 0,
         omitted_once: false,
         next_inbox_uid,
+        throttled: false,
+        bytes_written: 0,
     }));
     let shared = Arc::clone(&state);
     tokio::spawn(async move {
@@ -402,7 +418,9 @@ async fn serve_gmail(
 ) -> Option<()> {
     let (read, mut write) = tokio::io::split(stream);
     let mut lines = BufReader::new(read).lines();
-    write.write_all(b"* OK Fake Gmail ready\r\n").await.ok()?;
+    let greeting = b"* OK Fake Gmail ready\r\n";
+    state.lock().unwrap().bytes_written += greeting.len() as u64;
+    write.write_all(greeting).await.ok()?;
     let mut conn = Conn {
         removed: false,
         selected: None,
@@ -430,10 +448,15 @@ async fn serve_gmail(
                 // The connection ends with no answer.
                 break;
             }
+            if upper.starts_with("NOOP") && options.drop_on_noop {
+                break;
+            }
             if is_meta {
                 st.meta_fetches += 1;
             }
-            gmail_reply(&tag, &rest, &upper, &options, &mut st, &mut conn)
+            let reply = gmail_reply(&tag, &rest, &upper, &options, &mut st, &mut conn);
+            st.bytes_written += reply.len() as u64;
+            reply
         };
         write.write_all(reply.as_bytes()).await.ok()?;
         if upper.starts_with("LOGOUT") {
@@ -723,9 +746,9 @@ fn gmail_reply(
         };
         format!(
             "* {count} EXISTS\r\n* FLAGS (\\Seen)\r\n\
-             * OK [UIDVALIDITY 1] ok\r\n* OK [HIGHESTMODSEQ {}] ok\r\n\
+             * OK [UIDVALIDITY {}] ok\r\n* OK [HIGHESTMODSEQ {}] ok\r\n\
              {tag} OK [{mode} completed\r\n",
-            st.modseq
+            options.uid_validity, st.modseq
         )
     } else if upper.starts_with("UID SEARCH") {
         let uids: Vec<String> = search(rest, options, st, folder)
@@ -747,6 +770,11 @@ fn gmail_reply(
         let sections = body_sections(upper);
         // Only fetches that read a message are refused, not the ID listing.
         let reads_messages = upper.contains("BODYSTRUCTURE") || !sections.is_empty();
+        if reads_messages && st.throttled {
+            return format!(
+                "{tag} NO [ALERT] Download limit reached (test fake, wording guessed)\r\n"
+            );
+        }
         if reads_messages && options.fail_uids.iter().any(|u| in_set(set, *u, max)) {
             return format!("{tag} NO [SERVERBUG] Temporary error, try later\r\n");
         }
@@ -867,6 +895,8 @@ fn gmail_reply(
         } else {
             format!("* {seq} FETCH (UID {uid} MODSEQ ({modseq}))\r\n{tag} OK Success\r\n")
         }
+    } else if upper.starts_with("NOOP") {
+        format!("{tag} OK Success\r\n")
     } else if upper.starts_with("LOGOUT") {
         format!("* BYE Fake Gmail signing off\r\n{tag} OK LOGOUT completed\r\n")
     } else {

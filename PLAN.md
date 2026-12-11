@@ -142,12 +142,19 @@ Each step ends with all earlier tests still passing. Commands are what you run y
 - **Could break:** odd encodings or broken emails (store what we can, never stop the sync); large-response parsing bugs (`async-imap` issue #71); changed UIDs (match by Gmail ID, no re-download); errors silently ending a fetch stream (issue #151: verify counts per batch).
 - **Check:** `cargo test initial_sync`: newest first, resumes after being cut off, no duplicates, attachments not downloaded, nothing marked read, one broken message does not stop it.
 
-### Step 7. Daily budget and back-off
+### Step 7a. Daily budget, back-off, wait and resume
 
-- **Files:** `src/sync/budget.rs`.
-- **Change:** count downloaded bytes over a rolling 24 hours, stop background download at about 2,000 MB, resume by itself. Wait longer after each throttling error. Opening an attachment and new mail still work. Count uncompressed bytes until we know how Gmail counts.
-- **Could break:** other devices using up the cap; clock changes.
+- **Files:** `src/sync/budget.rs`, `src/sync/pacing.rs`, `src/imap/connect.rs` (byte counter).
+- **Change:** count downloaded bytes over a rolling 24 hours, stop download at about 2,000 MB, say plainly that the limit is reached and when it retries, then wait and resume in the same run. Replaces step 6's temporary 2,000-message guard. Wait longer after each throttling error. Opening an attachment and new mail still work. Count uncompressed bytes until we know how Gmail counts. The budget and back-off logic must not depend on the screen, so a background program can use it later (step 17).
+- **Could break:** other devices using up the cap; clock changes; the connection dying during a long wait.
 - **Check:** `cargo test budget` with a fake clock and a tiny limit: stops, survives restart, resumes.
+
+### Step 7b. Takeout import
+
+- **Files:** `src/import/`, `tests/takeout_import.rs`, `src/main.rs`.
+- **Change:** load a Google Takeout mbox export into the same database, so a very large mailbox does not have to come through the daily IMAP limit. Mail is stored only when it can be matched to its real Gmail ID; the rest is downloaded normally. Needs the Takeout facts checked on the throwaway account first.
+- **Could break:** untrusted mbox parsing (control characters, attachment names); wrong matches; files of tens of GB.
+- **Check:** `cargo test takeout` with a small generated mbox; a real Takeout of the throwaway account matches all its messages with nothing downloaded twice.
 
 ### Step 8. Staying up to date
 
@@ -211,6 +218,13 @@ Each step ends with all earlier tests still passing. Commands are what you run y
 - **Change:** automatic build and test on Linux, macOS and Windows; setup guide for non-technical users.
 - **Could break:** Windows OpenSSL build; keyring differences; terminal mouse support.
 - **Check:** CI green on all three (needs a GitHub repository, which you create or approve); fresh install following only the README.
+
+### Step 17. Background program
+
+- **Files:** to be decided when the step is planned.
+- **Change:** a separate program that keeps downloading with the terminal closed, using the same budget, back-off and resume as step 7a.
+- **Could break:** two programs downloading at once and spending the cap twice; the database key without a terminal.
+- **Check:** to be decided when the step is planned.
 
 ## Measuring speed
 

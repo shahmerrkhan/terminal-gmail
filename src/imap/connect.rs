@@ -9,12 +9,15 @@
 
 use std::fmt;
 use std::io::ErrorKind;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_imap::{Client, Session};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
@@ -41,12 +44,99 @@ impl Secure for TlsStream<TcpStream> {}
 impl sealed::Sealed for DuplexStream {}
 impl Secure for DuplexStream {}
 
-pub type GmailSession = Session<TlsStream<TcpStream>>;
+/// How many bytes have been read from the server. Clones share one count, so
+/// a new connection after a drop keeps adding to the same total. Only bytes
+/// read (downloaded) are counted, uncompressed, which is what step 7's budget
+/// spends. Nothing but a number is kept.
+#[derive(Clone, Debug, Default)]
+pub struct ByteCounter(Arc<AtomicU64>);
 
-/// Connects to Gmail over TLS and logs in.
+impl ByteCounter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn add(&self, bytes: u64) {
+        self.0.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// The bytes counted since the last call, and the count starts again.
+    pub fn take(&self) -> u64 {
+        self.0.swap(0, Ordering::Relaxed)
+    }
+}
+
+/// A secure stream that counts the bytes read from it. It is `Secure` only
+/// when the stream inside is, so counting cannot make a plain stream usable.
+#[derive(Debug)]
+pub struct Counted<S> {
+    inner: S,
+    counter: ByteCounter,
+}
+
+impl<S: Secure> Counted<S> {
+    pub fn new(inner: S, counter: &ByteCounter) -> Self {
+        Self {
+            inner,
+            counter: counter.clone(),
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            self.counter.add((buf.filled().len() - before) as u64);
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: Secure> sealed::Sealed for Counted<S> {}
+impl<S: Secure> Secure for Counted<S> {}
+
+/// The stream of a real Gmail connection.
+pub type GmailStream = Counted<TlsStream<TcpStream>>;
+pub type GmailSession = Session<GmailStream>;
+
+/// Connects to Gmail over TLS and logs in. The bytes read are counted, but
+/// nobody looks at the count.
 pub async fn connect_gmail(
     address: &str,
     password: &AppPassword,
+) -> Result<GmailSession, ImapError> {
+    connect_gmail_counted(address, password, &ByteCounter::new()).await
+}
+
+/// Like [`connect_gmail`], and every byte read is added to `counter`.
+pub async fn connect_gmail_counted(
+    address: &str,
+    password: &AppPassword,
+    counter: &ByteCounter,
 ) -> Result<GmailSession, ImapError> {
     let stream = match timeout(CONNECT_TIMEOUT, open_tls()).await {
         Ok(result) => result?,
@@ -55,7 +145,7 @@ pub async fn connect_gmail(
             return Err(ImapError::NoInternet);
         }
     };
-    login(stream, address, password).await
+    login(Counted::new(stream, counter), address, password).await
 }
 
 async fn open_tls() -> Result<TlsStream<TcpStream>, ImapError> {
