@@ -11,8 +11,11 @@
 //! Only `BODY.PEEK` is used, so nothing is marked read. Attachments are
 //! never requested. Mail content is never logged: only counts.
 //!
-//! Until step 7 adds the daily download budget, the download refuses
-//! mailboxes of more than [`MAX_AUTO_MESSAGES`] messages.
+//! The download keeps inside Gmail's daily limit (see `budget.rs` and
+//! `pacing.rs`). Before every batch it asks whether it may go on. If the
+//! day's budget is spent, or Gmail refused the last batch, it says so, waits,
+//! and carries on in the same run. Nothing is refused because of the size of
+//! the mailbox.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -29,8 +32,8 @@ use crate::mime::{self, Headers, Plan};
 use crate::store::Store;
 use crate::store::messages::{NewMessage, body_state, flag, gmail_id_to_i64};
 
-/// Until step 7 (the daily budget) exists, a bigger All Mail is refused.
-pub const MAX_AUTO_MESSAGES: u32 = 2000;
+use super::pacing::Pacing;
+
 /// The first batch is small so that mail appears quickly.
 pub const FIRST_BATCH: usize = 50;
 /// Later batches. To be tuned in step 15.
@@ -40,15 +43,17 @@ pub const LATER_BATCH: usize = 200;
 pub enum SyncError {
     /// No folder carries the `\All` marker.
     NoAllMail,
-    /// All Mail is bigger than [`MAX_AUTO_MESSAGES`]. Nothing was downloaded.
-    TooManyMessages { count: u32 },
     /// The list of IDs did not match the folder's size. Nothing was saved.
     IncompleteListing,
     /// The connection broke.
     Connection,
     /// Gmail answered no message of a whole batch (a download limit, most
-    /// likely). Progress is kept.
+    /// likely). Progress is kept. The download loop turns this into a
+    /// back-off and a retry, so `initial_sync` does not return it.
     ServerStopped,
+    /// After a wait, the session was replaced and All Mail is not the mailbox
+    /// it was (its UIDVALIDITY changed). Nothing is trusted from before.
+    MailboxReset,
     /// The local database failed.
     Store(String),
 }
@@ -59,14 +64,6 @@ impl fmt::Display for SyncError {
             Self::NoAllMail => f.write_str(
                 "Gmail shows no All Mail folder over IMAP, so nothing can be downloaded. Check \
                  Gmail settings under Forwarding and POP/IMAP.",
-            ),
-            Self::TooManyMessages { count } => write!(
-                f,
-                "Your All Mail holds {} messages. Until the daily download limit is handled (a \
-                 later step), the automatic download only runs for mailboxes of up to {} \
-                 messages. Nothing was downloaded.",
-                format_count(*count),
-                format_count(MAX_AUTO_MESSAGES)
             ),
             Self::IncompleteListing => f.write_str(
                 "Gmail's list of messages was incomplete, so nothing was saved this time. Start \
@@ -79,6 +76,10 @@ impl fmt::Display for SyncError {
             Self::ServerStopped => f.write_str(
                 "Gmail stopped answering download requests. What was already saved is kept. Try \
                  again later: Gmail limits how much mail can be downloaded per day.",
+            ),
+            Self::MailboxReset => f.write_str(
+                "Gmail's mailbox was reset while the app was waiting, so what was saved before \
+                 cannot be matched to it. Start the app again to check.",
             ),
             Self::Store(text) => write!(f, "The local database failed: {text}"),
         }
@@ -128,9 +129,12 @@ impl Summary {
 /// Progress after a batch is saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
-    /// Messages handled so far in this run (saved or skipped).
+    /// Messages of the whole mailbox that are saved now: those saved by
+    /// earlier runs plus those saved in this run.
     pub done: u32,
-    /// Messages this run set out to download.
+    /// Messages of the whole mailbox that will be saved when this run ends:
+    /// those already saved plus those this run set out to download. Messages
+    /// that are skipped are not in it.
     pub total: u32,
     pub skipped: u32,
 }
@@ -146,6 +150,16 @@ pub fn format_count(n: u32) -> String {
         out.push(c);
     }
     out
+}
+
+/// `message` or `messages`, for a count `n`.
+pub fn message_noun(n: u32) -> &'static str {
+    if n == 1 { "message" } else { "messages" }
+}
+
+/// `1 message`, `1,834 messages`.
+pub fn format_messages(n: u32) -> String {
+    format!("{} {}", format_count(n), message_noun(n))
 }
 
 fn count(len: usize) -> u32 {
@@ -304,6 +318,12 @@ async fn all_mail_name<S: Secure>(session: &mut Session<S>) -> Result<String, Sy
     found.ok_or(SyncError::NoAllMail)
 }
 
+/// What EXAMINE said about All Mail.
+struct Listing {
+    exists: u32,
+    uid_validity: u32,
+}
+
 struct Listed {
     uid: u32,
     msgid: u64,
@@ -342,35 +362,41 @@ async fn list_ids<S: Secure>(session: &mut Session<S>) -> Result<(Vec<Listed>, u
     Ok((rows, unreadable))
 }
 
+/// Selects the folder read-only and returns its UIDVALIDITY and size.
+async fn examine<S: Secure>(
+    session: &mut Session<S>,
+    folder: &str,
+) -> Result<(u32, u32), SyncError> {
+    let mailbox = session.examine(folder).await.map_err(|e| {
+        classify(&e);
+        SyncError::Connection
+    })?;
+    Ok((mailbox.uid_validity.unwrap_or(0), mailbox.exists))
+}
+
 /// Runs the first download for one account. Calls `on_progress` after every
-/// saved batch. If the future is dropped (Ctrl-C), the batch in flight is
-/// discarded and everything saved before it stays.
+/// saved batch. If the future is dropped (Ctrl-C, also during a wait), the
+/// batch in flight is discarded and everything saved before it stays.
 pub async fn initial_sync<S: Secure>(
     session: &mut Session<S>,
     store: &Store,
     account_id: i64,
+    pacing: &mut Pacing<'_, S>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Summary, SyncError> {
     let folder = all_mail_name(session).await?;
-    let mailbox = session.examine(&folder).await.map_err(|e| {
-        classify(&e);
-        SyncError::Connection
-    })?;
-    if mailbox.exists > MAX_AUTO_MESSAGES {
-        log::info!(
-            "sync: refused, {} messages is over the limit",
-            mailbox.exists
-        );
-        return Err(SyncError::TooManyMessages {
-            count: mailbox.exists,
-        });
-    }
+    let (uid_validity, exists) = examine(session, &folder).await?;
+    let mailbox = Listing {
+        exists,
+        uid_validity,
+    };
     let mut summary = Summary::default();
     let (listing, unreadable) = if mailbox.exists == 0 {
         (Vec::new(), 0)
     } else {
         list_ids(session).await?
     };
+    pacing.record_traffic()?;
     if count(listing.len()) + unreadable != mailbox.exists {
         log::warn!(
             "sync: listing has {} rows (+{unreadable} unreadable) but the folder has {}",
@@ -405,30 +431,55 @@ pub async fn initial_sync<S: Secure>(
     summary.skipped_too_big = count(too_big.len());
     // UIDs in All Mail grow with arrival, so the highest UID is the newest.
     todo.sort_by_key(|l| std::cmp::Reverse(l.uid));
-    let total = count(todo.len());
+    let to_download = count(todo.len());
+    // Counts shown to the user are for the whole mailbox, so after a restart
+    // they do not start again from zero.
+    let total = summary.already_stored + to_download;
     store.start_run(
         account_id,
-        mailbox.uid_validity.unwrap_or(0),
+        mailbox.uid_validity,
         summary.listed,
         summary.skipped_too_big,
     )?;
     log::info!(
-        "sync: {} listed, {} stored, {} too big for the database, {total} to download",
+        "sync: {} listed, {} stored, {} too big for the database, {to_download} to download",
         summary.listed,
         summary.already_stored,
         summary.skipped_too_big
     );
 
-    let mut done = 0u32;
+    let mut done = summary.already_stored;
     let mut first = true;
     let mut rest: &[&Listed] = &todo;
     while !rest.is_empty() {
-        let size = if first { FIRST_BATCH } else { LATER_BATCH };
-        first = false;
+        // May a batch start now? If not, this waits, then comes back.
+        if pacing.wait_until_ready(session, done, total).await? {
+            let (again, _) = examine(session, &folder).await?;
+            if again != mailbox.uid_validity {
+                log::warn!("sync: UIDVALIDITY changed during a wait");
+                return Err(SyncError::MailboxReset);
+            }
+        }
+        let size = pacing
+            .batch_size()
+            .unwrap_or(if first { FIRST_BATCH } else { LATER_BATCH });
         let (chunk, tail) = rest.split_at(size.min(rest.len()));
-        rest = tail;
         let uids: Vec<u32> = chunk.iter().map(|l| l.uid).collect();
-        let outcome = run_batch(session, store, account_id, &uids, &mut summary).await?;
+        let outcome = run_batch(session, store, account_id, &uids, &mut summary).await;
+        pacing.record_traffic()?;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(SyncError::ServerStopped) => {
+                // Gmail answered nothing for the whole batch: most likely a
+                // limit. Stay quiet for a while, then ask for the same batch.
+                pacing.budget.note_throttled()?;
+                continue;
+            }
+            Err(other) => return Err(other),
+        };
+        pacing.budget.note_success()?;
+        first = false;
+        rest = tail;
         done += count(chunk.len()) - outcome.not_returned;
         summary.not_returned += outcome.not_returned;
         on_progress(Progress {
@@ -584,10 +635,20 @@ mod tests {
     }
 
     #[test]
+    fn sync_message_counts_use_the_singular_for_one() {
+        assert_eq!(format_messages(0), "0 messages");
+        assert_eq!(format_messages(1), "1 message");
+        assert_eq!(format_messages(2), "2 messages");
+        assert_eq!(format_messages(1_834), "1,834 messages");
+        assert_eq!(message_noun(1), "message");
+        assert_eq!(message_noun(11), "messages");
+    }
+
+    #[test]
     fn sync_error_text_has_no_room_for_mail_or_secrets() {
         for error in [
             SyncError::NoAllMail,
-            SyncError::TooManyMessages { count: 5000 },
+            SyncError::MailboxReset,
             SyncError::IncompleteListing,
             SyncError::Connection,
             SyncError::ServerStopped,

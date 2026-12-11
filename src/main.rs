@@ -1,15 +1,22 @@
+use std::cell::Cell;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use terminal_gmail::diagnose;
 use terminal_gmail::imap::ImapError;
-use terminal_gmail::imap::connect::{Secure, connect_gmail, logout};
+use terminal_gmail::imap::connect::{
+    ByteCounter, GmailSession, GmailStream, Secure, connect_gmail, connect_gmail_counted, logout,
+};
 use terminal_gmail::secrets::{
     self, AccountKey, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring,
 };
 use terminal_gmail::store::Store;
-use terminal_gmail::sync::{self, Progress, SyncError};
+use terminal_gmail::sync::budget::{
+    Budget, Limits, SystemClock, WaitReason, format_clock, format_wait,
+};
+use terminal_gmail::sync::{self, Pacing, Progress, Reconnect, Wait};
 use terminal_gmail::{logging, ui::setup};
 
 /// Where the app keeps its files. The variable is for manual tests, so they
@@ -135,6 +142,13 @@ fn new_runtime() -> Result<tokio::runtime::Runtime, String> {
 }
 
 fn start(dir: &Path) -> Result<(), String> {
+    // The three test-only variables change the download limits. Wrong values
+    // stop the start, so a typo cannot silently mean "no limit".
+    let limits = Limits::from_environment()?;
+    if limits.is_test() {
+        println!("{}", limits.notice());
+        log::info!("{}", limits.notice());
+    }
     let (store, mode, saved) = open_account(dir)?;
     let runtime = new_runtime()?;
 
@@ -153,7 +167,8 @@ fn start(dir: &Path) -> Result<(), String> {
         println!("Logging in...");
         let mut used_fallback = false;
         loop {
-            match runtime.block_on(connect_gmail(&address, &password)) {
+            let counter = ByteCounter::new();
+            match runtime.block_on(connect_gmail_counted(&address, &password, &counter)) {
                 Ok(mut session) => {
                     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
                     if from_setup {
@@ -165,7 +180,19 @@ fn start(dir: &Path) -> Result<(), String> {
                             repair_password_slot(mode, &address);
                         }
                     }
-                    return download_after_login(&runtime, &store, account_id, &mut session);
+                    let login = Login {
+                        address: &address,
+                        password: &password,
+                    };
+                    return download_after_login(
+                        &runtime,
+                        &store,
+                        account_id,
+                        &mut session,
+                        &counter,
+                        limits,
+                        login,
+                    );
                 }
                 Err(error) => {
                     // The account's own slot and the old shared slot held
@@ -191,26 +218,69 @@ fn start(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// The login to use again if the connection dies during a long wait.
+struct Login<'a> {
+    address: &'a str,
+    password: &'a AppPassword,
+}
+
+/// What to print when the download has to wait. Counts and times only. The
+/// counts are for the whole mailbox, so they agree with the progress line and
+/// do not start again from zero after a restart. The retry time is in this
+/// computer's time zone.
+fn wait_message(wait: &Wait) -> String {
+    wait_message_with(wait, &format_clock(wait.until, wait.now))
+}
+
+fn wait_message_with(wait: &Wait, retry_at: &str) -> String {
+    let why = match wait.reason {
+        WaitReason::DailyLimit => "Paused: today's download limit is reached.",
+        WaitReason::Throttled => {
+            "Paused: Gmail refused the download, most likely because of its daily limit (other \
+             devices count too)."
+        }
+    };
+    format!(
+        "{why} {} of {} {} saved so far. Continuing at {retry_at} ({}). Press Ctrl-C to stop; \
+         the next start continues.",
+        sync::format_count(wait.done),
+        sync::format_count(wait.total),
+        sync::message_noun(wait.total),
+        format_wait(wait.until - wait.now)
+    )
+}
+
+/// `is` for one, `are` for any other count: `1 message is saved`.
+fn is_are(n: u32) -> &'static str {
+    if n == 1 { "is" } else { "are" }
+}
+
 /// The first download, started right after a successful login. It prints
-/// counts only. Ctrl-C stops it: the batch in flight is thrown away and
-/// everything saved before it stays, so the next start continues.
-fn download_after_login<S: Secure>(
+/// counts only. When the daily limit is reached it says so, waits, and goes on
+/// in the same run. Ctrl-C stops it, also during a wait: the batch in flight
+/// is thrown away and everything saved before it stays, so the next start
+/// continues.
+fn download_after_login(
     runtime: &tokio::runtime::Runtime,
     store: &Store,
     account_id: i64,
-    session: &mut async_imap::Session<S>,
+    session: &mut GmailSession,
+    counter: &ByteCounter,
+    limits: Limits,
+    login: Login<'_>,
 ) -> Result<(), String> {
     println!(
         "Downloading your mail, newest first. Press Ctrl-C to stop; the next start continues."
     );
     let on_terminal = std::io::stdout().is_terminal();
-    let mut showed_progress = false;
+    let showed_progress = Cell::new(false);
     let mut progress = |p: Progress| {
-        showed_progress = true;
+        showed_progress.set(true);
         let line = format!(
-            "Saved {} of {} ({} skipped)",
+            "Saved {} of {} {} ({} skipped)",
             sync::format_count(p.done),
             sync::format_count(p.total),
+            sync::message_noun(p.total),
             sync::format_count(p.skipped)
         );
         if on_terminal {
@@ -220,35 +290,49 @@ fn download_after_login<S: Secure>(
             println!("{line}");
         }
     };
+    let budget = Budget::new(store, account_id, limits, Arc::new(SystemClock));
+    let mut pacing = Pacing::new(
+        budget,
+        counter.clone(),
+        |wait: &Wait| {
+            if on_terminal && showed_progress.replace(false) {
+                println!();
+            }
+            println!("{}", wait_message(wait));
+        },
+        || -> Reconnect<'_, GmailStream> {
+            Box::pin(async {
+                connect_gmail_counted(login.address, login.password, counter)
+                    .await
+                    .ok()
+            })
+        },
+    );
     let result = runtime.block_on(async {
         tokio::select! {
-            outcome = sync::initial_sync(session, store, account_id, &mut progress) => Some(outcome),
+            outcome = sync::initial_sync(session, store, account_id, &mut pacing, &mut progress) => Some(outcome),
             _ = tokio::signal::ctrl_c() => None,
         }
     });
-    if on_terminal && showed_progress {
+    if on_terminal && showed_progress.get() {
         println!();
     }
     match result {
         None => {
             // The session is dropped, not logged out: it was cut in the middle
-            // of a command.
+            // of a command, or asleep in a wait.
             let saved = store.account_message_count(account_id).unwrap_or(0);
-            log::info!("sync: stopped by the user, {saved} messages stored");
+            log::info!("sync: stopped by the user, stored messages: {saved}");
             println!(
-                "Stopped. {} messages are saved. Start the app again to continue.",
-                sync::format_count(saved)
+                "Stopped. {} {} saved. Start the app again to continue.",
+                sync::format_messages(saved),
+                is_are(saved)
             );
             Ok(())
         }
         Some(Ok(summary)) => {
             runtime.block_on(logout(session));
             println!("{}", describe(&summary));
-            Ok(())
-        }
-        Some(Err(error @ SyncError::TooManyMessages { .. })) => {
-            runtime.block_on(logout(session));
-            println!("{error}");
             Ok(())
         }
         Some(Err(error)) => Err(error.to_string()),
@@ -262,14 +346,15 @@ fn describe(summary: &sync::Summary) -> String {
     }
     if summary.saved == 0 && summary.skipped() == 0 && summary.not_returned == 0 {
         return format!(
-            "Up to date. {} messages are saved.",
-            n(summary.already_stored)
+            "Up to date. {} {} saved.",
+            sync::format_messages(summary.already_stored),
+            is_are(summary.already_stored)
         );
     }
     let mut text = format!("Done: {} saved", n(summary.saved));
     if summary.already_stored > 0 {
         text.push_str(&format!(
-            " ({} were already saved)",
+            " ({} already saved before)",
             n(summary.already_stored)
         ));
     }
@@ -287,9 +372,19 @@ fn describe(summary: &sync::Summary) -> String {
             text.push_str(" Complete.");
         }
     } else {
+        let them = if summary.not_returned == 1 {
+            "It"
+        } else {
+            "They"
+        };
         text.push_str(&format!(
-            " Not complete: Gmail did not return {} messages. They are tried again at the next start.",
-            n(summary.not_returned)
+            " Not complete: Gmail did not return {}. {them} {} tried again at the next start.",
+            sync::format_messages(summary.not_returned),
+            if summary.not_returned == 1 {
+                "is"
+            } else {
+                "are"
+            }
         ));
     }
     text
@@ -441,4 +536,165 @@ async fn diagnose_checks<S: Secure>(
         .map_err(|e| e.to_string())?;
     print!("{}", written.render());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::FixedOffset;
+    use terminal_gmail::sync::budget::{Clock, format_clock_in};
+    use terminal_gmail::sync::{Summary, Wait};
+
+    fn wait(reason: WaitReason, done: u32, total: u32, secs: i64) -> Wait {
+        // 09:00 UTC on a day number that is a multiple of 20,000.
+        let now = 86_400 * 20_000 + 9 * 3_600;
+        Wait {
+            reason,
+            until: now + secs,
+            now,
+            done,
+            total,
+        }
+    }
+
+    fn message_in(zone_hours: i32, w: &Wait) -> String {
+        let zone = FixedOffset::east_opt(zone_hours * 3_600).unwrap();
+        wait_message_with(w, &format_clock_in(w.until, w.now, &zone))
+    }
+
+    #[test]
+    fn wait_line_for_the_daily_limit_shows_local_time_and_whole_mailbox_counts() {
+        let w = wait(WaitReason::DailyLimit, 1, 4, 61);
+        assert_eq!(
+            message_in(5, &w),
+            "Paused: today's download limit is reached. 1 of 4 messages saved so far. \
+             Continuing at 14:01 (in about 1 min). Press Ctrl-C to stop; the next start \
+             continues."
+        );
+    }
+
+    #[test]
+    fn wait_line_example_uses_this_computers_zone() {
+        // Prints with `-- --nocapture`. The time follows the TZ setting of
+        // whoever runs it, so only the shape is checked.
+        let now = SystemClock.now();
+        let w = Wait {
+            reason: WaitReason::DailyLimit,
+            until: now + 3_600 + 1_200,
+            now,
+            done: 1,
+            total: 4,
+        };
+        let text = wait_message(&w);
+        println!("{text}");
+        assert!(text.contains("Continuing at "), "{text}");
+        assert!(text.contains("(in about 1 h 20 min)"), "{text}");
+    }
+
+    #[test]
+    fn wait_line_after_a_restart_counts_what_was_saved_before() {
+        // 3 messages were saved by an earlier run, this run has 1 more to get.
+        let w = wait(WaitReason::DailyLimit, 3, 4, 30);
+        let text = message_in(5, &w);
+        assert!(text.contains("3 of 4 messages saved so far"), "{text}");
+        assert!(text.contains("(in under a minute)"), "{text}");
+    }
+
+    #[test]
+    fn wait_line_says_tomorrow_when_the_retry_is_on_the_next_local_day() {
+        let w = wait(WaitReason::DailyLimit, 9_000, 30_000, 24 * 3_600);
+        let text = message_in(5, &w);
+        assert!(
+            text.contains("Continuing at tomorrow 14:00 (in about 24 h)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("9,000 of 30,000 messages saved so far"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn wait_line_for_a_refusal_says_what_probably_happened() {
+        let w = wait(WaitReason::Throttled, 0, 1, 30);
+        let text = message_in(0, &w);
+        assert!(
+            text.starts_with("Paused: Gmail refused the download"),
+            "{text}"
+        );
+        assert!(text.contains("0 of 1 message saved so far"), "{text}");
+        assert!(text.contains("09:00 UTC"), "UTC says so: {text}");
+    }
+
+    #[test]
+    fn wait_lines_read_well_for_every_count_and_length() {
+        for reason in [WaitReason::DailyLimit, WaitReason::Throttled] {
+            for secs in [5, 60, 3_600, 90_000] {
+                for (done, total) in [(0, 1), (1, 1), (1, 4), (0, 3)] {
+                    let text = message_in(5, &wait(reason, done, total, secs));
+                    // The noun agrees with the total: "of 1 message", "of 4 messages".
+                    let noun = if total == 1 { "message" } else { "messages" };
+                    assert!(
+                        text.contains(&format!("of {total} {noun} saved so far")),
+                        "{text}"
+                    );
+                    // The wait is one whole phrase in brackets, with no "about"
+                    // in front of "under a minute".
+                    let phrase = text
+                        .split(" (in ")
+                        .nth(1)
+                        .unwrap()
+                        .split(')')
+                        .next()
+                        .unwrap();
+                    assert!(
+                        phrase == "under a minute" || phrase.starts_with("about "),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn summary_lines_use_the_singular_for_one_message() {
+        let up_to_date = Summary {
+            listed: 1,
+            already_stored: 1,
+            ..Summary::default()
+        };
+        assert_eq!(describe(&up_to_date), "Up to date. 1 message is saved.");
+        let many = Summary {
+            listed: 3,
+            already_stored: 3,
+            ..Summary::default()
+        };
+        assert_eq!(describe(&many), "Up to date. 3 messages are saved.");
+        let missing = Summary {
+            listed: 2,
+            saved: 1,
+            not_returned: 1,
+            ..Summary::default()
+        };
+        let text = describe(&missing);
+        assert!(
+            text.contains("Gmail did not return 1 message. It is tried again"),
+            "{text}"
+        );
+        let two = Summary {
+            not_returned: 2,
+            ..missing
+        };
+        assert!(describe(&two).contains("did not return 2 messages. They are tried again"));
+        let done = Summary {
+            listed: 5,
+            saved: 4,
+            already_stored: 1,
+            ..Summary::default()
+        };
+        assert_eq!(
+            describe(&done),
+            "Done: 4 saved (1 already saved before). Complete."
+        );
+    }
 }

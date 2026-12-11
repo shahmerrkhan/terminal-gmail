@@ -1,9 +1,12 @@
 //! Keeping the local copy of the mailbox up to date. Step 6 is the first
-//! download; later steps add the daily budget and staying current.
+//! download, step 7a the daily budget; later steps add staying current.
 
+pub mod budget;
 pub mod initial;
+pub mod pacing;
 
 pub use initial::{
-    FIRST_BATCH, LATER_BATCH, MAX_AUTO_MESSAGES, Progress, Summary, SyncError, format_count,
-    initial_sync,
+    FIRST_BATCH, LATER_BATCH, Progress, Summary, SyncError, format_count, format_messages,
+    initial_sync, message_noun,
 };
+pub use pacing::{Pacing, Reconnect, Wait};
