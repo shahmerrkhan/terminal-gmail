@@ -61,8 +61,9 @@ pub enum DiagnoseError {
     NotConfirmed,
     /// The inbox has no message to test with. Nothing was changed.
     InboxEmpty,
-    /// The inbox count says there are messages, but the search for the newest
-    /// one found none. Nothing was changed. The clues show what Gmail sent.
+    /// The inbox count says there are messages, but none of the messages in
+    /// All Mail carries the Inbox label. Nothing was changed. The clues show
+    /// what Gmail sent.
     InboxMessageNotFound(Box<Clues>),
     /// The test removed the Inbox label and could not put it back.
     RestoreFailed { message_id: Option<u64> },
@@ -92,8 +93,8 @@ impl fmt::Display for DiagnoseError {
             ),
             Self::InboxMessageNotFound(clues) => {
                 f.write_str(
-                    "The inbox has messages, but the search for the newest one found nothing. \
-                     Nothing was changed.\n",
+                    "The inbox has messages, but no message in All Mail carries the Inbox \
+                     label. Nothing was changed.\n",
                 )?;
                 clues.fmt(f)
             }
@@ -289,10 +290,8 @@ pub struct Clues {
     pub inbox_count: Option<u32>,
     /// Message count of All Mail, from STATUS.
     pub all_mail_count: Option<u32>,
-    /// How many messages the Inbox label search returned.
-    pub search_hits: usize,
-    /// False when the labels of All Mail could not be read.
-    pub labels_read: bool,
+    /// How many of the messages read carry the Inbox label.
+    pub inbox_labelled: usize,
     pub messages_read: usize,
     pub messages_without_labels: usize,
     /// System label tokens as the library gave them, escaped, with counts.
@@ -327,50 +326,64 @@ fn classify_label(label: &str) -> LabelClass {
     }
 }
 
+/// One All Mail message as read for the write test. The labels stay in
+/// memory: they are only compared, never printed or logged.
+struct Row {
+    uid: u32,
+    labels: Vec<String>,
+}
+
 /// Reads the labels of every message in the selected All Mail (at most
-/// [`MAX_WRITE_MESSAGES`], checked before) and counts them. Asks for labels
-/// only, so nothing is marked read. Failing here is not fatal: the clues then
-/// say the labels could not be read.
-async fn gather_clues<S: Secure>(
-    session: &mut Session<S>,
-    report: &Report,
-    search_hits: usize,
-) -> Clues {
+/// [`MAX_WRITE_MESSAGES`], checked before). Asks for labels only, so nothing
+/// is marked read. Gmail's own label search is not used: it found nothing on
+/// a real account while the labels read fine.
+async fn read_all_mail<S: Secure>(session: &mut Session<S>) -> Result<Vec<Row>, DiagnoseError> {
+    let mut stream = session
+        .uid_fetch("1:*", "(X-GM-MSGID X-GM-LABELS)")
+        .await
+        .map_err(convert)?;
+    let mut rows = Vec::new();
+    while let Some(item) = stream.next().await {
+        let fetch = item.map_err(convert)?;
+        let labels = fetch
+            .gmail_labels()
+            .map_or_else(Vec::new, |l| l.iter().map(|x| x.to_string()).collect());
+        rows.push(Row {
+            uid: fetch.uid.ok_or(DiagnoseError::Unexpected)?,
+            labels,
+        });
+    }
+    Ok(rows)
+}
+
+/// Counts what was read. Only counts and system label tokens are kept.
+fn build_clues(report: &Report, rows: &[Row]) -> Clues {
     let mut clues = Clues {
         inbox_count: report.folder("INBOX").map(|f| f.messages),
         all_mail_count: report.folder("\\All").map(|f| f.messages),
-        search_hits,
         list_tokens: report.list_tokens.clone(),
-        labels_read: true,
+        messages_read: rows.len(),
         ..Clues::default()
     };
     let mut system: BTreeMap<String, usize> = BTreeMap::new();
-    match session.uid_fetch("1:*", "(X-GM-LABELS)").await {
-        Err(_) => clues.labels_read = false,
-        Ok(mut stream) => {
-            while let Some(item) = stream.next().await {
-                let Ok(fetch) = item else {
-                    clues.labels_read = false;
-                    break;
-                };
-                clues.messages_read += 1;
-                let labels = fetch.gmail_labels().map_or(&[][..], |l| l.as_slice());
-                if labels.is_empty() {
-                    clues.messages_without_labels += 1;
-                }
-                for label in labels {
-                    match classify_label(label) {
-                        LabelClass::System(token) => *system.entry(token).or_default() += 1,
-                        LabelClass::OtherBackslash => clues.other_backslash_tokens += 1,
-                        LabelClass::Other => clues.other_labels += 1,
-                    }
-                }
+    for row in rows {
+        if row.labels.is_empty() {
+            clues.messages_without_labels += 1;
+        }
+        if row.labels.iter().any(|l| is_inbox_label(l)) {
+            clues.inbox_labelled += 1;
+        }
+        for label in &row.labels {
+            match classify_label(label) {
+                LabelClass::System(token) => *system.entry(token).or_default() += 1,
+                LabelClass::OtherBackslash => clues.other_backslash_tokens += 1,
+                LabelClass::Other => clues.other_labels += 1,
             }
         }
     }
     clues.system_tokens = system.into_iter().collect();
     log::warn!(
-        "diagnose: inbox search found nothing (inbox={:?} all={:?} read={})",
+        "diagnose: no inbox-labelled message found (inbox={:?} all={:?} read={})",
         clues.inbox_count,
         clues.all_mail_count,
         clues.messages_read
@@ -391,20 +404,16 @@ impl fmt::Display for Clues {
             "  All Mail messages (STATUS): {}",
             show(self.all_mail_count)
         )?;
-        writeln!(f, "  Inbox label search hits: {}", self.search_hits)?;
-        if self.labels_read {
-            writeln!(
-                f,
-                "  All Mail messages read: {} (without any label: {})",
-                self.messages_read, self.messages_without_labels
-            )?;
-        } else {
-            writeln!(
-                f,
-                "  Labels of All Mail could not be read (messages seen before the stop: {})",
-                self.messages_read
-            )?;
-        }
+        writeln!(
+            f,
+            "  Messages with the Inbox label found: {}",
+            self.inbox_labelled
+        )?;
+        writeln!(
+            f,
+            "  All Mail messages read: {} (without any label: {})",
+            self.messages_read, self.messages_without_labels
+        )?;
         writeln!(f, "  System label tokens, escaped as Rust prints them:")?;
         if self.system_tokens.is_empty() {
             writeln!(f, "    none")?;
@@ -531,6 +540,8 @@ struct Seen {
     message_id: Option<u64>,
     modseq: Option<u64>,
     in_inbox: bool,
+    /// All labels, sorted. Kept in memory to compare before and after.
+    labels: Vec<String>,
 }
 
 async fn message_state<S: Secure>(
@@ -544,12 +555,15 @@ async fn message_state<S: Secure>(
     let mut seen = None;
     while let Some(item) = stream.next().await {
         let fetch = item.map_err(convert)?;
+        let mut labels: Vec<String> = fetch
+            .gmail_labels()
+            .map_or_else(Vec::new, |l| l.iter().map(|x| x.to_string()).collect());
+        labels.sort();
         seen = Some(Seen {
             message_id: fetch.gmail_msg_id().copied(),
             modseq: fetch.modseq,
-            in_inbox: fetch
-                .gmail_labels()
-                .is_some_and(|l| l.iter().any(|x| is_inbox_label(x))),
+            in_inbox: labels.iter().any(|x| is_inbox_label(x)),
+            labels,
         });
     }
     seen.ok_or(DiagnoseError::Unexpected)
@@ -598,23 +612,34 @@ pub async fn write_test<S: Secure>(
         return Err(DiagnoseError::InboxEmpty);
     }
 
+    // Selects All Mail. Every UID below is an All Mail UID.
     let before_box = mailbox_modseq(session, all_mail).await?;
-    let hits = session
-        .uid_search("X-GM-LABELS \\Inbox")
-        .await
-        .map_err(convert)?;
-    let Some(uid) = hits.iter().copied().max() else {
-        let clues = gather_clues(session, report, hits.len()).await;
+    // Gmail's own label search found nothing on a real account, so the
+    // newest inbox message is picked from the labels instead.
+    let rows = read_all_mail(session).await?;
+    let newest = rows
+        .iter()
+        .filter(|r| r.labels.iter().any(|l| is_inbox_label(l)))
+        .map(|r| r.uid)
+        .max();
+    let Some(uid) = newest else {
+        let clues = build_clues(report, &rows);
         return Err(DiagnoseError::InboxMessageNotFound(Box::new(clues)));
     };
     let before = message_state(session, uid).await?;
     let message_id = before.message_id;
 
+    // The plain form Google documents.
     store(session, uid, "-X-GM-LABELS (\\Inbox)").await?;
-    // From here on the label is gone: always try to put it back.
+    // From here on the label may be gone: always try to put it back.
     let observed = observe(session, all_mail, uid).await;
-    let restore = store(session, uid, "+X-GM-LABELS (\\Inbox)").await;
-    if restore.is_err() {
+    // The library drops the server's OK/NO answer to a STORE, so a refusal
+    // shows only as an unchanged message. Nothing was changed: stop.
+    if matches!(&observed, Ok((after, _)) if after.in_inbox) {
+        log::warn!("diagnose: label removal had no effect");
+        return Err(DiagnoseError::Refused);
+    }
+    if !restore_label(session, uid).await {
         log::error!("diagnose: label restore failed");
         return Err(DiagnoseError::RestoreFailed { message_id });
     }
@@ -627,8 +652,27 @@ pub async fn write_test<S: Secure>(
         mailbox_modseq: [before_box, after_box, final_box],
         left_inbox: !after.in_inbox,
         still_in_all_mail: true,
-        restored: final_seen.in_inbox,
+        // Back means: same message, Inbox label present, and no other label
+        // gained or lost.
+        restored: final_seen.in_inbox
+            && final_seen.message_id == before.message_id
+            && final_seen.labels == before.labels,
     })
+}
+
+/// Puts the Inbox label back and checks by reading the message. The plain
+/// form comes first; if the label is still missing, the quoted form (how Gmail
+/// writes it) is tried once.
+async fn restore_label<S: Secure>(session: &mut Session<S>, uid: u32) -> bool {
+    for query in ["+X-GM-LABELS (\\Inbox)", "+X-GM-LABELS (\"\\\\Inbox\")"] {
+        if store(session, uid, query).await.is_err() {
+            continue;
+        }
+        if matches!(message_state(session, uid).await, Ok(seen) if seen.in_inbox) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn observe<S: Secure>(
