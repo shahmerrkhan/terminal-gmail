@@ -1,0 +1,17 @@
+# Build output
+/target/
+/.cargo/config.toml
+
+# Local data that may hold mail or secrets
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.log.old
+*.eml
+.env
+.env.*
+
+# Personal notes, not part of the project
+CLAUDE.local.md
+.claude/

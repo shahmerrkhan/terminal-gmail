@@ -1,0 +1,15 @@
+# Terminal Gmail
+
+- Never put the app password in code, logs, git or chat. Never ask for it.
+- Never log mail content: only errors, counts and internal ID numbers.
+- Tests use `tests/fake_imap`, never a real mailbox.
+- Keep `async-imap` trace logging off: it can include the login command.
+- Fetch with `BODY.PEEK`, or mail gets marked read.
+- Sync only the All Mail folder, found by `\All`, not by name.
+- Identify mail by X-GM-MSGID and threads by X-GM-THRID, not UID.
+- Sync writes server state only. User changes go through the queue.
+- Never delete local mail from an incomplete server listing.
+- Email content is untrusted: strip control characters; never use attachment names as paths.
+- Gmail's daily download cap is real: don't re-download what is stored.
+- `vendor/async-imap` is a patched copy (adds `gmail_thr_id`). Nothing goes upstream without the owner's OK.
+- Build output goes outside the project folder (`CARGO_TARGET_DIR`).
