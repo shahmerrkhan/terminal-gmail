@@ -3,6 +3,8 @@
 pub mod diagnose;
 pub mod imap;
 pub mod logging;
+pub mod mime;
 pub mod secrets;
 pub mod store;
+pub mod sync;
 pub mod ui;

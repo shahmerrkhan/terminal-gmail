@@ -4,12 +4,21 @@
 //! passphrase typed by the user is used instead. Nothing here logs a key or a
 //! passphrase, and a failure never creates a second key: a lost or unreadable
 //! key is reported, never replaced.
+//!
+//! The Gmail app password has one slot per account, named after the account's
+//! address, so a second login cannot overwrite the first. The old shared slot
+//! is moved by [`move_legacy_password`], which deletes it only after the new
+//! slot has been read back and found identical.
 
 use std::fmt;
 
 const SERVICE: &str = "terminal-gmail";
 const DB_KEY_USER: &str = "database-key";
+/// The old shared slot, and the start of every per-account slot name.
 const APP_PASSWORD_USER: &str = "app-password";
+/// The start of the name of a per-account password row in the database (used
+/// when there is no keyring).
+const APP_PASSWORD_ROW: &str = "app_password";
 const KEY_BYTES: usize = 32;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +35,9 @@ pub enum SecretsError {
     NoRandomness,
     /// The app password is empty once spaces and control characters are removed.
     EmptyAppPassword,
+    /// The account address is empty or has control characters, so it cannot
+    /// name a password slot.
+    BadAddress,
 }
 
 impl fmt::Display for SecretsError {
@@ -37,6 +49,7 @@ impl fmt::Display for SecretsError {
             Self::BadPassphrase => "the passphrase must not be empty or contain NUL",
             Self::NoRandomness => "the system could not provide random numbers",
             Self::EmptyAppPassword => "the app password is empty",
+            Self::BadAddress => "the account address cannot be used to name a saved password",
         })
     }
 }
@@ -48,6 +61,166 @@ pub trait KeyStore {
     /// `Ok(None)` means the slot is empty.
     fn load(&self) -> Result<Option<String>, SecretsError>;
     fn save(&self, value: &str) -> Result<(), SecretsError>;
+    /// Removes the slot. Removing an empty slot is not an error.
+    fn delete(&self) -> Result<(), SecretsError>;
+}
+
+/// An account address, checked and tidied so it can name a password slot.
+/// Case does not matter and spaces around it are dropped. It never prints.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountKey(String);
+
+impl AccountKey {
+    pub fn new(address: &str) -> Result<Self, SecretsError> {
+        let tidy = address.trim().to_ascii_lowercase();
+        if tidy.is_empty() || tidy.chars().any(char::is_control) {
+            return Err(SecretsError::BadAddress);
+        }
+        Ok(Self(tidy))
+    }
+
+    /// The user part of this account's keyring entry.
+    fn keyring_user(&self) -> String {
+        format!("{APP_PASSWORD_USER}:{}", self.0)
+    }
+
+    /// The name of this account's password row in the database.
+    pub fn row_name(&self) -> String {
+        format!("{APP_PASSWORD_ROW}:{}", self.0)
+    }
+}
+
+impl fmt::Debug for AccountKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccountKey(..)")
+    }
+}
+
+/// What [`move_legacy_password`] did. The name is safe to log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveOutcome {
+    /// The old shared slot is empty.
+    NothingToMove,
+    /// The account's own slot already held the same password; the old slot
+    /// was removed.
+    AlreadyMoved,
+    /// Copied, read back, and the old slot removed.
+    Moved,
+    /// Copied and read back, but the old slot could not be removed. Nothing
+    /// is lost; the next start tries again.
+    MovedLegacyKept,
+    /// The copy did not work. The old slot is untouched.
+    NotMoved(NotMovedReason),
+    /// Both slots hold a password and they differ. Nothing was changed.
+    BothDiffer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotMovedReason {
+    WriteFailed,
+    ReadBackFailed,
+    ReadBackDiffers,
+}
+
+impl MoveOutcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NothingToMove => "nothing to move",
+            Self::AlreadyMoved => "already moved",
+            Self::Moved => "moved",
+            Self::MovedLegacyKept => "moved, old slot kept",
+            Self::NotMoved(NotMovedReason::WriteFailed) => "not moved: write failed",
+            Self::NotMoved(NotMovedReason::ReadBackFailed) => "not moved: read-back failed",
+            Self::NotMoved(NotMovedReason::ReadBackDiffers) => "not moved: read-back differs",
+            Self::BothDiffer => "both slots differ",
+        }
+    }
+}
+
+/// Moves the password from the old shared slot to the account's own slot.
+///
+/// The old slot is deleted only after the new slot has been read back and
+/// holds exactly the same text. Every other path leaves the old slot alone,
+/// so a failure at any point cannot lose the saved password. A locked or
+/// missing keyring is an error, as everywhere else.
+pub fn move_legacy_password(
+    legacy: &dyn KeyStore,
+    current: &dyn KeyStore,
+) -> Result<MoveOutcome, SecretsError> {
+    let Some(old) = legacy.load()? else {
+        return Ok(MoveOutcome::NothingToMove);
+    };
+    match current.load()? {
+        // Verified by this very read: the new slot holds the same text.
+        Some(existing) if existing == old => Ok(match legacy.delete() {
+            Ok(()) => MoveOutcome::AlreadyMoved,
+            Err(_) => MoveOutcome::MovedLegacyKept,
+        }),
+        Some(_) => Ok(MoveOutcome::BothDiffer),
+        None => Ok(copy_verified(legacy, current, &old)),
+    }
+}
+
+/// For the case where both slots differ and a login proved that the old one
+/// is the right password: writes it to the account's own slot, checks it, and
+/// only then removes the old slot. What the own slot held before is not kept,
+/// because the login just showed it to be wrong.
+pub fn replace_with_legacy_password(
+    legacy: &dyn KeyStore,
+    current: &dyn KeyStore,
+) -> Result<MoveOutcome, SecretsError> {
+    let Some(old) = legacy.load()? else {
+        return Ok(MoveOutcome::NothingToMove);
+    };
+    Ok(copy_verified(legacy, current, &old))
+}
+
+/// Which saved passwords to use after [`move_legacy_password`]: the one to
+/// try first, and one to try if Gmail says the first is wrong.
+///
+/// - Normally the account's own slot holds the password.
+/// - If the move did not work, the old slot still holds it, so that is used
+///   for this run and the move is tried again at the next start.
+/// - If both slots hold different passwords, the own slot is tried first and
+///   the old one second.
+pub fn passwords_after_move(
+    legacy: &dyn KeyStore,
+    current: &dyn KeyStore,
+    outcome: MoveOutcome,
+) -> Result<(Option<String>, Option<String>), SecretsError> {
+    match outcome {
+        MoveOutcome::NotMoved(_) => {
+            let own = current.load().ok().flatten();
+            match own {
+                Some(own) => Ok((Some(own), None)),
+                None => Ok((legacy.load()?, None)),
+            }
+        }
+        MoveOutcome::BothDiffer => Ok((current.load()?, legacy.load()?)),
+        _ => Ok((current.load()?, None)),
+    }
+}
+
+fn copy_verified(legacy: &dyn KeyStore, current: &dyn KeyStore, old: &str) -> MoveOutcome {
+    if current.save(old).is_err() {
+        return MoveOutcome::NotMoved(NotMovedReason::WriteFailed);
+    }
+    match current.load() {
+        Ok(Some(back)) if back == old => {}
+        Ok(_) => {
+            let _ = current.delete();
+            return MoveOutcome::NotMoved(NotMovedReason::ReadBackDiffers);
+        }
+        Err(_) => {
+            let _ = current.delete();
+            return MoveOutcome::NotMoved(NotMovedReason::ReadBackFailed);
+        }
+    }
+    // Only now, with the copy read back and identical, is the old slot removed.
+    match legacy.delete() {
+        Ok(()) => MoveOutcome::Moved,
+        Err(_) => MoveOutcome::MovedLegacyKept,
+    }
 }
 
 /// The database key, ready to hand to SQLCipher. Never printed.
@@ -139,24 +312,35 @@ fn to_hex(bytes: &[u8]) -> String {
 
 /// The real system keyring.
 pub struct SystemKeyring {
-    user: &'static str,
+    user: String,
 }
 
 impl SystemKeyring {
     pub fn database_key() -> Self {
-        Self { user: DB_KEY_USER }
+        Self {
+            user: DB_KEY_USER.to_string(),
+        }
     }
 
-    /// The slot for the Gmail app password, next to the database key. Used only
-    /// in keyring mode; without a keyring it lives in the encrypted database.
-    pub fn app_password() -> Self {
+    /// The slot for one account's Gmail app password, next to the database
+    /// key. Used only in keyring mode; without a keyring it lives in the
+    /// encrypted database.
+    pub fn app_password(account: &AccountKey) -> Self {
         Self {
-            user: APP_PASSWORD_USER,
+            user: account.keyring_user(),
+        }
+    }
+
+    /// The old slot that every account used to share. It is only read to move
+    /// its password to the account's own slot.
+    pub fn legacy_app_password() -> Self {
+        Self {
+            user: APP_PASSWORD_USER.to_string(),
         }
     }
 
     fn entry(&self) -> Result<keyring::Entry, SecretsError> {
-        keyring::Entry::new(SERVICE, self.user).map_err(map_error)
+        keyring::Entry::new(SERVICE, &self.user).map_err(map_error)
     }
 }
 
@@ -172,6 +356,13 @@ impl KeyStore for SystemKeyring {
     fn save(&self, value: &str) -> Result<(), SecretsError> {
         self.entry()?.set_password(value).map_err(map_error)
     }
+
+    fn delete(&self) -> Result<(), SecretsError> {
+        match self.entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(map_error(error)),
+        }
+    }
 }
 
 fn map_error(error: keyring::Error) -> SecretsError {
@@ -185,25 +376,45 @@ fn map_error(error: keyring::Error) -> SecretsError {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::rc::Rc;
 
-    /// A keyring in memory. `fail` makes every call fail like a real problem.
+    /// A keyring slot in memory. `fail` makes every call fail like a real
+    /// problem. The other switches break one step. Every call is written to a
+    /// log that can be shared between slots, to check the order of calls.
     struct FakeKeyring {
+        name: &'static str,
         slot: RefCell<Option<String>>,
         fail: Option<SecretsError>,
+        fail_save: bool,
+        fail_delete: bool,
+        fail_load_after_save: bool,
+        /// After a save, loads answer with this instead of what was saved.
+        wrong_read_back: Option<&'static str>,
+        saved_once: RefCell<bool>,
+        log: Rc<RefCell<Vec<String>>>,
     }
 
     impl FakeKeyring {
         fn new(slot: Option<&str>) -> Self {
+            Self::named("slot", slot, Rc::default())
+        }
+        fn named(name: &'static str, slot: Option<&str>, log: Rc<RefCell<Vec<String>>>) -> Self {
             Self {
+                name,
                 slot: RefCell::new(slot.map(String::from)),
                 fail: None,
+                fail_save: false,
+                fail_delete: false,
+                fail_load_after_save: false,
+                wrong_read_back: None,
+                saved_once: RefCell::new(false),
+                log,
             }
         }
         fn failing(error: SecretsError) -> Self {
-            Self {
-                slot: RefCell::new(None),
-                fail: Some(error),
-            }
+            let mut keyring = Self::new(None);
+            keyring.fail = Some(error);
+            keyring
         }
         fn error(&self) -> Option<SecretsError> {
             match self.fail {
@@ -212,21 +423,52 @@ mod tests {
                 None => None,
             }
         }
+        fn note(&self, what: &str) {
+            self.log.borrow_mut().push(format!("{}:{what}", self.name));
+        }
+        fn value(&self) -> Option<String> {
+            self.slot.borrow().clone()
+        }
     }
 
     impl KeyStore for FakeKeyring {
         fn load(&self) -> Result<Option<String>, SecretsError> {
-            self.error()
-                .map_or_else(|| Ok(self.slot.borrow().clone()), Err)
+            self.note("load");
+            if let Some(error) = self.error() {
+                return Err(error);
+            }
+            if *self.saved_once.borrow() {
+                if self.fail_load_after_save {
+                    return Err(SecretsError::KeyringUnavailable);
+                }
+                if let Some(wrong) = self.wrong_read_back {
+                    return Ok(Some(wrong.to_string()));
+                }
+            }
+            Ok(self.slot.borrow().clone())
         }
         fn save(&self, value: &str) -> Result<(), SecretsError> {
-            self.error().map_or_else(
-                || {
-                    *self.slot.borrow_mut() = Some(value.to_string());
-                    Ok(())
-                },
-                Err,
-            )
+            self.note("save");
+            if let Some(error) = self.error() {
+                return Err(error);
+            }
+            if self.fail_save {
+                return Err(SecretsError::KeyringUnavailable);
+            }
+            *self.slot.borrow_mut() = Some(value.to_string());
+            *self.saved_once.borrow_mut() = true;
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), SecretsError> {
+            self.note("delete");
+            if let Some(error) = self.error() {
+                return Err(error);
+            }
+            if self.fail_delete {
+                return Err(SecretsError::KeyringUnavailable);
+            }
+            *self.slot.borrow_mut() = None;
+            Ok(())
         }
     }
 
@@ -261,7 +503,7 @@ mod tests {
             key_from_keyring(&keyring).unwrap_err(),
             SecretsError::StoredKeyInvalid
         );
-        assert_eq!(keyring.slot.borrow().as_deref(), Some("not a key"));
+        assert_eq!(keyring.value().as_deref(), Some("not a key"));
     }
 
     #[test]
@@ -276,7 +518,7 @@ mod tests {
             key_from_keyring(&missing).unwrap_err(),
             SecretsError::KeyringUnavailable
         );
-        assert!(locked.slot.borrow().is_none());
+        assert!(locked.value().is_none());
     }
 
     #[test]
@@ -313,5 +555,288 @@ mod tests {
     fn secrets_key_is_never_printed() {
         let key = key_from_passphrase("hunter2").unwrap();
         assert!(!format!("{key:?}").contains("hunter2"));
+    }
+
+    // ---- one password slot per account, and the move from the old slot ----
+
+    const OLD: &str = "oldpasswordvalue";
+
+    /// A legacy and a current slot sharing one call log.
+    fn pair(
+        legacy: Option<&str>,
+        current: Option<&str>,
+    ) -> (FakeKeyring, FakeKeyring, Rc<RefCell<Vec<String>>>) {
+        let log: Rc<RefCell<Vec<String>>> = Rc::default();
+        (
+            FakeKeyring::named("legacy", legacy, Rc::clone(&log)),
+            FakeKeyring::named("current", current, Rc::clone(&log)),
+            log,
+        )
+    }
+
+    fn position(log: &Rc<RefCell<Vec<String>>>, call: &str) -> Option<usize> {
+        log.borrow().iter().position(|c| c == call)
+    }
+
+    #[test]
+    fn secrets_account_slots_differ_per_address_and_ignore_case() {
+        let a = AccountKey::new("A@example.test").unwrap();
+        let a_again = AccountKey::new("  a@EXAMPLE.test ").unwrap();
+        let b = AccountKey::new("b@example.test").unwrap();
+        assert_eq!(a, a_again);
+        assert_ne!(a.keyring_user(), b.keyring_user());
+        assert_ne!(a.row_name(), b.row_name());
+        assert_ne!(
+            a.keyring_user(),
+            APP_PASSWORD_USER,
+            "not the old shared slot"
+        );
+    }
+
+    #[test]
+    fn secrets_bad_addresses_cannot_name_a_slot() {
+        for bad in [
+            "",
+            "   ",
+            "a\0b@example.test",
+            "a\n@example.test",
+            "a\u{7}@x",
+        ] {
+            assert_eq!(AccountKey::new(bad).unwrap_err(), SecretsError::BadAddress);
+        }
+    }
+
+    #[test]
+    fn secrets_saving_for_one_account_leaves_the_other_alone() {
+        let a = FakeKeyring::new(Some("password-of-a"));
+        let b = FakeKeyring::new(None);
+        b.save("password-of-b").unwrap();
+        assert_eq!(a.value().as_deref(), Some("password-of-a"));
+        assert_eq!(b.value().as_deref(), Some("password-of-b"));
+    }
+
+    #[test]
+    fn secrets_account_key_is_never_printed() {
+        let key = AccountKey::new("someone@example.test").unwrap();
+        assert!(!format!("{key:?}").contains("someone"));
+    }
+
+    #[test]
+    fn secrets_move_nothing_to_move_when_the_old_slot_is_empty() {
+        let (legacy, current, _) = pair(None, None);
+        assert_eq!(
+            move_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::NothingToMove
+        );
+        assert!(current.value().is_none());
+    }
+
+    #[test]
+    fn secrets_move_copies_checks_then_removes_the_old_slot() {
+        let (legacy, current, log) = pair(Some(OLD), None);
+        assert_eq!(
+            move_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::Moved
+        );
+        assert_eq!(current.value().as_deref(), Some(OLD));
+        assert!(legacy.value().is_none());
+        // The order of calls: the old slot is deleted only after the new slot
+        // was saved and then read back.
+        let saved = position(&log, "current:save").unwrap();
+        let read_back = log
+            .borrow()
+            .iter()
+            .rposition(|c| c == "current:load")
+            .unwrap();
+        let deleted = position(&log, "legacy:delete").unwrap();
+        assert!(saved < read_back, "read back after the save");
+        assert!(read_back < deleted, "old slot deleted after the read-back");
+        assert_eq!(log.borrow().last().unwrap(), "legacy:delete");
+    }
+
+    #[test]
+    fn secrets_move_already_done_finishes_the_removal() {
+        let (legacy, current, log) = pair(Some(OLD), Some(OLD));
+        assert_eq!(
+            move_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::AlreadyMoved
+        );
+        assert!(legacy.value().is_none());
+        assert!(position(&log, "current:load").unwrap() < position(&log, "legacy:delete").unwrap());
+        assert!(
+            position(&log, "current:save").is_none(),
+            "nothing rewritten"
+        );
+    }
+
+    #[test]
+    fn secrets_move_both_differ_changes_nothing() {
+        let (legacy, current, log) = pair(Some(OLD), Some("newerpassword"));
+        assert_eq!(
+            move_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::BothDiffer
+        );
+        assert_eq!(legacy.value().as_deref(), Some(OLD));
+        assert_eq!(current.value().as_deref(), Some("newerpassword"));
+        assert!(position(&log, "legacy:delete").is_none());
+        assert!(position(&log, "current:save").is_none());
+    }
+
+    #[test]
+    fn secrets_move_write_failure_keeps_the_old_slot() {
+        let (legacy, mut current, log) = pair(Some(OLD), None);
+        current.fail_save = true;
+        assert_eq!(
+            move_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::NotMoved(NotMovedReason::WriteFailed)
+        );
+        assert_eq!(legacy.value().as_deref(), Some(OLD));
+        assert!(position(&log, "legacy:delete").is_none());
+    }
+
+    #[test]
+    fn secrets_move_read_back_that_differs_keeps_the_old_slot() {
+        let (legacy, mut current, log) = pair(Some(OLD), None);
+        current.wrong_read_back = Some("garbage");
+        assert_eq!(
+            move_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::NotMoved(NotMovedReason::ReadBackDiffers)
+        );
+        assert_eq!(legacy.value().as_deref(), Some(OLD));
+        assert!(position(&log, "legacy:delete").is_none());
+        assert!(current.value().is_none(), "the bad copy is cleaned up");
+    }
+
+    #[test]
+    fn secrets_move_read_back_that_fails_keeps_the_old_slot() {
+        let (legacy, mut current, log) = pair(Some(OLD), None);
+        current.fail_load_after_save = true;
+        assert_eq!(
+            move_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::NotMoved(NotMovedReason::ReadBackFailed)
+        );
+        assert_eq!(legacy.value().as_deref(), Some(OLD));
+        assert!(position(&log, "legacy:delete").is_none());
+    }
+
+    #[test]
+    fn secrets_move_failed_removal_of_the_old_slot_loses_nothing() {
+        let (mut legacy, current, _) = pair(Some(OLD), None);
+        legacy.fail_delete = true;
+        assert_eq!(
+            move_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::MovedLegacyKept
+        );
+        assert_eq!(legacy.value().as_deref(), Some(OLD));
+        assert_eq!(current.value().as_deref(), Some(OLD));
+        // The next start finishes the job.
+        legacy.fail_delete = false;
+        assert_eq!(
+            move_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::AlreadyMoved
+        );
+        assert!(legacy.value().is_none());
+    }
+
+    #[test]
+    fn secrets_move_locked_keyring_is_an_error_and_changes_nothing() {
+        let (_, current, _) = pair(None, None);
+        let locked = FakeKeyring::failing(SecretsError::KeyringLocked);
+        assert_eq!(
+            move_legacy_password(&locked, &current).unwrap_err(),
+            SecretsError::KeyringLocked
+        );
+        let (legacy, mut locked_current, _) = pair(Some(OLD), None);
+        locked_current.fail = Some(SecretsError::KeyringLocked);
+        assert_eq!(
+            move_legacy_password(&legacy, &locked_current).unwrap_err(),
+            SecretsError::KeyringLocked
+        );
+        assert_eq!(legacy.value().as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn secrets_replace_after_a_working_login_writes_checks_then_removes() {
+        let (legacy, current, log) = pair(Some(OLD), Some("wrong-one"));
+        assert_eq!(
+            replace_with_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::Moved
+        );
+        assert_eq!(current.value().as_deref(), Some(OLD));
+        assert!(legacy.value().is_none());
+        let read_back = log
+            .borrow()
+            .iter()
+            .rposition(|c| c == "current:load")
+            .unwrap();
+        assert!(read_back < position(&log, "legacy:delete").unwrap());
+    }
+
+    #[test]
+    fn secrets_replace_that_fails_keeps_the_old_slot() {
+        let (legacy, mut current, log) = pair(Some(OLD), Some("wrong-one"));
+        current.fail_save = true;
+        assert_eq!(
+            replace_with_legacy_password(&legacy, &current).unwrap(),
+            MoveOutcome::NotMoved(NotMovedReason::WriteFailed)
+        );
+        assert_eq!(legacy.value().as_deref(), Some(OLD));
+        assert!(position(&log, "legacy:delete").is_none());
+    }
+
+    #[test]
+    fn secrets_after_a_move_the_own_slot_is_used() {
+        let (legacy, current, _) = pair(Some(OLD), None);
+        let outcome = move_legacy_password(&legacy, &current).unwrap();
+        assert_eq!(
+            passwords_after_move(&legacy, &current, outcome).unwrap(),
+            (Some(OLD.to_string()), None)
+        );
+    }
+
+    #[test]
+    fn secrets_after_a_failed_move_the_old_slot_still_logs_in() {
+        let (legacy, mut current, _) = pair(Some(OLD), None);
+        current.fail_save = true;
+        let outcome = move_legacy_password(&legacy, &current).unwrap();
+        assert_eq!(
+            passwords_after_move(&legacy, &current, outcome).unwrap(),
+            (Some(OLD.to_string()), None)
+        );
+    }
+
+    #[test]
+    fn secrets_when_both_slots_differ_both_are_offered() {
+        let (legacy, current, _) = pair(Some(OLD), Some("newerpassword"));
+        let outcome = move_legacy_password(&legacy, &current).unwrap();
+        assert_eq!(
+            passwords_after_move(&legacy, &current, outcome).unwrap(),
+            (Some("newerpassword".to_string()), Some(OLD.to_string()))
+        );
+    }
+
+    #[test]
+    fn secrets_with_nothing_saved_nothing_is_offered() {
+        let (legacy, current, _) = pair(None, None);
+        let outcome = move_legacy_password(&legacy, &current).unwrap();
+        assert_eq!(
+            passwords_after_move(&legacy, &current, outcome).unwrap(),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn secrets_move_outcomes_never_contain_the_password() {
+        for outcome in [
+            MoveOutcome::NothingToMove,
+            MoveOutcome::AlreadyMoved,
+            MoveOutcome::Moved,
+            MoveOutcome::MovedLegacyKept,
+            MoveOutcome::NotMoved(NotMovedReason::WriteFailed),
+            MoveOutcome::BothDiffer,
+        ] {
+            assert!(!outcome.name().contains(OLD));
+            assert!(!format!("{outcome:?}").contains(OLD));
+        }
     }
 }

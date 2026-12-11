@@ -17,6 +17,6 @@ keyring = "4.2.0"
 log = { version = "0.4", features = ["std"] }
 rusqlite = { version = "0.40.2", features = ["bundled-sqlcipher-vendored-openssl"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time", "signal"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.12"

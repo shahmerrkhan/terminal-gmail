@@ -1,7 +1,8 @@
 //! Conversation IDs (X-GM-THRID) against the Gmail-like fake. Names contain
 //! `thread_id` so that `cargo test thread_id` runs them all. No real mailbox
-//! is used. What the fake sends is a GUESS until a real `diagnose` run has
-//! been compared with it (see the note in tests/fake_imap/mod.rs).
+//! is used. The fake follows the shape a real Gmail run showed (step 5): the
+//! first message of a thread has a thread ID equal to its own message ID, and
+//! a reply shares the thread ID of the message it answers.
 
 mod fake_imap;
 
@@ -52,9 +53,28 @@ async fn thread_id_is_read_from_fetch() {
     for (_, msg_id, thr_id) in rows {
         let message = state.message(msg_id.unwrap());
         assert_eq!(thr_id, Some(message.thread_id));
-        // The default is msg_id + 5_000_000, the fake's old search rule.
-        assert_eq!(thr_id, Some(message.msg_id + 5_000_000));
     }
+}
+
+#[tokio::test]
+async fn thread_id_default_shape_matches_the_real_run() {
+    // Real run: 4 messages, 4 with a thread ID, 3 threads, 3 where the thread
+    // ID equals the message ID. A reply shares its original's thread ID.
+    let (mut session, _) = connect(start_gmail(GmailOptions::default())).await;
+    let report = read_only(&mut session).await.unwrap();
+    let threads = thread_counts(&mut session, &report).await.unwrap();
+    assert_eq!(threads.messages_read, 4);
+    assert_eq!(threads.with_thread_id, 4);
+    assert_eq!(threads.distinct_threads, 3);
+    assert_eq!(threads.same_as_message_id, 3);
+    assert_eq!(threads.too_big_for_database, 0);
+    let rows = fetch_ids(&mut session, "(X-GM-MSGID X-GM-THRID)").await;
+    let reply = rows.iter().find(|r| r.1 == Some(1_000_012)).unwrap();
+    assert_eq!(
+        reply.2,
+        Some(1_000_011),
+        "the reply shares its original's thread"
+    );
 }
 
 #[tokio::test]
@@ -101,15 +121,14 @@ async fn thread_id_diagnose_counts_threads() {
         let mut st = state.lock().unwrap();
         let shared = st.messages[0].thread_id;
         st.messages[1].thread_id = shared;
-        // One message whose thread ID is its own message ID.
-        st.messages[2].thread_id = st.messages[2].msg_id;
     }
     let report = read_only(&mut session).await.unwrap();
     let threads = thread_counts(&mut session, &report).await.unwrap();
     assert_eq!(threads.messages_read, 4);
     assert_eq!(threads.with_thread_id, 4);
+    // Messages 10 and 11 now share a thread; 12 still answers 11's old thread.
     assert_eq!(threads.distinct_threads, 3);
-    assert_eq!(threads.same_as_message_id, 1);
+    assert_eq!(threads.same_as_message_id, 2);
     assert_eq!(threads.too_big_for_database, 0);
     let text = threads.render();
     assert!(text.contains("distinct threads: 3"));

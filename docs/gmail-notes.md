@@ -53,7 +53,6 @@ Counts only, no real IDs.
 - Real run: 4 messages read, 4 with a thread ID, 3 distinct threads, 3 where thread ID equals message ID, 0 too big for the database column.
 - Meaning: a reply shares its thread ID with the original (4 messages, 3 threads). The first message of a thread has a thread ID equal to its own message ID. The reply has its own message ID but the original's thread ID.
 - Real IDs fit in i64 in this run. Step 6 must still convert u64 to i64 with a checked conversion.
-- The fake server's thread behaviour matches this real shape. This note has no "GUESS, not yet confirmed" wording left to remove.
 
 ## What this means for the plan's assumptions
 
