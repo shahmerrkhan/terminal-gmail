@@ -16,9 +16,10 @@
 //!
 //! **Mail that left All Mail** (trash, spam, deleted) cannot be seen through
 //! `CHANGEDSINCE`, so a full ID check compares Gmail's list with the stored
-//! mail. It runs at the start of a run, when the counts disagree, and every
-//! 6 hours. Mail that is gone is only MARKED removed (`removed_at`); the copy
-//! stays. Mail that comes back is un-marked, without a download. Nothing is
+//! mail. It runs at the start of a run, after every reconnect, when Gmail
+//! pushed an EXPUNGE (step 8b), when the counts disagree, and every 6 hours. Mail that is gone is only
+//! MARKED removed (`removed_at`); the copy stays. Mail that comes back is
+//! un-marked, without a download. Nothing is
 //! marked unless the list is complete: rows plus unreadable rows must equal
 //! the folder's size, checked again on a fresh EXAMINE, a few tries.
 //!
@@ -67,6 +68,35 @@ pub enum FullReason {
     CountsDiffer,
     /// The last full check is 6 hours old or older.
     SixHours,
+    /// The connection was replaced, so anything may have happened while it was
+    /// down, and Gmail's pushes for it were lost (step 8b).
+    Reconnect,
+    /// Gmail pushed an EXPUNGE while idling: mail left All Mail (step 8b).
+    Expunge,
+}
+
+/// Why a pass runs. Decides whether it starts with a full ID check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassKind {
+    /// The first pass after the program starts.
+    Start,
+    /// The first pass on a new connection.
+    Reconnect,
+    /// A pass because Gmail pushed an EXPUNGE.
+    Expunge,
+    /// Any other pass: a timer, or a push that is not an EXPUNGE.
+    Normal,
+}
+
+impl PassKind {
+    fn forced_check(self) -> Option<FullReason> {
+        match self {
+            Self::Start => Some(FullReason::Start),
+            Self::Reconnect => Some(FullReason::Reconnect),
+            Self::Expunge => Some(FullReason::Expunge),
+            Self::Normal => None,
+        }
+    }
 }
 
 /// What a pass did. Counts only.
@@ -104,6 +134,23 @@ pub async fn run_pass<S: Secure>(
     account_id: i64,
     pacing: &mut Pacing<'_, S>,
     first_in_run: bool,
+) -> Result<PassSummary, SyncError> {
+    let kind = if first_in_run {
+        PassKind::Start
+    } else {
+        PassKind::Normal
+    };
+    run_pass_for(session, store, account_id, pacing, kind).await
+}
+
+/// [`run_pass`] with the reason for the pass. `Start`, `Reconnect` and
+/// `Expunge` always begin with a full ID check.
+pub async fn run_pass_for<S: Secure>(
+    session: &mut Session<S>,
+    store: &Store,
+    account_id: i64,
+    pacing: &mut Pacing<'_, S>,
+    kind: PassKind,
 ) -> Result<PassSummary, SyncError> {
     let progress = match store.sync_progress(account_id)? {
         Some(p) if p.complete => p,
@@ -174,8 +221,8 @@ pub async fn run_pass<S: Secure>(
     let now = pacing.budget.clock().now();
     let reason = if state.highest_modseq.is_none() {
         Some(FullReason::NoBaseline)
-    } else if first_in_run {
-        Some(FullReason::Start)
+    } else if let Some(forced) = kind.forced_check() {
+        Some(forced)
     } else if now - state.last_full_check >= FULL_CHECK_EVERY_SECS {
         Some(FullReason::SixHours)
     } else {
