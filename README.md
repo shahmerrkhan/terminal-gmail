@@ -7,7 +7,7 @@ Not made or endorsed by Google.
 
 ## Build
 
-Needs Rust 1.88 or newer.
+Needs Rust 1.89 or newer.
 
     cargo run -- --version
     cargo test

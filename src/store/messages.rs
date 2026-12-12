@@ -49,7 +49,9 @@ pub mod body_state {
 pub struct NewMessage {
     pub gm_msgid: u64,
     pub gm_thrid: u64,
-    pub uid: u32,
+    /// The UID last seen. `None` when it is not known yet; a later sync
+    /// fills it in.
+    pub uid: Option<u32>,
     /// One label per line.
     pub labels: String,
     pub flags: i64,
@@ -78,6 +80,14 @@ pub struct BatchSaved {
     pub saved: u32,
     /// Messages not stored because an ID did not fit the database.
     pub skipped_too_big: u32,
+}
+
+/// What one `insert_if_absent` batch did. Counts only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InsertedBatch {
+    pub inserted: u32,
+    pub already_there: u32,
+    pub too_big: u32,
 }
 
 /// The saved progress of the first download.
@@ -162,7 +172,7 @@ impl Store {
                     account_id,
                     msgid,
                     thrid,
-                    i64::from(m.uid),
+                    m.uid.map(i64::from),
                     clean_body(&m.labels),
                     m.flags,
                     m.internal_date,
@@ -193,6 +203,79 @@ impl Store {
                 i64::from(result.skipped_too_big)
             ],
         )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// The cleaned Message-ID header of every stored message that has one.
+    /// Used by the Takeout import to leave stored mail alone.
+    pub fn stored_message_id_headers(&self, account_id: i64) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id_header FROM messages
+             WHERE account_id = ?1 AND message_id_header != ''",
+        )?;
+        let rows = stmt.query_map([account_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Saves messages that are not stored yet and leaves every stored message
+    /// exactly as it is. Used by the Takeout import. One transaction. Returns
+    /// how many rows were really added, so the count is true even if a row
+    /// appeared in the meantime. Does not touch the saved download progress.
+    pub fn insert_if_absent(
+        &self,
+        account_id: i64,
+        batch: &[NewMessage],
+    ) -> Result<InsertedBatch, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut result = InsertedBatch::default();
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO messages (account_id, gm_msgid, gm_thrid, uid, labels, flags,
+                     internal_date, subject, from_addr, to_addr, cc_addr, reply_to,
+                     date_header, message_id_header, in_reply_to, refs, structure,
+                     body_text, body_html, body_state, attachment_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                     ?16, ?17, ?18, ?19, ?20, ?21)
+                 ON CONFLICT (account_id, gm_msgid) DO NOTHING",
+            )?;
+            for m in batch {
+                let (Ok(msgid), Ok(thrid)) =
+                    (gmail_id_to_i64(m.gm_msgid), gmail_id_to_i64(m.gm_thrid))
+                else {
+                    result.too_big += 1;
+                    continue;
+                };
+                let changed = insert.execute(params![
+                    account_id,
+                    msgid,
+                    thrid,
+                    m.uid.map(i64::from),
+                    clean_body(&m.labels),
+                    m.flags,
+                    m.internal_date,
+                    clean_line(&m.subject),
+                    clean_line(&m.from_addr),
+                    clean_line(&m.to_addr),
+                    clean_line(&m.cc_addr),
+                    clean_line(&m.reply_to),
+                    clean_line(&m.date_header),
+                    clean_line(&m.message_id_header),
+                    clean_line(&m.in_reply_to),
+                    clean_line(&m.references),
+                    clean_line(&m.structure),
+                    clean_body(&m.body_text),
+                    clean_body(&m.body_html),
+                    m.body_state,
+                    i64::from(m.attachment_count),
+                ])?;
+                if changed == 0 {
+                    result.already_there += 1;
+                } else {
+                    result.inserted += 1;
+                }
+            }
+        }
         tx.commit()?;
         Ok(result)
     }

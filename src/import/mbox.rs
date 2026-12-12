@@ -17,6 +17,11 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// marked [`MboxMessage::header_too_big`] and counted as unreadable.
 pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
 
+/// The most bytes kept for one whole message when its body is wanted (step
+/// 7b-1). A larger message is marked [`MboxMessage::raw_too_big`] and is not
+/// saved from the file.
+pub const MAX_MESSAGE_BYTES: usize = 50 * 1024 * 1024;
+
 /// One message cut out of the file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MboxMessage {
@@ -31,6 +36,18 @@ pub struct MboxMessage {
     pub body_bytes: u64,
     /// True for bytes found before the first separator line: not a message.
     pub stray_data: bool,
+    /// Where this message's separator line starts, in bytes from the start of
+    /// the file. Step 7b-1 reads the message again from here.
+    pub offset: u64,
+    /// The file ended inside this message: the last line has no line end, or
+    /// the header block was never closed by a blank line. Such a message is
+    /// never saved from the file.
+    pub truncated: bool,
+    /// The whole message after the separator line (header block, blank line,
+    /// body). Only kept when the reader was made with [`MboxReader::keeping`].
+    pub raw: Vec<u8>,
+    /// The message is bigger than the cap given to `keeping`; `raw` is empty.
+    pub raw_too_big: bool,
 }
 
 /// Reads the messages of an mbox one by one.
@@ -41,6 +58,13 @@ pub struct MboxReader<R: BufRead> {
     next_separator: Option<Option<u64>>,
     started: bool,
     finished: bool,
+    /// Bytes read from the file so far.
+    position: u64,
+    /// Where the separator line that opens the next message starts.
+    next_offset: u64,
+    /// The most bytes of one message to keep whole. `None`: keep nothing but
+    /// the header block.
+    keep_cap: Option<usize>,
 }
 
 impl<R: BufRead> MboxReader<R> {
@@ -51,7 +75,23 @@ impl<R: BufRead> MboxReader<R> {
             next_separator: None,
             started: false,
             finished: false,
+            position: 0,
+            next_offset: 0,
+            keep_cap: None,
         }
+    }
+
+    /// How many bytes of the file have been read so far.
+    pub fn bytes_read(&self) -> u64 {
+        self.position
+    }
+
+    /// A reader that also keeps each message whole, up to `cap` bytes. For
+    /// reading one message again at a known offset.
+    pub fn keeping(reader: R, cap: usize) -> Self {
+        let mut me = Self::new(reader);
+        me.keep_cap = Some(cap);
+        me
     }
 
     /// Reads up to one line (at most [`MAX_LINE`] bytes) into `self.chunk`.
@@ -69,11 +109,13 @@ impl<R: BufRead> MboxReader<R> {
             if let Some(i) = window.iter().position(|&b| b == b'\n') {
                 self.chunk.extend_from_slice(&window[..=i]);
                 self.reader.consume(i + 1);
+                self.position += (i + 1) as u64;
                 return Ok(true);
             }
             let used = window.len();
             self.chunk.extend_from_slice(window);
             self.reader.consume(used);
+            self.position += used as u64;
             if self.chunk.len() >= MAX_LINE {
                 return Ok(false);
             }
@@ -86,6 +128,7 @@ impl<R: BufRead> MboxReader<R> {
         let mut stray = false;
         let mut at_start = true;
         loop {
+            let line_start = self.position;
             let ends_line = self.read_chunk()?;
             if self.chunk.is_empty() {
                 self.finished = true;
@@ -96,6 +139,7 @@ impl<R: BufRead> MboxReader<R> {
                 && let Some(number) = separator(&self.chunk)
             {
                 self.next_separator = Some(number);
+                self.next_offset = line_start;
                 return Ok(stray);
             }
             if !self.chunk.iter().all(u8::is_ascii_whitespace) {
@@ -120,14 +164,22 @@ impl<R: BufRead> MboxReader<R> {
         };
         let mut message = MboxMessage {
             separator_number: number,
+            offset: self.next_offset,
             ..MboxMessage::default()
         };
         let mut in_header = true;
         let mut at_start = true;
+        let mut last_ended_line = true;
         loop {
+            let line_start = self.position;
             let ends_line = self.read_chunk()?;
             if self.chunk.is_empty() {
                 self.finished = true;
+                // The file ended inside the message.
+                message.truncated = in_header || !last_ended_line;
+                if !message.truncated {
+                    drop_separator_break(&mut message.raw);
+                }
                 return Ok(Some(message));
             }
             if at_start
@@ -135,7 +187,20 @@ impl<R: BufRead> MboxReader<R> {
                 && let Some(number) = separator(&self.chunk)
             {
                 self.next_separator = Some(number);
+                self.next_offset = line_start;
+                drop_separator_break(&mut message.raw);
                 return Ok(Some(message));
+            }
+            last_ended_line = ends_line;
+            if let Some(cap) = self.keep_cap
+                && !message.raw_too_big
+            {
+                if message.raw.len() + self.chunk.len() > cap {
+                    message.raw_too_big = true;
+                    message.raw = Vec::new();
+                } else {
+                    message.raw.extend_from_slice(&self.chunk);
+                }
             }
             if in_header {
                 if at_start && ends_line && is_blank(&self.chunk) {
@@ -169,6 +234,17 @@ impl<R: BufRead> Iterator for MboxReader<R> {
                 Some(Err(error))
             }
         }
+    }
+}
+
+/// The blank line before the next `From ` line (or at the end of the file)
+/// separates messages; it is not part of the mail. Drops exactly one line
+/// break, CRLF or LF, from the end of a kept message.
+fn drop_separator_break(raw: &mut Vec<u8>) {
+    if raw.ends_with(b"\r\n") {
+        raw.truncate(raw.len() - 2);
+    } else if raw.ends_with(b"\n") {
+        raw.truncate(raw.len() - 1);
     }
 }
 

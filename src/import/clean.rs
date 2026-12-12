@@ -71,7 +71,7 @@ pub fn parse_headers(raw: &[u8]) -> Option<ParsedHeaders> {
 
 /// A Message-ID without control characters, white space and one pair of
 /// angle brackets.
-fn clean_id(text: &str) -> String {
+pub fn clean_id(text: &str) -> String {
     let text: String = text
         .chars()
         .filter(|c| !c.is_control() && !c.is_whitespace())
@@ -108,11 +108,52 @@ fn parse_digits(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
+/// Splits the label line at commas that are not inside double quotes, so a
+/// label such as `"Work, Home"` stays one label.
 fn split_labels(text: &str) -> Vec<String> {
-    text.split(',')
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                current.push(c);
+            }
+            ',' if !quoted => parts.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    parts.push(current);
+    parts
+        .iter()
         .map(|l| clean_text(l).trim_matches('"').trim().to_string())
         .filter(|l| !l.is_empty())
         .collect()
+}
+
+/// Whether a Takeout label is one of the names Gmail itself uses (or a
+/// category). Anything else is a user label or text we have never seen. Only
+/// used to COUNT unfamiliar labels: they are saved nowhere.
+pub fn is_familiar_label(label: &str) -> bool {
+    const KNOWN: [&str; 14] = [
+        "inbox",
+        "sent",
+        "drafts",
+        "starred",
+        "important",
+        "chat",
+        "spam",
+        "trash",
+        "unread",
+        "opened",
+        "archived",
+        "scheduled",
+        "snoozed",
+        "muted",
+    ];
+    let lower = label.to_lowercase();
+    KNOWN.contains(&lower.as_str()) || lower.starts_with("category ")
 }
 
 /// The kind of mail that is never saved locally.

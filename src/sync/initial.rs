@@ -195,34 +195,45 @@ struct Meta {
     plan: Option<Plan>,
 }
 
+/// The bits of `messages.flags` for what the server says. One mapping for the
+/// download and the Takeout import.
+pub(crate) fn flags_of(fetch: &Fetch) -> i64 {
+    let mut flags = 0;
+    for f in fetch.flags() {
+        flags |= match f {
+            Flag::Seen => flag::SEEN,
+            Flag::Answered => flag::ANSWERED,
+            Flag::Flagged => flag::FLAGGED,
+            Flag::Draft => flag::DRAFT,
+            Flag::Deleted => flag::DELETED,
+            _ => 0,
+        };
+    }
+    flags
+}
+
+/// The labels of one message, one per line, the way they are stored.
+pub(crate) fn labels_of(fetch: &Fetch) -> String {
+    fetch
+        .gmail_labels()
+        .map(|labels| {
+            labels
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
 impl Meta {
     fn from_fetch(fetch: &Fetch) -> Option<Self> {
-        let mut flags = 0;
-        for f in fetch.flags() {
-            flags |= match f {
-                Flag::Seen => flag::SEEN,
-                Flag::Answered => flag::ANSWERED,
-                Flag::Flagged => flag::FLAGGED,
-                Flag::Draft => flag::DRAFT,
-                Flag::Deleted => flag::DELETED,
-                _ => 0,
-            };
-        }
         Some(Self {
             uid: fetch.uid?,
             msgid: fetch.gmail_msg_id().copied(),
             thrid: fetch.gmail_thr_id().copied(),
-            labels: fetch
-                .gmail_labels()
-                .map(|labels| {
-                    labels
-                        .iter()
-                        .map(|l| l.to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default(),
-            flags,
+            labels: labels_of(fetch),
+            flags: flags_of(fetch),
             internal_date: fetch.internal_date().map(|d| d.timestamp()),
             headers: fetch.header().map(mime::parse_headers),
             plan: fetch.bodystructure().map(mime::plan_parts),
@@ -326,10 +337,10 @@ struct Listing {
     uid_validity: u32,
 }
 
-struct Listed {
-    uid: u32,
-    msgid: u64,
-    thrid: u64,
+pub(crate) struct Listed {
+    pub(crate) uid: u32,
+    pub(crate) msgid: u64,
+    pub(crate) thrid: u64,
 }
 
 impl Listed {
@@ -341,7 +352,7 @@ impl Listed {
 
 /// Every message of the selected folder: UID, message ID, thread ID. Returns
 /// how many rows had to be left out because an ID was missing.
-async fn list_ids<S: Secure>(session: &mut Session<S>) -> Result<(Vec<Listed>, u32), SyncError> {
+pub(crate) async fn list_ids<S: Secure>(session: &mut Session<S>) -> Result<(Vec<Listed>, u32), SyncError> {
     let stream = session
         .uid_fetch("1:*", "(X-GM-MSGID X-GM-THRID)")
         .await
@@ -559,7 +570,7 @@ async fn run_batch<S: Secure>(
         let mut message = NewMessage {
             gm_msgid: msgid,
             gm_thrid: thrid,
-            uid: meta.uid,
+            uid: Some(meta.uid),
             labels: meta.labels.clone(),
             flags: meta.flags,
             internal_date: meta.internal_date,

@@ -10,12 +10,13 @@ use terminal_gmail::imap::connect::{
     ByteCounter, GmailSession, GmailStream, Secure, connect_gmail, connect_gmail_counted, logout,
 };
 use terminal_gmail::import;
+use terminal_gmail::lock::{Who, WriterLock};
 use terminal_gmail::secrets::{
     self, AccountKey, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring,
 };
 use terminal_gmail::store::Store;
 use terminal_gmail::sync::budget::{
-    Budget, Limits, SystemClock, WaitReason, format_clock, format_wait,
+    Budget, Limits, Status, SystemClock, WaitReason, format_clock, format_wait,
 };
 use terminal_gmail::sync::{self, Pacing, Progress, Reconnect, Wait};
 use terminal_gmail::{logging, ui::setup};
@@ -29,13 +30,17 @@ terminal-gmail - Gmail in your terminal
 
 Usage: terminal-gmail [OPTION]
        terminal-gmail diagnose [--write]
-       terminal-gmail import-check <mbox file>
+       terminal-gmail import <mbox file> [--apply]
 
 Commands:
   diagnose           Check what Gmail supports. Prints no mail content.
   diagnose --write   Also test label removal. Use a throwaway account only.
-  import-check FILE  Compare a Google Takeout mbox file with your Gmail. Prints
-                     counts only. Saves nothing.
+  import FILE        Compare a Google Takeout mbox file with your Gmail. Prints
+                     counts only. Saves no mail. (import-check is the same.)
+  import FILE --apply
+                     Also save the text of every mail that matches exactly, so
+                     it does not have to be downloaded. Everything else is
+                     downloaded normally later. Stop any running download first.
 
 Options:
   -V, --version  Print the version
@@ -52,8 +57,13 @@ fn main() -> ExitCode {
         [] => run(Command::App),
         ["diagnose"] => run(Command::Diagnose { write: false }),
         ["diagnose", "--write"] => run(Command::Diagnose { write: true }),
-        ["import-check", path] => run(Command::ImportCheck {
+        ["import-check" | "import", path] => run(Command::Import {
             path: PathBuf::from(path),
+            apply: false,
+        }),
+        ["import", path, "--apply"] | ["import", "--apply", path] => run(Command::Import {
+            path: PathBuf::from(path),
+            apply: true,
         }),
         ["-V" | "--version"] => {
             println!("terminal-gmail {}", env!("CARGO_PKG_VERSION"));
@@ -86,7 +96,7 @@ enum KeyMode {
 enum Command {
     App,
     Diagnose { write: bool },
-    ImportCheck { path: PathBuf },
+    Import { path: PathBuf, apply: bool },
 }
 
 fn run(command: Command) -> ExitCode {
@@ -102,7 +112,7 @@ fn run(command: Command) -> ExitCode {
     let result = match command {
         Command::App => start(&dir),
         Command::Diagnose { write } => run_diagnose(&dir, write),
-        Command::ImportCheck { path } => run_import_check(&dir, &path),
+        Command::Import { path, apply } => run_import(&dir, &path, apply),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -158,6 +168,8 @@ fn start(dir: &Path) -> Result<(), String> {
         log::info!("{}", limits.notice());
     }
     let (store, mode, saved) = open_account(dir)?;
+    // One writer at a time: a Takeout import must not run while this does.
+    let _writer = WriterLock::acquire(dir, Who::Sync).map_err(|e| e.to_string())?;
     let runtime = new_runtime()?;
 
     let mut next = saved;
@@ -514,59 +526,150 @@ fn run_diagnose(dir: &Path, write: bool) -> Result<(), String> {
     })
 }
 
-/// `import-check`: compares a Takeout mbox with the mail in Gmail. Uses the
-/// saved login. Reads header lines only (`BODY.PEEK`), saves nothing and
-/// prints counts only.
-fn run_import_check(dir: &Path, path: &Path) -> Result<(), String> {
+/// `import FILE [--apply]`: compares a Takeout mbox with the mail in Gmail.
+/// Uses the saved login. Reads header lines only (`BODY.PEEK`) and prints
+/// counts only. Without `--apply` it saves no mail. With `--apply` it then
+/// saves the text of every mail that matched exactly.
+fn run_import(dir: &Path, path: &Path, apply: bool) -> Result<(), String> {
     // Fail before logging in if the file cannot be used.
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Err("That path is not a file.".into()),
         Err(error) => return Err(format!("Cannot open that file: {}.", error.kind())),
     }
-    let (_store, _mode, saved) = open_account(dir)?;
+    let limits = Limits::from_environment()?;
+    let (store, _mode, saved) = open_account(dir)?;
+    // One writer at a time: not while a download runs.
+    let lock = if apply {
+        Some(WriterLock::acquire(dir, Who::Import).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let Some(SavedLogin {
         address, password, ..
     }) = saved
     else {
         return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
     };
+    let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
+    // Reading the headers counts against the daily download limit.
+    let budget = Budget::new(&store, account_id, limits, Arc::new(SystemClock));
+    if let Status::Wait { until, .. } = budget.status().map_err(|e| e.to_string())? {
+        let now = budget.clock().now();
+        return Err(format!(
+            "Not now: today's download limit is reached, or Gmail asked us to wait. Try again \
+             at {} ({}).",
+            format_clock(until, now),
+            format_wait(until - now)
+        ));
+    }
+    let (stored_msg_ids, stored_headers) = if apply {
+        import::stored_sets(&store, account_id).map_err(|e| e.to_string())?
+    } else {
+        Default::default()
+    };
     let runtime = new_runtime()?;
     let counter = ByteCounter::new();
-    let (imap_mails, imap_unreadable) = runtime.block_on(async {
+    let side = runtime.block_on(async {
         println!("Logging in...");
         let mut session = connect_gmail_counted(&address, &password, &counter)
             .await
             .map_err(|e| e.to_string())?;
         println!("Reading mail headers from Gmail (header lines only, nothing is marked read)...");
-        let result = import::imap_side::fetch_imap_mails(&mut session).await;
+        let result = import::imap_side::fetch_imap_side(&mut session, &stored_msg_ids).await;
         logout(&mut session).await;
         result.map_err(|e| e.to_string())
-    })?;
+    });
+    let bytes = counter.take();
+    budget.record(bytes).map_err(|e| e.to_string())?;
+    let side = side?;
     println!(
-        "Read {} mails over IMAP (about {} KB downloaded). Reading the Takeout file...",
-        sync::format_count(u32::try_from(imap_mails.len()).unwrap_or(u32::MAX)),
-        counter.take() / 1_000
+        "Read {} mails over IMAP (about {} KB downloaded{}). Reading the Takeout file...",
+        sync::format_count(u32::try_from(side.mails.len()).unwrap_or(u32::MAX)),
+        bytes / 1_000,
+        if side.stored_skipped > 0 {
+            format!(
+                "; {} already stored, not asked for again",
+                sync::format_count(u32::try_from(side.stored_skipped).unwrap_or(u32::MAX))
+            )
+        } else {
+            String::new()
+        }
     );
-    let report = import::check_file(path, imap_mails, imap_unreadable)
+    let stamp = import::apply::FileStamp::of(path)
         .map_err(|e| format!("Could not read the Takeout file: {}.", e.kind()))?;
+    let scan = import::scan_file(path, side.mails, side.unreadable, &stored_headers)
+        .map_err(|e| format!("Could not read the Takeout file: {}.", e.kind()))?;
+    let report = &scan.report;
     log::info!(
-        "import check: takeout {}, matched {}, would download {}, skipped {}, thread ids same {} of {}",
+        "import: takeout {}, matched {}, would download {}, skipped {}, already stored {}, \
+         thread ids same {} of {}",
         report.total,
         report.matched,
         report.would_download(),
         report.skipped(),
+        report.already_stored,
         report.thread_same,
         report.thread_checked
     );
     print!("{}", report.render());
-    if report.total == 0 {
-        return Err("No messages found. This does not look like a Takeout mbox file.".into());
+    match import::gate(report) {
+        import::Gate::NoMessages => {
+            return Err("No messages found. This does not look like a Takeout mbox file.".into());
+        }
+        import::Gate::ThreadCheckFailed | import::Gate::CannotTell => {
+            return Err("Stopped: the thread ID check did not pass. Nothing was saved.".into());
+        }
+        import::Gate::NothingNew | import::Gate::Go => {}
     }
-    match report.thread_verdict() {
-        import::ThreadVerdict::Pass => Ok(()),
-        _ => Err("Stopped: the thread ID check did not pass.".into()),
+    let (Some(lock), true) = (lock.as_ref(), apply) else {
+        return Ok(());
+    };
+    let on_terminal = std::io::stdout().is_terminal();
+    let mut shown = false;
+    let counts = import::apply::apply_matches(
+        path,
+        stamp,
+        &scan,
+        &store,
+        account_id,
+        lock,
+        &mut |c: &import::apply::ApplyCounts| {
+            let line = format!("Saved {} of {} matched mails", c.saved, c.total);
+            if on_terminal {
+                print!("\r{line}   ");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                shown = true;
+            } else {
+                println!("{line}");
+            }
+        },
+    )
+    .map_err(|e| e.to_string());
+    if on_terminal && shown {
+        println!();
     }
+    let counts = counts?;
+    let report = &scan.report;
+    log::info!(
+        "import: saved {}, already there {}, left for imap {}",
+        counts.saved,
+        counts.already_there,
+        counts.left_for_imap()
+    );
+    println!(
+        "Saved {}. Already stored, left alone: {}. Will download normally over IMAP: {}. \
+         Skipped (spam or trash, never saved): {}. Different labels not recognised: {}.",
+        counts.saved,
+        report.already_stored + counts.already_there,
+        report.would_download() + counts.left_for_imap(),
+        report.skipped(),
+        report.unfamiliar_labels
+    );
+    if report.would_download() + counts.left_for_imap() > 0 {
+        println!("Start the app to download the rest over IMAP.");
+    }
+    Ok(())
 }
 
 async fn diagnose_checks<S: Secure>(
