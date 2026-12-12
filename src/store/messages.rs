@@ -100,6 +100,38 @@ pub struct SyncProgress {
     pub complete: bool,
 }
 
+/// What the server says about one message in All Mail right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRow {
+    pub msgid: u64,
+    pub thrid: u64,
+    pub uid: u32,
+    pub flags: i64,
+    /// One label per line, as stored.
+    pub labels: String,
+}
+
+/// What `apply_server_rows` changed. Counts only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// Stored messages whose flags, labels, thread or UID differed.
+    pub updated: u32,
+    /// Messages that were marked removed and are back in All Mail.
+    pub revived: u32,
+}
+
+/// The saved state of the catch-up passes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IncrementalState {
+    /// `None` until a pass has stored everything up to the mailbox's number.
+    pub highest_modseq: Option<u64>,
+    pub uidvalidity: u32,
+    /// Unix seconds of the last full ID check that finished. 0: never.
+    pub last_full_check: i64,
+    /// Listed messages that are skipped on purpose.
+    pub skipped: u32,
+}
+
 /// Removes control characters (all of them, newlines included).
 pub fn clean_line(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
@@ -280,6 +312,162 @@ impl Store {
         Ok(result)
     }
 
+    /// Writes what the server says into stored messages: flags, labels, thread
+    /// and UID. A message that was marked removed is back, so the mark is
+    /// cleared. Rows for messages that are not stored are ignored. One
+    /// transaction; writing the same thing twice changes nothing.
+    pub fn apply_server_rows(
+        &self,
+        account_id: i64,
+        rows: &[ServerRow],
+    ) -> Result<Applied, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut result = Applied::default();
+        {
+            let mut revive = tx.prepare(
+                "UPDATE messages SET removed_at = NULL
+                 WHERE account_id = ?1 AND gm_msgid = ?2 AND removed_at IS NOT NULL",
+            )?;
+            let mut update = tx.prepare(
+                "UPDATE messages SET flags = ?3, labels = ?4, gm_thrid = ?5, uid = ?6
+                 WHERE account_id = ?1 AND gm_msgid = ?2
+                   AND (flags IS NOT ?3 OR labels IS NOT ?4 OR gm_thrid IS NOT ?5
+                        OR uid IS NOT ?6)",
+            )?;
+            for row in rows {
+                let (Ok(msgid), Ok(thrid)) =
+                    (gmail_id_to_i64(row.msgid), gmail_id_to_i64(row.thrid))
+                else {
+                    continue;
+                };
+                result.revived +=
+                    u32::try_from(revive.execute(params![account_id, msgid])?).unwrap_or(0);
+                result.updated += u32::try_from(update.execute(params![
+                    account_id,
+                    msgid,
+                    row.flags,
+                    clean_body(&row.labels),
+                    thrid,
+                    i64::from(row.uid),
+                ])?)
+                .unwrap_or(0);
+            }
+        }
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Marks messages as removed from All Mail, at `now` (unix seconds). The
+    /// copy is kept. Messages already marked keep their first time. Returns
+    /// how many were newly marked.
+    pub fn mark_removed(&self, account_id: i64, ids: &[u64], now: i64) -> Result<u32, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut marked = 0;
+        {
+            let mut update = tx.prepare(
+                "UPDATE messages SET removed_at = ?3
+                 WHERE account_id = ?1 AND gm_msgid = ?2 AND removed_at IS NULL",
+            )?;
+            for id in ids {
+                let Ok(id) = gmail_id_to_i64(*id) else {
+                    continue;
+                };
+                marked += u32::try_from(update.execute(params![account_id, id, now])?).unwrap_or(0);
+            }
+        }
+        tx.commit()?;
+        Ok(marked)
+    }
+
+    /// The Gmail IDs of stored messages that are not marked removed.
+    pub fn active_ids(
+        &self,
+        account_id: i64,
+    ) -> Result<std::collections::HashSet<u64>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT gm_msgid FROM messages WHERE account_id = ?1 AND removed_at IS NULL",
+        )?;
+        let rows = stmt.query_map([account_id], |row| row.get::<_, i64>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for row in rows {
+            out.extend(gmail_id_from_i64(row?));
+        }
+        Ok(out)
+    }
+
+    /// How many stored messages are not marked removed.
+    pub fn active_message_count(&self, account_id: i64) -> Result<u32, StoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM messages WHERE account_id = ?1 AND removed_at IS NULL",
+            [account_id],
+            |row| row.get(0),
+        )?;
+        Ok(count(n))
+    }
+
+    /// The saved state of the catch-up passes, if a pass ever saved any.
+    pub fn incremental_state(
+        &self,
+        account_id: i64,
+    ) -> Result<Option<IncrementalState>, StoreError> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT highest_modseq, uidvalidity, last_full_check, skipped
+                 FROM incremental_state WHERE account_id = ?1",
+                [account_id],
+                |row| {
+                    Ok(IncrementalState {
+                        highest_modseq: row
+                            .get::<_, Option<i64>>(0)?
+                            .and_then(|n| u64::try_from(n).ok()),
+                        uidvalidity: count(row.get(1)?),
+                        last_full_check: row.get(2)?,
+                        skipped: count(row.get(3)?),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Notes that a full ID check finished at `now`, and how many listed
+    /// messages are skipped on purpose. Leaves the change number alone.
+    pub fn record_full_check(
+        &self,
+        account_id: i64,
+        now: i64,
+        skipped: u32,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO incremental_state (account_id, last_full_check, skipped)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (account_id) DO UPDATE SET last_full_check = ?2, skipped = ?3",
+            params![account_id, now, i64::from(skipped)],
+        )?;
+        Ok(())
+    }
+
+    /// Saves the change number. Call this only after every new message found
+    /// in the pass is stored (see `sync/incremental.rs`).
+    pub fn save_highest_modseq(
+        &self,
+        account_id: i64,
+        modseq: u64,
+        uidvalidity: u32,
+    ) -> Result<(), StoreError> {
+        let Ok(modseq) = i64::try_from(modseq) else {
+            return Ok(());
+        };
+        self.conn.execute(
+            "INSERT INTO incremental_state (account_id, highest_modseq, uidvalidity)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (account_id) DO UPDATE SET highest_modseq = ?2, uidvalidity = ?3",
+            params![account_id, modseq, i64::from(uidvalidity)],
+        )?;
+        Ok(())
+    }
+
     /// Updates the UID of messages that are already stored (a UID can change;
     /// the Gmail ID is the identity). Returns how many rows changed.
     pub fn refresh_uids(&self, account_id: i64, pairs: &[(u64, u32)]) -> Result<u32, StoreError> {
@@ -380,7 +568,8 @@ impl Store {
             .conn
             .query_row(
                 "SELECT gm_thrid, uid, labels, flags, internal_date, subject, from_addr,
-                        structure, body_text, body_html, body_state, attachment_count
+                        structure, body_text, body_html, body_state, attachment_count,
+                        removed_at
                  FROM messages WHERE account_id = ?1 AND gm_msgid = ?2",
                 params![account_id, id],
                 |row| {
@@ -399,6 +588,7 @@ impl Store {
                         body_html: row.get(9)?,
                         body_state: row.get(10)?,
                         attachment_count: count(row.get(11)?),
+                        removed_at: row.get(12)?,
                     })
                 },
             )
@@ -421,6 +611,8 @@ pub struct StoredMessage {
     pub body_html: String,
     pub body_state: i64,
     pub attachment_count: u32,
+    /// Unix seconds when the mail was seen to have left All Mail.
+    pub removed_at: Option<i64>,
 }
 
 #[cfg(test)]
