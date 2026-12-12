@@ -77,6 +77,26 @@ Counts and findings only. No addresses, no real IDs.
 - Wording problems the run showed, fixed in the next commit: "1 messages" (wrong singular), "in about less than a minute", a confusing "0 of 3 saved" after a restart (the count was for that run only, so it is now for the whole mailbox), and a retry time in UTC (it is now in the computer's local time).
 - Not tested on real Gmail: Gmail's real reply when it throttles (reaching the daily cap takes about 2.5 GB), Ctrl-C in the middle of a batch, and a wait of hours (the keep-alive and reconnect during a wait were only tested against the fake).
 
+## Takeout export facts (throwaway Gmail, read-only look)
+
+Counts and header names only. No addresses, no IDs, no mail content.
+
+- The mbox held 5 messages (about 129 KB), CRLF line endings, no NUL bytes. Each starts with a `From <number>@xxx <weekday> <month> ...` line. The number is 19 digits.
+- Every message had `Message-ID` (angle brackets, all different), `Date`, `From`, `Subject`, `X-GM-THRID` (digits only, 4 distinct values for 5 messages) and `X-Gmail-Labels` (one comma-separated line).
+- There is no `X-GM-MSGID` header.
+- Labels seen: Inbox, Unread, Opened, Sent, Drafts, Category updates. No user labels. There was no spam and no trash, so the label text for them is NOT confirmed here.
+- Spam and trash were 0 in the real export, so the label text Takeout uses for them is still unconfirmed. The code assumes `Spam` and `Trash` (case ignored), which only synthetic tests have checked.
+
+### Step 7b-0 real run (`terminal-gmail import-check`, throwaway Gmail)
+
+Counts only. No addresses, no real IDs, no mail content.
+
+- Thread ID check: 5 of 5 mails found in both places have the same thread ID in Takeout and over IMAP. PASS. Takeout's `X-GM-THRID` equals the IMAP one.
+- IMAP mails read: 6. Takeout mails: 5.
+- Matched: 5. Would download normally over IMAP: 0. Skipped as spam or trash: 0.
+- Information only, not used for matching: 5 of 5 matched mails have the same number in the mbox separator line as the IMAP message ID.
+- Not confirmed: spam and trash label text (none in this export), and a mismatch on a real mailbox (every mail matched).
+
 ## What this means for the plan's assumptions
 
 - **Open question 1 is answered.** Label changes do move MODSEQ, and removing the Inbox label archives the message as expected (it stays in All Mail).
