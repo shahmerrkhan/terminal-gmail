@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use terminal_gmail::diagnose;
+use terminal_gmail::diagnose_changes;
 use terminal_gmail::imap::ImapError;
 use terminal_gmail::imap::connect::{
     ByteCounter, GmailSession, GmailStream, Secure, connect_gmail, connect_gmail_counted, logout,
@@ -29,12 +30,17 @@ const HELP: &str = "\
 terminal-gmail - Gmail in your terminal
 
 Usage: terminal-gmail [OPTION]
-       terminal-gmail diagnose [--write]
+       terminal-gmail diagnose [--write | --changes [SECONDS]]
        terminal-gmail import <mbox file> [--apply]
 
 Commands:
   diagnose           Check what Gmail supports. Prints no mail content.
   diagnose --write   Also test label removal. Use a throwaway account only.
+  diagnose --changes [SECONDS]
+                     Read-only look at how Gmail reports changes (CHANGEDSINCE and
+                     IDLE). Waits while you change things from your phone (default
+                     180 seconds, 30 to 600). Prints counts only. Use a throwaway
+                     account.
   import FILE        Compare a Google Takeout mbox file with your Gmail. Prints
                      counts only. Saves no mail. (import-check is the same.)
   import FILE --apply
@@ -57,6 +63,14 @@ fn main() -> ExitCode {
         [] => run(Command::App),
         ["diagnose"] => run(Command::Diagnose { write: false }),
         ["diagnose", "--write"] => run(Command::Diagnose { write: true }),
+        ["diagnose", "--changes"] => run(Command::DiagnoseChanges { seconds: None }),
+        ["diagnose", "--changes", seconds] => match seconds.parse::<u64>() {
+            Ok(n) if (30..=600).contains(&n) => run(Command::DiagnoseChanges { seconds: Some(n) }),
+            _ => {
+                eprintln!("SECONDS must be a number from 30 to 600.");
+                ExitCode::FAILURE
+            }
+        },
         ["import-check" | "import", path] => run(Command::Import {
             path: PathBuf::from(path),
             apply: false,
@@ -96,6 +110,7 @@ enum KeyMode {
 enum Command {
     App,
     Diagnose { write: bool },
+    DiagnoseChanges { seconds: Option<u64> },
     Import { path: PathBuf, apply: bool },
 }
 
@@ -112,6 +127,7 @@ fn run(command: Command) -> ExitCode {
     let result = match command {
         Command::App => start(&dir),
         Command::Diagnose { write } => run_diagnose(&dir, write),
+        Command::DiagnoseChanges { seconds } => run_diagnose_changes(&dir, seconds),
         Command::Import { path, apply } => run_import(&dir, &path, apply),
     };
     match result {
@@ -523,6 +539,57 @@ fn run_diagnose(dir: &Path, write: bool) -> Result<(), String> {
         let result = diagnose_checks(&mut session, &address, write).await;
         logout(&mut session).await;
         result
+    })
+}
+
+/// `diagnose --changes`: step 8-0. Read-only. Needs a terminal so you can
+/// press Enter when your phone is ready. Uses the saved login.
+fn run_diagnose_changes(dir: &Path, seconds: Option<u64>) -> Result<(), String> {
+    if !std::io::stdin().is_terminal() {
+        return Err("--changes needs a terminal, so you can press Enter when ready.".into());
+    }
+    let (_store, _mode, saved) = open_account(dir)?;
+    let Some(SavedLogin {
+        address, password, ..
+    }) = saved
+    else {
+        return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
+    };
+    let window = seconds.map_or(diagnose_changes::DEFAULT_WINDOW, std::time::Duration::from_secs);
+    let runtime = new_runtime()?;
+    runtime.block_on(async {
+        println!("Logging in...");
+        let session = connect_gmail(&address, &password)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (session, result) = diagnose_changes::run(
+            session,
+            window,
+            &mut |line| println!("{line}"),
+            &mut || {
+                println!(
+                    "Suggested changes on the phone: mark one mail read or unread, star one, \
+                     add or remove a label, archive one, move one to Trash, send a new mail \
+                     to this account."
+                );
+                matches!(setup::read_line("Press Enter when ready (or type n to cancel): "),
+                    Ok(Some(answer)) if !answer.eq_ignore_ascii_case("n"))
+            },
+        )
+        .await;
+        if let Some(mut session) = session {
+            logout(&mut session).await;
+        }
+        match result {
+            Ok(report) => {
+                print!("{}", report.render());
+                Ok(())
+            }
+            Err(diagnose::DiagnoseError::NotConfirmed) => {
+                Err("Cancelled. Nothing was changed.".to_string())
+            }
+            Err(error) => Err(error.to_string()),
+        }
     })
 }
 

@@ -21,6 +21,9 @@ use crate::imap::connect::Secure;
 /// throwaway account is small; a real mailbox is not.
 pub const MAX_WRITE_MESSAGES: u32 = 200;
 
+/// `diagnose --changes` lists every ID twice, so it also wants a small mailbox.
+pub const MAX_CHANGES_MESSAGES: u32 = 500;
+
 /// Folder markers (RFC 6154 special-use) worth reporting.
 const MARKERS: [&str; 7] = [
     "\\All",
@@ -57,6 +60,8 @@ pub enum DiagnoseError {
     NoAllMail,
     /// All Mail is over [`MAX_WRITE_MESSAGES`].
     TooManyMessages,
+    /// All Mail is over [`MAX_CHANGES_MESSAGES`] (`diagnose --changes`).
+    TooManyForChanges,
     /// The typed address did not match the account.
     NotConfirmed,
     /// The inbox has no message to test with. Nothing was changed.
@@ -82,6 +87,11 @@ impl fmt::Display for DiagnoseError {
             Self::TooManyMessages => write!(
                 f,
                 "Refusing to write: All Mail has more than {MAX_WRITE_MESSAGES} messages, so \
+                 this does not look like a throwaway account. Nothing was changed."
+            ),
+            Self::TooManyForChanges => write!(
+                f,
+                "Refusing to run: All Mail has more than {MAX_CHANGES_MESSAGES} messages, so \
                  this does not look like a throwaway account. Nothing was changed."
             ),
             Self::NotConfirmed => f.write_str(
@@ -116,7 +126,7 @@ impl fmt::Display for DiagnoseError {
 impl std::error::Error for DiagnoseError {}
 
 /// Turns a library error into one of ours. The server's words are dropped.
-fn convert(error: async_imap::error::Error) -> DiagnoseError {
+pub(crate) fn convert(error: async_imap::error::Error) -> DiagnoseError {
     use async_imap::error::Error;
     let kind = match error {
         Error::ConnectionLost | Error::Io(_) => DiagnoseError::Connection,
