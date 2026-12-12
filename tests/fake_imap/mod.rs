@@ -322,9 +322,122 @@ pub struct GmailState {
     /// Every byte the server wrote, greeting included. What a client that
     /// counts what it reads should arrive at.
     pub bytes_written: u64,
+    /// Mail that left All Mail (trash), kept so `untrash` can bring it back.
+    pub trash: Vec<GmailMessage>,
+    /// Added to the size EXAMINE reports, without any message to list: a
+    /// listing that comes up short.
+    pub phantom_exists: u32,
+    /// After a `CHANGEDSINCE` fetch is answered, the mailbox number moves by
+    /// this much: something changed while the client was working.
+    pub bump_after_changedsince: u64,
+    never_returned: Option<u64>,
 }
 
 impl GmailState {
+    /// Moves the mailbox number without changing any message.
+    pub fn move_mailbox_number(&mut self, by: u64) {
+        self.modseq += by;
+    }
+
+    /// Mail arrives: unread, in All Mail only, with a number above every
+    /// number the client has seen. Returns the Gmail IDs.
+    pub fn arrive(&mut self, count: u32) -> Vec<u64> {
+        let top = self
+            .messages
+            .iter()
+            .chain(&self.trash)
+            .map(|m| m.all_uid)
+            .max()
+            .unwrap_or(0);
+        let mut ids = Vec::new();
+        for uid in top + 1..=top + count {
+            let id = 3_000_000 + u64::from(uid);
+            let mut m = GmailMessage::simple(uid, id, id);
+            m.flags = Vec::new();
+            self.modseq += 1;
+            m.modseq = self.modseq;
+            self.messages.push(m);
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// A change to one message: the mailbox number and the message's number
+    /// both move.
+    fn touch(&mut self, msg_id: u64) -> &mut GmailMessage {
+        self.modseq += 1;
+        let modseq = self.modseq;
+        let m = self
+            .messages
+            .iter_mut()
+            .find(|m| m.msg_id == msg_id)
+            .unwrap();
+        m.modseq = modseq;
+        m
+    }
+
+    /// A change to the message with this UID, nothing else.
+    pub fn touch_by_uid(&mut self, uid: u32) {
+        let id = self.by_uid(uid).msg_id;
+        self.touch(id);
+    }
+
+    /// From now on every metadata FETCH leaves this message out, even when it
+    /// is asked for alone, until `return_again`.
+    pub fn fail_to_return(&mut self, msg_id: u64) {
+        self.never_returned = Some(msg_id);
+    }
+
+    pub fn return_again(&mut self) {
+        self.never_returned = None;
+    }
+
+    pub fn set_flags(&mut self, msg_id: u64, flags: &[&'static str]) {
+        self.touch(msg_id).flags = flags.to_vec();
+    }
+
+    /// Replaces the extra labels, written the way FETCH writes them.
+    pub fn set_labels(&mut self, msg_id: u64, labels: &[&'static str]) {
+        self.touch(msg_id).extra_labels = labels.to_vec();
+    }
+
+    /// The Inbox label goes away (archive).
+    pub fn archive(&mut self, msg_id: u64) {
+        let m = self.touch(msg_id);
+        m.in_inbox = false;
+        m.inbox_uid = None;
+    }
+
+    /// The message leaves All Mail.
+    pub fn trash_message(&mut self, msg_id: u64) {
+        self.modseq += 1;
+        let at = self
+            .messages
+            .iter()
+            .position(|m| m.msg_id == msg_id)
+            .unwrap();
+        let m = self.messages.remove(at);
+        self.trash.push(m);
+    }
+
+    /// The message is back in All Mail, with a new UID.
+    pub fn untrash(&mut self, msg_id: u64) {
+        let at = self.trash.iter().position(|m| m.msg_id == msg_id).unwrap();
+        let mut m = self.trash.remove(at);
+        let top = self
+            .messages
+            .iter()
+            .chain(&self.trash)
+            .map(|x| x.all_uid)
+            .max()
+            .unwrap_or(0)
+            .max(m.all_uid);
+        m.all_uid = top + 1;
+        self.modseq += 1;
+        m.modseq = self.modseq;
+        self.messages.push(m);
+    }
+
     pub fn message(&self, msg_id: u64) -> &GmailMessage {
         self.messages.iter().find(|m| m.msg_id == msg_id).unwrap()
     }
@@ -393,6 +506,10 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
         next_inbox_uid,
         throttled: false,
         bytes_written: 0,
+        trash: Vec::new(),
+        phantom_exists: 0,
+        bump_after_changedsince: 0,
+        never_returned: None,
     }));
     let shared = Arc::clone(&state);
     tokio::spawn(async move {
@@ -402,6 +519,17 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
         stream: client,
         state,
     }
+}
+
+/// A second connection to a mailbox that already exists, as after a restart:
+/// the mail, the numbers and the recorded commands are those of `state`.
+pub fn connect_again(state: &Arc<Mutex<GmailState>>, options: GmailOptions) -> DuplexStream {
+    let (client, server) = duplex(64 * 1024);
+    let shared = Arc::clone(state);
+    tokio::spawn(async move {
+        let _ = serve_gmail(server, options, shared).await;
+    });
+    client
 }
 
 /// What one connection remembers.
@@ -684,7 +812,7 @@ fn gmail_reply(
     conn: &mut Conn,
 ) -> String {
     let inbox_count = st.messages.iter().filter(|m| m.in_inbox).count() as u32;
-    let all_count = st.messages.len() as u32 + options.extra_all_mail;
+    let all_count = st.messages.len() as u32 + options.extra_all_mail + st.phantom_exists;
     let needs_folder = upper.starts_with("UID ");
     let folder = match (needs_folder, conn.selected) {
         (true, None) => {
@@ -765,6 +893,16 @@ fn gmail_reply(
             return format!("{tag} NO [SERVERBUG] try later\r\n");
         }
         let set = rest.split_whitespace().nth(2).unwrap_or("");
+        // `(CHANGEDSINCE n)`: only messages whose number is above n, and every
+        // row carries MODSEQ, as Gmail does.
+        let changed_since: Option<u64> = upper.find("(CHANGEDSINCE ").and_then(|at| {
+            upper[at + "(CHANGEDSINCE ".len()..]
+                .split(')')
+                .next()?
+                .trim()
+                .parse()
+                .ok()
+        });
         let rows = visible(st, folder);
         let max = rows.last().map_or(0, |r| r.0);
         let sections = body_sections(upper);
@@ -793,6 +931,12 @@ fn gmail_reply(
                 continue;
             }
             let m = &st.messages[*i];
+            if changed_since.is_some_and(|n| m.modseq <= n) {
+                continue;
+            }
+            if is_meta && st.never_returned == Some(m.msg_id) {
+                continue;
+            }
             let mut items = format!("UID {uid}");
             if upper.contains("X-GM-MSGID") {
                 items.push_str(&format!(" X-GM-MSGID {}", m.msg_id));
@@ -806,7 +950,7 @@ fn gmail_reply(
                     labels_of(m, options).join(" ")
                 ));
             }
-            if upper.contains("MODSEQ") {
+            if upper.contains("MODSEQ") || changed_since.is_some() {
                 items.push_str(&format!(" MODSEQ ({})", m.modseq));
             }
             if upper.contains(" FLAGS") || upper.contains("(FLAGS") {
@@ -833,6 +977,9 @@ fn gmail_reply(
             out.push_str(&format!("* {} FETCH ({items})\r\n", seq + 1));
         }
         st.sections_fetched.extend(asked);
+        if changed_since.is_some() {
+            st.modseq += st.bump_after_changedsince;
+        }
         if omitted {
             st.omitted_once = true;
         }

@@ -54,6 +54,12 @@ pub enum SyncError {
     /// After a wait, the session was replaced and All Mail is not the mailbox
     /// it was (its UIDVALIDITY changed). Nothing is trusted from before.
     MailboxReset,
+    /// Gmail did not report a change number (HIGHESTMODSEQ) for All Mail, so
+    /// changes cannot be followed.
+    NoChangeNumber,
+    /// The first download has not finished, so there is nothing to catch up
+    /// from yet.
+    FirstDownloadUnfinished,
     /// The local database failed.
     Store(String),
 }
@@ -80,6 +86,14 @@ impl fmt::Display for SyncError {
             Self::MailboxReset => f.write_str(
                 "Gmail's mailbox was reset while the app was waiting, so what was saved before \
                  cannot be matched to it. Start the app again to check.",
+            ),
+            Self::FirstDownloadUnfinished => f.write_str(
+                "The first download is not finished yet. Start the app without a command and let \
+                 it finish, then try again.",
+            ),
+            Self::NoChangeNumber => f.write_str(
+                "Gmail did not report a change number for All Mail, so changes cannot be \
+                 followed.",
             ),
             Self::Store(text) => write!(f, "The local database failed: {text}"),
         }
@@ -162,19 +176,19 @@ pub fn format_messages(n: u32) -> String {
     format!("{} {}", format_count(n), message_noun(n))
 }
 
-fn count(len: usize) -> u32 {
+pub(crate) fn count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failure {
+pub(crate) enum Failure {
     /// The connection is gone. Stop.
     Fatal,
     /// Gmail refused or sent something unreadable. Try smaller pieces.
     Soft,
 }
 
-fn classify(error: &ImapLibError) -> Failure {
+pub(crate) fn classify(error: &ImapLibError) -> Failure {
     let failure = match error {
         ImapLibError::Io(_) | ImapLibError::ConnectionLost => Failure::Fatal,
         _ => Failure::Soft,
@@ -345,7 +359,7 @@ pub(crate) struct Listed {
 
 impl Listed {
     /// Both IDs must fit the database, or the message cannot be stored.
-    fn fits_the_database(&self) -> bool {
+    pub(crate) fn fits_the_database(&self) -> bool {
         gmail_id_to_i64(self.msgid).is_ok() && gmail_id_to_i64(self.thrid).is_ok()
     }
 }
@@ -385,6 +399,32 @@ pub(crate) async fn examine<S: Secure>(
         SyncError::Connection
     })?;
     Ok((mailbox.uid_validity.unwrap_or(0), mailbox.exists))
+}
+
+/// What EXAMINE said about the folder, for the catch-up passes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Mailbox {
+    pub(crate) uid_validity: u32,
+    pub(crate) exists: u32,
+    pub(crate) uid_next: Option<u32>,
+    pub(crate) highest_modseq: Option<u64>,
+}
+
+/// Like `examine`, with the rest of what the answer says.
+pub(crate) async fn examine_mailbox<S: Secure>(
+    session: &mut Session<S>,
+    folder: &str,
+) -> Result<Mailbox, SyncError> {
+    let mailbox = session.examine(folder).await.map_err(|e| {
+        classify(&e);
+        SyncError::Connection
+    })?;
+    Ok(Mailbox {
+        uid_validity: mailbox.uid_validity.unwrap_or(0),
+        exists: mailbox.exists,
+        uid_next: mailbox.uid_next,
+        highest_modseq: mailbox.highest_modseq,
+    })
 }
 
 /// Runs the first download for one account. Calls `on_progress` after every
@@ -461,14 +501,64 @@ pub async fn initial_sync<S: Secure>(
         summary.skipped_too_big
     );
 
-    let mut done = summary.already_stored;
+    download_listed(
+        session,
+        store,
+        account_id,
+        pacing,
+        &folder,
+        mailbox.uid_validity,
+        &todo,
+        summary.already_stored,
+        total,
+        &mut summary,
+        on_progress,
+        None,
+    )
+    .await?;
+    store.finish_run(account_id, summary.complete())?;
+    log::info!(
+        "sync: done, {} saved, {} skipped, {} partly stored, {} not returned",
+        summary.saved,
+        summary.skipped(),
+        summary.partly_stored,
+        summary.not_returned
+    );
+    Ok(summary)
+}
+
+/// Downloads the listed messages in batches, newest first as given, and saves
+/// each batch with the progress. Before every batch it asks the budget whether
+/// it may go on, and waits if not. `already` and `total` are for the progress
+/// shown. Used by the first download and by the catch-up passes. When Gmail
+/// answers nothing for a whole batch it backs off and asks again; with
+/// `max_stalls` set it gives up after that many answers in a row, and counts
+/// the rest as not returned. The first download passes `None` and never gives
+/// up.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_listed<S: Secure>(
+    session: &mut Session<S>,
+    store: &Store,
+    account_id: i64,
+    pacing: &mut Pacing<'_, S>,
+    folder: &str,
+    uid_validity: u32,
+    todo: &[&Listed],
+    already: u32,
+    total: u32,
+    summary: &mut Summary,
+    on_progress: &mut dyn FnMut(Progress),
+    max_stalls: Option<u32>,
+) -> Result<(), SyncError> {
+    let mut stalls = 0u32;
+    let mut done = already;
     let mut first = true;
-    let mut rest: &[&Listed] = &todo;
+    let mut rest: &[&Listed] = todo;
     while !rest.is_empty() {
         // May a batch start now? If not, this waits, then comes back.
         if pacing.wait_until_ready(session, done, total).await? {
-            let (again, _) = examine(session, &folder).await?;
-            if again != mailbox.uid_validity {
+            let (again, _) = examine(session, folder).await?;
+            if again != uid_validity {
                 log::warn!("sync: UIDVALIDITY changed during a wait");
                 return Err(SyncError::MailboxReset);
             }
@@ -478,7 +568,7 @@ pub async fn initial_sync<S: Secure>(
             .unwrap_or(if first { FIRST_BATCH } else { LATER_BATCH });
         let (chunk, tail) = rest.split_at(size.min(rest.len()));
         let uids: Vec<u32> = chunk.iter().map(|l| l.uid).collect();
-        let outcome = run_batch(session, store, account_id, &uids, &mut summary).await;
+        let outcome = run_batch(session, store, account_id, &uids, summary).await;
         pacing.record_traffic()?;
         let outcome = match outcome {
             Ok(outcome) => outcome,
@@ -486,11 +576,20 @@ pub async fn initial_sync<S: Secure>(
                 // Gmail answered nothing for the whole batch: most likely a
                 // limit. Stay quiet for a while, then ask for the same batch.
                 pacing.budget.note_throttled()?;
+                stalls += 1;
+                if max_stalls.is_some_and(|max| stalls >= max) {
+                    // A catch-up pass must not wait for ever for mail that
+                    // may be gone: the rest counts as not returned and is
+                    // asked for again by a later pass.
+                    summary.not_returned += count(rest.len());
+                    break;
+                }
                 continue;
             }
             Err(other) => return Err(other),
         };
         pacing.budget.note_success()?;
+        stalls = 0;
         first = false;
         rest = tail;
         done += count(chunk.len()) - outcome.not_returned;
@@ -501,15 +600,7 @@ pub async fn initial_sync<S: Secure>(
             skipped: summary.skipped(),
         });
     }
-    store.finish_run(account_id, summary.complete())?;
-    log::info!(
-        "sync: done, {} saved, {} skipped, {} partly stored, {} not returned",
-        summary.saved,
-        summary.skipped(),
-        summary.partly_stored,
-        summary.not_returned
-    );
-    Ok(summary)
+    Ok(())
 }
 
 struct BatchOutcome {
@@ -665,6 +756,8 @@ mod tests {
             SyncError::IncompleteListing,
             SyncError::Connection,
             SyncError::ServerStopped,
+            SyncError::NoChangeNumber,
+            SyncError::FirstDownloadUnfinished,
         ] {
             assert!(!error.to_string().is_empty());
         }

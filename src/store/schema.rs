@@ -84,6 +84,21 @@ const MIGRATIONS: &[&str] = &[
          failures      INTEGER NOT NULL,
          blocked_until INTEGER NOT NULL
      );",
+    // 5: step 8a, staying up to date. `removed_at` (unix seconds) marks mail
+    // that left All Mail; the copy is kept and the mark is cleared if the mail
+    // comes back. `incremental_state` holds the change number (HIGHESTMODSEQ,
+    // NULL until the first pass has stored everything), the mailbox's
+    // UIDVALIDITY it belongs to, when the last full ID check finished, and how
+    // many listed messages are skipped on purpose (too big, unreadable), so
+    // they do not make the counts differ forever. Numbers only, never mail.
+    "ALTER TABLE messages ADD COLUMN removed_at INTEGER;
+     CREATE TABLE incremental_state (
+         account_id      INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+         highest_modseq  INTEGER,
+         uidvalidity     INTEGER NOT NULL DEFAULT 0,
+         last_full_check INTEGER NOT NULL DEFAULT 0,
+         skipped         INTEGER NOT NULL DEFAULT 0
+     );",
 ];
 
 pub fn latest_version() -> u32 {

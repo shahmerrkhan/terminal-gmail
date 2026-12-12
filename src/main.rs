@@ -32,6 +32,7 @@ terminal-gmail - Gmail in your terminal
 Usage: terminal-gmail [OPTION]
        terminal-gmail diagnose [--write | --changes [SECONDS]]
        terminal-gmail import <mbox file> [--apply]
+       terminal-gmail watch [SECONDS]
 
 Commands:
   diagnose           Check what Gmail supports. Prints no mail content.
@@ -47,6 +48,10 @@ Commands:
                      Also save the text of every mail that matches exactly, so
                      it does not have to be downloaded. Everything else is
                      downloaded normally later. Stop any running download first.
+  watch [SECONDS]    Keep the saved mail up to date: every SECONDS (default 300, 10 to
+                     600) check All Mail for new mail, changed flags and labels, and
+                     mail that left All Mail (kept, marked removed). Needs the first
+                     download finished. Press Ctrl-C to stop. Prints counts only.
 
 Options:
   -V, --version  Print the version
@@ -68,6 +73,14 @@ fn main() -> ExitCode {
             Ok(n) if (30..=600).contains(&n) => run(Command::DiagnoseChanges { seconds: Some(n) }),
             _ => {
                 eprintln!("SECONDS must be a number from 30 to 600.");
+                ExitCode::FAILURE
+            }
+        },
+        ["watch"] => run(Command::Watch { seconds: None }),
+        ["watch", seconds] => match seconds.parse::<u64>() {
+            Ok(n) if (10..=600).contains(&n) => run(Command::Watch { seconds: Some(n) }),
+            _ => {
+                eprintln!("SECONDS must be a number from 10 to 600.");
                 ExitCode::FAILURE
             }
         },
@@ -112,6 +125,7 @@ enum Command {
     Diagnose { write: bool },
     DiagnoseChanges { seconds: Option<u64> },
     Import { path: PathBuf, apply: bool },
+    Watch { seconds: Option<u64> },
 }
 
 fn run(command: Command) -> ExitCode {
@@ -129,6 +143,7 @@ fn run(command: Command) -> ExitCode {
         Command::Diagnose { write } => run_diagnose(&dir, write),
         Command::DiagnoseChanges { seconds } => run_diagnose_changes(&dir, seconds),
         Command::Import { path, apply } => run_import(&dir, &path, apply),
+        Command::Watch { seconds } => run_watch(&dir, seconds),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -593,6 +608,126 @@ fn run_diagnose_changes(dir: &Path, seconds: Option<u64>) -> Result<(), String> 
     })
 }
 
+/// Seconds between catch-up passes when `watch` is given no number.
+const WATCH_INTERVAL_SECS: u64 = 300;
+
+/// `watch [SECONDS]`: step 8a. Keeps the saved mail up to date with timed
+/// catch-up passes (no IDLE yet, and no reconnect: a lost connection ends the
+/// run). Holds the writer lock. Uses the saved login. Prints counts only.
+/// Ctrl-C stops it: between passes with a clean logout, in the middle of a
+/// pass by dropping the session. Nothing half-stored is kept either way, and
+/// the change number is only saved after a pass stored all its new mail.
+fn run_watch(dir: &Path, seconds: Option<u64>) -> Result<(), String> {
+    let limits = Limits::from_environment()?;
+    if limits.is_test() {
+        println!("{}", limits.notice());
+        log::info!("{}", limits.notice());
+    }
+    let (store, _mode, saved) = open_account(dir)?;
+    // One writer at a time: not while a download or an import runs.
+    let _writer = WriterLock::acquire(dir, Who::Sync).map_err(|e| e.to_string())?;
+    let Some(SavedLogin {
+        address, password, ..
+    }) = saved
+    else {
+        return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
+    };
+    let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
+    let runtime = new_runtime()?;
+    let counter = ByteCounter::new();
+    println!("Logging in...");
+    let mut session = runtime
+        .block_on(connect_gmail_counted(&address, &password, &counter))
+        .map_err(|e| e.to_string())?;
+    let interval = std::time::Duration::from_secs(seconds.unwrap_or(WATCH_INTERVAL_SECS));
+    let mut pacing = Pacing::new(
+        Budget::new(&store, account_id, limits, Arc::new(SystemClock)),
+        counter.clone(),
+        |wait: &Wait| println!("{}", wait_message(wait)),
+        || -> Reconnect<'_, GmailStream> {
+            Box::pin(async {
+                connect_gmail_counted(&address, &password, &counter)
+                    .await
+                    .ok()
+            })
+        },
+    );
+    println!(
+        "Watching All Mail every {} seconds. Press Ctrl-C to stop.",
+        interval.as_secs()
+    );
+    // `Ok(true)`: stopped between passes. `Ok(false)`: stopped in a pass.
+    let result: Result<bool, String> = runtime.block_on(async {
+        let mut first = true;
+        loop {
+            let pass = tokio::select! {
+                outcome = sync::run_pass(&mut session, &store, account_id, &mut pacing, first) => Some(outcome),
+                _ = tokio::signal::ctrl_c() => None,
+            };
+            match pass {
+                None => return Ok(false),
+                Some(Ok(summary)) => println!("{}", describe_pass(&summary)),
+                Some(Err(error)) => return Err(error.to_string()),
+            }
+            first = false;
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                _ = tokio::signal::ctrl_c() => return Ok(true),
+            }
+        }
+    });
+    match result {
+        Ok(between) => {
+            if between {
+                runtime.block_on(logout(&mut session));
+            }
+            log::info!("watch: stopped by the user");
+            println!("Stopped.");
+            Ok(())
+        }
+        Err(message) => Err(format!(
+            "{message} Watching stopped. Start it again to continue."
+        )),
+    }
+}
+
+/// One line for one pass. Counts only.
+fn describe_pass(pass: &sync::PassSummary) -> String {
+    let n = sync::format_count;
+    let mut line = format!(
+        "Checked: {} new, {} changed, {} removed from All Mail, {} back",
+        n(pass.saved),
+        n(pass.updated),
+        n(pass.marked_removed),
+        n(pass.revived)
+    );
+    if pass.skipped > 0 {
+        line.push_str(&format!(", {} skipped", n(pass.skipped)));
+    }
+    if pass.not_returned > 0 {
+        line.push_str(&format!(
+            ", {} not returned by Gmail (asked again next time)",
+            n(pass.not_returned)
+        ));
+    }
+    match pass.full_check {
+        None => {}
+        Some(reason) => {
+            let why = match reason {
+                sync::FullReason::NoBaseline => "first pass",
+                sync::FullReason::Start => "start",
+                sync::FullReason::CountsDiffer => "counts differ",
+                sync::FullReason::SixHours => "every 6 hours",
+            };
+            line.push_str(&format!(". Full check ({why})"));
+            if pass.removals_skipped {
+                line.push_str(" incomplete: nothing marked this time");
+            }
+        }
+    }
+    line
+}
+
 /// `import FILE [--apply]`: compares a Takeout mbox with the mail in Gmail.
 /// Uses the saved login. Reads header lines only (`BODY.PEEK`) and prints
 /// counts only. Without `--apply` it saves no mail. With `--apply` it then
@@ -887,6 +1022,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn watch_pass_line_has_counts_only() {
+        let quiet = sync::PassSummary::default();
+        assert_eq!(
+            describe_pass(&quiet),
+            "Checked: 0 new, 0 changed, 0 removed from All Mail, 0 back"
+        );
+        let busy = sync::PassSummary {
+            saved: 1_200,
+            updated: 2,
+            marked_removed: 1,
+            full_check: Some(sync::FullReason::CountsDiffer),
+            removals_skipped: true,
+            ..sync::PassSummary::default()
+        };
+        assert_eq!(
+            describe_pass(&busy),
+            "Checked: 1,200 new, 2 changed, 1 removed from All Mail, 0 back. \
+             Full check (counts differ) incomplete: nothing marked this time"
+        );
     }
 
     #[test]
