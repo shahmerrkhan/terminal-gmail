@@ -105,3 +105,19 @@ Counts only. No addresses, no real IDs, no mail content.
 - **Step 13:** COMPRESS=DEFLATE is available. Open question 2 (does Gmail count compressed or uncompressed bytes) is not answered by this run, so we keep counting uncompressed.
 - No result contradicts the plan lines read for this note.
 - Not answered: open questions 2 to 5.
+
+## Step 7b-1 notes (before the real run)
+
+- The lock timing in `main.rs` (taken before the login for `--apply`, after `open_account` for a normal start) is proven by the real run, not by a test. The tests prove only that the lock refuses in both directions and frees itself when dropped.
+
+### Step 7b-1 real run (`terminal-gmail import`, throwaway Gmail)
+
+Counts and wording only. No addresses, no real IDs, no subjects, no mail content.
+
+- `import FILE` (no `--apply`): Gmail 6 mails, Takeout 5. Thread ID check 5 of 5 PASS. Matched 5, would download normally 0, skipped as spam or trash 0.
+- `import FILE --apply`: 4 already stored, 1 saved, 0 left to download over IMAP, 0 unrecognised labels.
+- `import FILE --apply` again: nothing new. 5 already stored, saved 0.
+- Normal start afterwards: downloaded 1 (the mail that was not in the Takeout file), 5 already saved, run complete.
+- `diagnose` before and after: unseen counts and change counter identical, so nothing was marked read.
+- First time the new IMAP fields (UID, FLAGS, X-GM-LABELS, INTERNALDATE in the header fetch) met real Gmail: they worked.
+- Not tested on real Gmail: the real Takeout label text for spam and trash, character sets beyond UTF-8 and Latin-1, and a stop in the middle of a long run.
