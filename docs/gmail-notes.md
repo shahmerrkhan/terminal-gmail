@@ -140,3 +140,20 @@ Not proven:
 - A removal found by comparing ID lists. The report counted mail that left All Mail only among the `CHANGEDSINCE` rows (0), as expected.
 - `VANISHED` never appeared, but the library may not show it. Gmail does not advertise QRESYNC, so it is not expected.
 - IDLE renewal, a keep-alive over a long idle, a dropped connection, and sleep.
+
+## Step 8a real run (`terminal-gmail watch`, throwaway Gmail)
+
+Counts and wording only. No addresses, no real IDs, no subjects, no mail content.
+
+- First pass: 3 changed, 2 removed (catching up on earlier changes), full check (first pass).
+- New mail: 1 new.
+- Trash: 1 changed, 1 removed, full check (counts differ).
+- Restore: 2 changed, 2 back, 0 new, no full check.
+- Restart: full check (start), then quiet.
+- Mail I did not open stayed unread.
+
+Not confirmed:
+- Which line came from a read/unread change and which from a label change.
+- Permanent delete. One mail may have been deleted for good; this is not sure.
+
+Not tested on real Gmail: the 6 hour full check.
