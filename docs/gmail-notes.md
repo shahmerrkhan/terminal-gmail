@@ -121,3 +121,22 @@ Counts and wording only. No addresses, no real IDs, no subjects, no mail content
 - `diagnose` before and after: unseen counts and change counter identical, so nothing was marked read.
 - First time the new IMAP fields (UID, FLAGS, X-GM-LABELS, INTERNALDATE in the header fetch) met real Gmail: they worked.
 - Not tested on real Gmail: the real Takeout label text for spam and trash, character sets beyond UTF-8 and Latin-1, and a stop in the middle of a long run.
+
+## Step 8-0 real run (`terminal-gmail diagnose --changes 300`, throwaway Gmail)
+
+Counts and reply shapes only. No addresses, no real IDs, no mail content. The phone changes were not made in the planned order, so no line below is tied to a particular change.
+
+- `CHANGEDSINCE` is accepted by Gmail, sent as a second parenthesised list after the fetch fields. At the current number, before any change, it returned 0 rows.
+- IDLE works. Lines pushed in the 300 s window: `FETCH (FLAGS+MODSEQ+UID)` x3, `EXPUNGE` x2, `EXISTS` x2. They came in bursts: one FETCH at +29 s; two EXPUNGE, one EXISTS and two FETCH together at +59 s; one EXISTS at +120 s.
+- A pushed FETCH line carried only UID, FLAGS and MODSEQ, never X-GM-LABELS.
+- `CHANGEDSINCE` after the changes returned 4 rows: 1 for new mail, 3 for mail already listed, 0 for mail that had left All Mail. All 4 rows had UID, X-GM-MSGID, X-GM-THRID, MODSEQ, X-GM-LABELS and at least one flag.
+- The highest MODSEQ in the rows (2747) was lower than the mailbox's highestmodseq afterwards (2763). So the saved number must be the mailbox's HIGHESTMODSEQ read at the start of a pass, never the highest MODSEQ seen in rows.
+- `CHANGEDSINCE` at the new number returned 0 rows.
+- No body was fetched, so nothing could be marked read.
+
+Not proven:
+- Which phone change produced which pushed line, including whether a label change is pushed at all and whether trash shows as `EXPUNGE`. The pushed FETCH line had no X-GM-LABELS, so a label change may be visible only through `CHANGEDSINCE`.
+- Untrash (mail coming back to All Mail).
+- A removal found by comparing ID lists. The report counted mail that left All Mail only among the `CHANGEDSINCE` rows (0), as expected.
+- `VANISHED` never appeared, but the library may not show it. Gmail does not advertise QRESYNC, so it is not expected.
+- IDLE renewal, a keep-alive over a long idle, a dropped connection, and sleep.
