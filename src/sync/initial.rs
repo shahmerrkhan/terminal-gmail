@@ -295,7 +295,9 @@ async fn fetch_sections<S: Secure>(
 }
 
 /// The name of the folder marked `\All`, never found by its name.
-async fn all_mail_name<S: Secure>(session: &mut Session<S>) -> Result<String, SyncError> {
+pub(crate) async fn all_mail_name<S: Secure>(
+    session: &mut Session<S>,
+) -> Result<String, SyncError> {
     let stream = session.list(Some(""), Some("*")).await.map_err(|e| {
         classify(&e);
         SyncError::Connection
@@ -363,7 +365,7 @@ async fn list_ids<S: Secure>(session: &mut Session<S>) -> Result<(Vec<Listed>, u
 }
 
 /// Selects the folder read-only and returns its UIDVALIDITY and size.
-async fn examine<S: Secure>(
+pub(crate) async fn examine<S: Secure>(
     session: &mut Session<S>,
     folder: &str,
 ) -> Result<(u32, u32), SyncError> {

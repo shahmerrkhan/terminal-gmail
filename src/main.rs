@@ -9,6 +9,7 @@ use terminal_gmail::imap::ImapError;
 use terminal_gmail::imap::connect::{
     ByteCounter, GmailSession, GmailStream, Secure, connect_gmail, connect_gmail_counted, logout,
 };
+use terminal_gmail::import;
 use terminal_gmail::secrets::{
     self, AccountKey, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring,
 };
@@ -28,10 +29,13 @@ terminal-gmail - Gmail in your terminal
 
 Usage: terminal-gmail [OPTION]
        terminal-gmail diagnose [--write]
+       terminal-gmail import-check <mbox file>
 
 Commands:
   diagnose           Check what Gmail supports. Prints no mail content.
   diagnose --write   Also test label removal. Use a throwaway account only.
+  import-check FILE  Compare a Google Takeout mbox file with your Gmail. Prints
+                     counts only. Saves nothing.
 
 Options:
   -V, --version  Print the version
@@ -48,6 +52,9 @@ fn main() -> ExitCode {
         [] => run(Command::App),
         ["diagnose"] => run(Command::Diagnose { write: false }),
         ["diagnose", "--write"] => run(Command::Diagnose { write: true }),
+        ["import-check", path] => run(Command::ImportCheck {
+            path: PathBuf::from(path),
+        }),
         ["-V" | "--version"] => {
             println!("terminal-gmail {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -76,10 +83,10 @@ enum KeyMode {
     Passphrase,
 }
 
-#[derive(Clone, Copy)]
 enum Command {
     App,
     Diagnose { write: bool },
+    ImportCheck { path: PathBuf },
 }
 
 fn run(command: Command) -> ExitCode {
@@ -95,6 +102,7 @@ fn run(command: Command) -> ExitCode {
     let result = match command {
         Command::App => start(&dir),
         Command::Diagnose { write } => run_diagnose(&dir, write),
+        Command::ImportCheck { path } => run_import_check(&dir, &path),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -504,6 +512,61 @@ fn run_diagnose(dir: &Path, write: bool) -> Result<(), String> {
         logout(&mut session).await;
         result
     })
+}
+
+/// `import-check`: compares a Takeout mbox with the mail in Gmail. Uses the
+/// saved login. Reads header lines only (`BODY.PEEK`), saves nothing and
+/// prints counts only.
+fn run_import_check(dir: &Path, path: &Path) -> Result<(), String> {
+    // Fail before logging in if the file cannot be used.
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err("That path is not a file.".into()),
+        Err(error) => return Err(format!("Cannot open that file: {}.", error.kind())),
+    }
+    let (_store, _mode, saved) = open_account(dir)?;
+    let Some(SavedLogin {
+        address, password, ..
+    }) = saved
+    else {
+        return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
+    };
+    let runtime = new_runtime()?;
+    let counter = ByteCounter::new();
+    let (imap_mails, imap_unreadable) = runtime.block_on(async {
+        println!("Logging in...");
+        let mut session = connect_gmail_counted(&address, &password, &counter)
+            .await
+            .map_err(|e| e.to_string())?;
+        println!("Reading mail headers from Gmail (header lines only, nothing is marked read)...");
+        let result = import::imap_side::fetch_imap_mails(&mut session).await;
+        logout(&mut session).await;
+        result.map_err(|e| e.to_string())
+    })?;
+    println!(
+        "Read {} mails over IMAP (about {} KB downloaded). Reading the Takeout file...",
+        sync::format_count(u32::try_from(imap_mails.len()).unwrap_or(u32::MAX)),
+        counter.take() / 1_000
+    );
+    let report = import::check_file(path, imap_mails, imap_unreadable)
+        .map_err(|e| format!("Could not read the Takeout file: {}.", e.kind()))?;
+    log::info!(
+        "import check: takeout {}, matched {}, would download {}, skipped {}, thread ids same {} of {}",
+        report.total,
+        report.matched,
+        report.would_download(),
+        report.skipped(),
+        report.thread_same,
+        report.thread_checked
+    );
+    print!("{}", report.render());
+    if report.total == 0 {
+        return Err("No messages found. This does not look like a Takeout mbox file.".into());
+    }
+    match report.thread_verdict() {
+        import::ThreadVerdict::Pass => Ok(()),
+        _ => Err("Stopped: the thread ID check did not pass.".into()),
+    }
 }
 
 async fn diagnose_checks<S: Secure>(
