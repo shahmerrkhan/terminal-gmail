@@ -1,6 +1,7 @@
 //! Terminal Gmail. The program in `main.rs` is a thin shell around this.
 
 pub mod diagnose;
+pub mod diagnose_changes;
 pub mod imap;
 pub mod import;
 pub mod lock;
