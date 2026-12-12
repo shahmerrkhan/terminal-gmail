@@ -101,7 +101,11 @@ fn imap_mail_with(
     );
     let mut key = clean::parse_headers(header.as_bytes()).unwrap().key;
     key.thread_id = Some(thread);
-    ImapMail { msg_id, key }
+    ImapMail {
+        msg_id,
+        key,
+        ..ImapMail::default()
+    }
 }
 
 fn messages(raw: &str) -> Vec<MboxMessage> {
@@ -640,4 +644,708 @@ async fn takeout_check_against_the_fake_fails_when_thread_ids_differ() {
     assert_eq!((r.thread_same, r.thread_checked), (0, 4));
     assert_eq!(r.matched, 0);
     assert!(r.render().contains("FAIL"));
+}
+
+// =====================================================================
+// Step 7b-1: `--apply`. Names start with `takeout_apply_`.
+//
+// Everything is made up. The IMAP side is the Gmail-like fake; the Takeout
+// file is built from the fake's own four mails and written to the scratch
+// folder (`TMPDIR`). The decision in `main.rs` about WHEN the lock is taken
+// (before the login for `--apply`, after `open_account` for a normal start)
+// is not tested here: the real run proves it.
+// =====================================================================
+
+mod apply_tests {
+    use super::fake_imap::{GmailOptions, GmailState, start_gmail};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use terminal_gmail::imap::connect::login;
+    use terminal_gmail::import::apply::{
+        ApplyCounts, ApplyError, FileStamp, MAX_PARTS, apply_matches,
+    };
+    use terminal_gmail::import::imap_side::fetch_imap_side;
+    use terminal_gmail::import::matcher::{Report, Scan};
+    use terminal_gmail::import::{self, Gate};
+    use terminal_gmail::lock::{LockError, Who, WriterLock};
+    use terminal_gmail::secrets::{AppPassword, key_from_passphrase};
+    use terminal_gmail::store::Store;
+    use terminal_gmail::store::messages::NewMessage;
+
+    const ADDRESS: &str = "someone@example.test";
+    /// The four made-up mails of the fake, in file order.
+    const IDS: [u64; 4] = [1_000_010, 1_000_011, 1_000_012, 1_000_013];
+
+    /// One made-up Takeout mail.
+    #[derive(Clone)]
+    struct TMail {
+        sep: u64,
+        thread: u64,
+        labels: String,
+        headers: Vec<(String, String)>,
+        content_type: String,
+        body: Vec<u8>,
+    }
+
+    impl TMail {
+        fn render(&self) -> Vec<u8> {
+            let mut out = format!(
+                "From {}@xxx Sun Nov 01 10:00:00 +0000 2026\r\nX-GM-THRID: {}\r\n\
+                 X-Gmail-Labels: {}\r\n",
+                self.sep, self.thread, self.labels
+            )
+            .into_bytes();
+            for (name, value) in &self.headers {
+                out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+            }
+            out.extend_from_slice(format!("Content-Type: {}\r\n\r\n", self.content_type).as_bytes());
+            out.extend_from_slice(&self.body);
+            out.extend_from_slice(b"\r\n");
+            out
+        }
+
+        fn set_header(&mut self, name: &str, value: &str) {
+            for (n, v) in &mut self.headers {
+                if n == name {
+                    *v = value.to_string();
+                }
+            }
+        }
+    }
+
+    fn render(mails: &[TMail]) -> Vec<u8> {
+        mails.iter().flat_map(TMail::render).collect()
+    }
+
+    fn tmails(state: &GmailState) -> Vec<TMail> {
+        state
+            .messages
+            .iter()
+            .map(|m| TMail {
+                sep: m.msg_id,
+                thread: m.thread_id,
+                labels: "Inbox,Unread".to_string(),
+                headers: m.headers.clone(),
+                content_type: "text/plain; charset=utf-8".to_string(),
+                body: "Hello h\u{e9}llo\r\n".as_bytes().to_vec(),
+            })
+            .collect()
+    }
+
+    /// A store in the scratch folder.
+    struct Harness {
+        dir: PathBuf,
+        store: Store,
+        account: i64,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Pass 1 done: the scan, the file stamp and the fake it was read from.
+    struct Pass1 {
+        scan: Scan,
+        stamp: FileStamp,
+        state: Arc<Mutex<GmailState>>,
+        stored_skipped: u64,
+        header_fetches: usize,
+    }
+
+    impl Harness {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tg-apply-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = Store::open(&dir.join("mail.db"), &key_from_passphrase("k").unwrap()).unwrap();
+            let account = store.ensure_account(ADDRESS).unwrap();
+            Self {
+                dir,
+                store,
+                account,
+            }
+        }
+
+        fn mbox_path(&self) -> PathBuf {
+            self.dir.join("takeout.mbox")
+        }
+
+        /// Reads a fresh fake over IMAP, writes the file that `build` makes
+        /// from the fake's mails, and runs pass 1. Stored mail is left out of
+        /// the IMAP read, as `--apply` does.
+        async fn pass1(&self, build: impl FnOnce(Vec<TMail>) -> Vec<u8>) -> Pass1 {
+            let fake = start_gmail(GmailOptions::default());
+            let state = Arc::clone(&fake.state);
+            let password = AppPassword::from_typed("zqxjvkwpmbtnrhgf").unwrap();
+            let mut session = login(fake.stream, ADDRESS, &password).await.unwrap();
+            let (stored_ids, stored_headers) = import::stored_sets(&self.store, self.account).unwrap();
+            let side = fetch_imap_side(&mut session, &stored_ids).await.unwrap();
+            let bytes = build(tmails(&state.lock().unwrap()));
+            std::fs::write(self.mbox_path(), bytes).unwrap();
+            let stamp = FileStamp::of(&self.mbox_path()).unwrap();
+            let stored_skipped = side.stored_skipped;
+            let scan = import::scan_file(&self.mbox_path(), side.mails, side.unreadable, &stored_headers)
+                .unwrap();
+            let header_fetches = state
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .filter(|c| c.contains("HEADER.FIELDS"))
+                .count();
+            Pass1 {
+                scan,
+                stamp,
+                state,
+                stored_skipped,
+                header_fetches,
+            }
+        }
+
+        fn apply(&self, pass: &Pass1) -> Result<ApplyCounts, ApplyError> {
+            let lock = WriterLock::acquire(&self.dir, Who::Import).unwrap();
+            apply_matches(
+                &self.mbox_path(),
+                pass.stamp,
+                &pass.scan,
+                &self.store,
+                self.account,
+                &lock,
+                &mut |_| {},
+            )
+        }
+
+        fn row(&self, id: u64) -> Option<terminal_gmail::store::messages::StoredMessage> {
+            self.store.stored_message(self.account, id).unwrap()
+        }
+
+        fn rows(&self) -> u32 {
+            self.store.account_message_count(self.account).unwrap()
+        }
+    }
+
+    fn plain(build: Vec<TMail>) -> Vec<u8> {
+        render(&build)
+    }
+
+    // ---- the positive control ----
+
+    #[tokio::test]
+    async fn takeout_apply_saves_matched_mail_with_server_values() {
+        let h = Harness::new("control");
+        let pass = h.pass1(plain).await;
+        assert_eq!(pass.scan.report.matched, 4);
+        let counts = h.apply(&pass).unwrap();
+        assert_eq!((counts.saved, counts.left_for_imap()), (4, 0));
+        assert_eq!(h.rows(), 4);
+
+        let state = pass.state.lock().unwrap();
+        assert_eq!(state.non_peek_fetches, 0, "BODY.PEEK only");
+        assert!(state.stores.is_empty(), "nothing is written to Gmail");
+        for fake in &state.messages {
+            let row = h.row(fake.msg_id).expect("saved");
+            assert_eq!(row.gm_thrid, fake.thread_id);
+            assert_eq!(row.uid, Some(fake.all_uid), "UID from the server");
+            assert!(row.internal_date.is_some());
+            assert_eq!(row.body_state, 1);
+            assert_eq!(row.structure, "text/plain");
+            assert_eq!(row.attachment_count, 0);
+            assert_eq!(row.body_text, "Hello h\u{e9}llo\n");
+            assert!(!row.labels.contains("Unread"), "labels are the server's");
+        }
+        // Flags are the server's: 1 seen, 2 none, 3 seen + flagged, 4 seen.
+        assert_eq!(h.row(IDS[0]).unwrap().flags, 1);
+        assert_eq!(h.row(IDS[1]).unwrap().flags, 0);
+        assert_eq!(h.row(IDS[2]).unwrap().flags, 5);
+        assert_eq!(h.row(IDS[3]).unwrap().flags, 1);
+        assert!(h.row(IDS[1]).unwrap().labels.contains("Important"));
+    }
+
+    // ---- 1: a cut-off last message ----
+
+    #[tokio::test]
+    async fn takeout_apply_truncated_last_message_is_not_saved() {
+        let h = Harness::new("truncated");
+        let pass = h
+            .pass1(|mails| {
+                let mut bytes = render(&mails);
+                bytes.truncate(bytes.len() - 4);
+                bytes
+            })
+            .await;
+        let r = &pass.scan.report;
+        assert_eq!((r.total, r.matched, r.unreadable), (4, 3, 1));
+        let counts = h.apply(&pass).unwrap();
+        assert_eq!(counts.saved, 3);
+        assert!(h.row(IDS[3]).is_none(), "the cut-off mail is left for IMAP");
+        assert!(h.row(IDS[0]).is_some());
+    }
+
+    // ---- 2: the file changes ----
+
+    #[tokio::test]
+    async fn takeout_apply_file_changed_between_passes_stops_the_run() {
+        let h = Harness::new("changed");
+        let pass = h.pass1(plain).await;
+        let mut bytes = std::fs::read(h.mbox_path()).unwrap();
+        bytes.extend_from_slice(b"\r\n");
+        std::fs::write(h.mbox_path(), bytes).unwrap();
+        assert_eq!(h.apply(&pass), Err(ApplyError::FileChanged));
+        assert_eq!(h.rows(), 0, "nothing was saved");
+    }
+
+    #[tokio::test]
+    async fn takeout_apply_same_size_edit_is_skipped_per_mail() {
+        let h = Harness::new("edited");
+        let pass = h.pass1(plain).await;
+        let path = h.mbox_path();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let old = b"Subject 1000011";
+        let at = bytes.windows(old.len()).position(|w| w == old).unwrap();
+        bytes[at..at + old.len()].copy_from_slice(b"Subject 1000099");
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+        let counts = h.apply(&pass).unwrap();
+        assert_eq!((counts.saved, counts.changed), (3, 1));
+        assert!(h.row(IDS[1]).is_none(), "the edited mail is not saved");
+        assert!(h.row(IDS[0]).is_some() && h.row(IDS[2]).is_some());
+    }
+
+    // ---- 3: duplicate Message-ID ----
+
+    #[tokio::test]
+    async fn takeout_apply_duplicate_message_id_with_one_differing_copy_saves_none() {
+        let h = Harness::new("dup-differ");
+        let pass = h
+            .pass1(|mut mails| {
+                let mut copy = mails[0].clone();
+                copy.sep = 77;
+                copy.set_header("Subject", "A different subject");
+                mails.push(copy);
+                render(&mails)
+            })
+            .await;
+        let r = &pass.scan.report;
+        assert_eq!((r.total, r.matched, r.ambiguous, r.differs), (5, 3, 1, 1));
+        assert_eq!(h.apply(&pass).unwrap().saved, 3);
+        assert!(h.row(IDS[0]).is_none(), "no copy of the shared ID is saved");
+    }
+
+    #[tokio::test]
+    async fn takeout_apply_two_clean_copies_save_none() {
+        let h = Harness::new("dup-clean");
+        let pass = h
+            .pass1(|mut mails| {
+                let mut copy = mails[0].clone();
+                copy.sep = 77;
+                mails.push(copy);
+                render(&mails)
+            })
+            .await;
+        let r = &pass.scan.report;
+        assert_eq!((r.matched, r.ambiguous), (3, 2));
+        assert_eq!(h.apply(&pass).unwrap().saved, 3);
+        assert!(h.row(IDS[0]).is_none());
+    }
+
+    // ---- 4: character sets ----
+
+    #[tokio::test]
+    async fn takeout_apply_unknown_charset_is_left_for_imap() {
+        let h = Harness::new("charset");
+        let pass = h
+            .pass1(|mut mails| {
+                mails[0].content_type = "text/plain; charset=koi8-r".into();
+                mails[0].body = vec![0xC1, 0xC2, b'\r', b'\n'];
+                mails[1].content_type = "text/plain; charset=utf-16".into();
+                mails[1].body = b"h\0i\0\r\n".to_vec();
+                mails[2].content_type = "text/plain; charset=windows-1252".into();
+                mails[2].body = vec![b'a', 0x93, b'b', b'\r', b'\n'];
+                mails[3].content_type = "text/plain; charset=iso-8859-1".into();
+                mails[3].body = vec![b'c', 0xE9, b'\r', b'\n'];
+                render(&mails)
+            })
+            .await;
+        assert_eq!(pass.scan.report.matched, 4);
+        let counts = h.apply(&pass).unwrap();
+        assert_eq!((counts.saved, counts.incomplete), (1, 3));
+        for id in &IDS[..3] {
+            assert!(h.row(*id).is_none());
+        }
+        assert_eq!(h.row(IDS[3]).unwrap().body_text, "c\u{e9}\n", "Latin-1 is read");
+    }
+
+    // ---- 5: nesting ----
+
+    fn nested(depth: usize) -> (String, Vec<u8>) {
+        let mut body = String::new();
+        for level in 0..depth {
+            body.push_str(&format!(
+                "--b{level}\r\nContent-Type: multipart/mixed; boundary=\"b{}\"\r\n\r\n",
+                level + 1
+            ));
+        }
+        body.push_str(&format!(
+            "--b{depth}\r\nContent-Type: text/plain\r\n\r\ndeep\r\n--b{depth}--\r\n"
+        ));
+        for level in (0..depth).rev() {
+            body.push_str(&format!("--b{level}--\r\n"));
+        }
+        ("multipart/mixed; boundary=\"b0\"".to_string(), body.into_bytes())
+    }
+
+    #[tokio::test]
+    async fn takeout_apply_deep_nesting_is_not_saved_and_does_not_crash() {
+        let h = Harness::new("nesting");
+        let pass = h
+            .pass1(|mut mails| {
+                let (ct, body) = nested(100);
+                mails[0].content_type = ct;
+                mails[0].body = body;
+                mails[1].content_type = "multipart/mixed; boundary=\"m\"".into();
+                let mut many = String::new();
+                for _ in 0..(MAX_PARTS + 50) {
+                    many.push_str("--m\r\nContent-Type: text/plain\r\n\r\nx\r\n");
+                }
+                many.push_str("--m--\r\n");
+                mails[1].body = many.into_bytes();
+                render(&mails)
+            })
+            .await;
+        let counts = h.apply(&pass).unwrap();
+        assert_eq!((counts.saved, counts.incomplete), (2, 2));
+        assert!(h.row(IDS[0]).is_none() && h.row(IDS[1]).is_none());
+    }
+
+    // ---- 6: sizes ----
+
+    fn lines(total: usize) -> Vec<u8> {
+        let line = [vec![b'a'; 998], b"\r\n".to_vec()].concat();
+        let mut out = Vec::with_capacity(total + 1000);
+        while out.len() < total {
+            out.extend_from_slice(&line);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn takeout_apply_message_over_the_byte_cap_is_not_saved() {
+        let h = Harness::new("bytecap");
+        let pass = h
+            .pass1(|mut mails| {
+                mails[0].body = lines(51 * 1024 * 1024);
+                render(&mails)
+            })
+            .await;
+        let counts = h.apply(&pass).unwrap();
+        assert_eq!((counts.saved, counts.incomplete), (3, 1));
+        assert!(h.row(IDS[0]).is_none());
+    }
+
+    #[tokio::test]
+    async fn takeout_apply_text_part_over_one_mb_is_not_saved() {
+        let h = Harness::new("partcap");
+        let pass = h
+            .pass1(|mut mails| {
+                mails[0].body = lines(1_000_100);
+                mails[1].body = lines(900_000);
+                render(&mails)
+            })
+            .await;
+        let counts = h.apply(&pass).unwrap();
+        assert_eq!((counts.saved, counts.incomplete), (3, 1));
+        assert!(h.row(IDS[0]).is_none());
+        assert_eq!(h.row(IDS[1]).unwrap().body_state, 1);
+    }
+
+    #[test]
+    fn takeout_mbox_keeping_reader_marks_raw_too_big() {
+        use terminal_gmail::import::mbox::MboxReader;
+        let mails = [
+            TMail {
+                sep: 1,
+                thread: 1,
+                labels: "Inbox".into(),
+                headers: vec![("Subject".into(), "s".into())],
+                content_type: "text/plain".into(),
+                body: b"small\r\n".to_vec(),
+            },
+            TMail {
+                sep: 2,
+                thread: 2,
+                labels: "Inbox".into(),
+                headers: vec![("Subject".into(), "s".into())],
+                content_type: "text/plain".into(),
+                body: lines(5_000),
+            },
+        ];
+        let bytes = render(&mails);
+        let got: Vec<_> = MboxReader::keeping(std::io::Cursor::new(bytes), 1_000)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!got[0].raw_too_big && !got[0].raw.is_empty());
+        assert!(got[1].raw_too_big && got[1].raw.is_empty());
+    }
+
+    #[test]
+    fn takeout_mbox_raw_drops_exactly_one_separator_line_break() {
+        use terminal_gmail::import::mbox::MboxReader;
+        let read = |bytes: &[u8]| -> Vec<_> {
+            MboxReader::keeping(std::io::Cursor::new(bytes.to_vec()), 1 << 20)
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let first = "From 1@xxx Sun Nov 01 10:00:00 +0000 2026";
+        let second = "From 2@xxx Sun Nov 01 10:00:00 +0000 2026";
+        // CRLF: the blank line before the next From line is a separator.
+        let crlf = format!("{first}\r\nSubject: a\r\n\r\nbody\r\n\r\n{second}\r\nSubject: b\r\n\r\nend\r\n\r\n");
+        let got = read(crlf.as_bytes());
+        assert_eq!(got[0].raw, b"Subject: a\r\n\r\nbody\r\n");
+        assert_eq!(got[1].raw, b"Subject: b\r\n\r\nend\r\n", "also at the end");
+        assert!(!got[0].truncated && !got[1].truncated);
+        // LF only.
+        let lf = format!("{first}\nSubject: a\n\nbody\n\n{second}\nSubject: b\n\nend\n\n");
+        let got = read(lf.as_bytes());
+        assert_eq!(got[0].raw, b"Subject: a\n\nbody\n");
+        assert_eq!(got[1].raw, b"Subject: b\n\nend\n");
+        // A body that ends in a blank line of its own keeps one of them.
+        let two = format!("{first}\r\nSubject: a\r\n\r\nbody\r\n\r\n\r\n{second}\r\nSubject: b\r\n\r\nx\r\n");
+        assert_eq!(read(two.as_bytes())[0].raw, b"Subject: a\r\n\r\nbody\r\n\r\n");
+        // A last message with no line end is still truncated, and untouched.
+        let cut = format!("{first}\r\nSubject: a\r\n\r\nbo");
+        let got = read(cut.as_bytes());
+        assert!(got[0].truncated);
+        assert_eq!(got[0].raw, b"Subject: a\r\n\r\nbo");
+    }
+
+    #[tokio::test]
+    async fn takeout_mbox_offsets_point_at_separator_lines() {
+        use terminal_gmail::import::mbox::MboxReader;
+        let h = Harness::new("offsets");
+        let fake = start_gmail(GmailOptions::default());
+        let mails = tmails(&fake.state.lock().unwrap());
+        drop(h);
+        let bytes = render(&mails);
+        let got: Vec<_> = MboxReader::new(std::io::Cursor::new(bytes.clone()))
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0].offset, 0);
+        for (message, mail) in got.iter().zip(&mails) {
+            let at = message.offset as usize;
+            let want = format!("From {}@xxx ", mail.sep);
+            assert!(bytes[at..].starts_with(want.as_bytes()));
+            // Reading again from the offset gives the same message.
+            let again = MboxReader::keeping(std::io::Cursor::new(bytes[at..].to_vec()), 1 << 20)
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(again.separator_number, message.separator_number);
+            assert_eq!(again.header, message.header);
+            assert!(!again.truncated);
+        }
+    }
+
+    // ---- 7: the lock ----
+
+    #[test]
+    fn takeout_apply_lock_held_by_sync_refuses_import_and_the_reverse() {
+        let dir = std::env::temp_dir().join(format!("tg-apply-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sync = WriterLock::acquire(&dir, Who::Sync).unwrap();
+        let refused = WriterLock::acquire(&dir, Who::Import).unwrap_err();
+        assert_eq!(refused, LockError::Busy(Who::Import));
+        assert!(refused.to_string().contains("download is running"));
+        drop(sync);
+
+        let import = WriterLock::acquire(&dir, Who::Import).unwrap();
+        let refused = WriterLock::acquire(&dir, Who::Sync).unwrap_err();
+        assert_eq!(refused, LockError::Busy(Who::Sync));
+        assert!(refused.to_string().contains("import is running"));
+        drop(import);
+
+        // Freed when dropped: a dead run never blocks the next one.
+        drop(WriterLock::acquire(&dir, Who::Sync).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- 8: a second run ----
+
+    #[tokio::test]
+    async fn takeout_apply_second_run_saves_zero() {
+        let h = Harness::new("second");
+        let first = h.pass1(plain).await;
+        assert_eq!(h.apply(&first).unwrap().saved, 4);
+        let before: Vec<_> = IDS.iter().map(|id| h.row(*id).unwrap()).collect();
+
+        let second = h.pass1(plain).await;
+        assert_eq!(second.stored_skipped, 4, "stored mail is not asked for again");
+        assert_eq!(second.header_fetches, 0, "no header fetch at all");
+        let r = &second.scan.report;
+        assert_eq!((r.already_stored, r.matched), (4, 0));
+        assert_eq!(import::gate(r), Gate::NothingNew);
+        let counts = h.apply(&second).unwrap();
+        assert_eq!((counts.saved, counts.total), (0, 0));
+        assert_eq!(h.rows(), 4);
+        let after: Vec<_> = IDS.iter().map(|id| h.row(*id).unwrap()).collect();
+        assert_eq!(before, after, "nothing was rewritten");
+    }
+
+    #[tokio::test]
+    async fn takeout_apply_stored_mail_is_left_alone() {
+        let h = Harness::new("leftalone");
+        h.store
+            .insert_if_absent(
+                h.account,
+                &[NewMessage {
+                    gm_msgid: IDS[0],
+                    gm_thrid: IDS[0],
+                    uid: Some(10),
+                    message_id_header: "<1000010@example.test>".into(),
+                    body_text: "original".into(),
+                    body_state: 2,
+                    ..NewMessage::default()
+                }],
+            )
+            .unwrap();
+        let pass = h.pass1(plain).await;
+        assert_eq!(pass.scan.report.already_stored, 1);
+        let counts = h.apply(&pass).unwrap();
+        assert_eq!(counts.saved, 3);
+        let kept = h.row(IDS[0]).unwrap();
+        assert_eq!((kept.body_text.as_str(), kept.body_state), ("original", 2));
+        // A direct second insert of the same ID adds nothing.
+        let again = h
+            .store
+            .insert_if_absent(
+                h.account,
+                &[NewMessage {
+                    gm_msgid: IDS[0],
+                    gm_thrid: IDS[0],
+                    ..NewMessage::default()
+                }],
+            )
+            .unwrap();
+        assert_eq!((again.inserted, again.already_there), (0, 1));
+    }
+
+    // ---- 9: the gate ----
+
+    fn report(total: u64, checked: u64, same: u64, stored: u64) -> Report {
+        Report {
+            total,
+            thread_checked: checked,
+            thread_same: same,
+            already_stored: stored,
+            ..Report::default()
+        }
+    }
+
+    #[test]
+    fn takeout_apply_gate_decides_before_anything_is_saved() {
+        assert_eq!(import::gate(&report(0, 0, 0, 0)), Gate::NoMessages);
+        assert_eq!(import::gate(&report(5, 5, 4, 0)), Gate::ThreadCheckFailed);
+        assert_eq!(import::gate(&report(3, 0, 0, 0)), Gate::CannotTell);
+        assert_eq!(import::gate(&report(3, 0, 0, 3)), Gate::NothingNew);
+        // A passing check with nothing matched is not stopped: there is
+        // simply nothing to save (see the test below).
+        assert_eq!(import::gate(&report(5, 5, 5, 0)), Gate::Go);
+    }
+
+    #[tokio::test]
+    async fn takeout_apply_wrong_thread_ids_stop_before_saving() {
+        let h = Harness::new("gate-thread");
+        let pass = h
+            .pass1(|mut mails| {
+                for m in &mut mails {
+                    m.thread += 9_000_000;
+                }
+                render(&mails)
+            })
+            .await;
+        assert_eq!(import::gate(&pass.scan.report), Gate::ThreadCheckFailed);
+        assert_eq!(h.rows(), 0, "nothing is saved before the gate is passed");
+    }
+
+    #[tokio::test]
+    async fn takeout_apply_nothing_matched_saves_zero() {
+        let h = Harness::new("gate-nomatch");
+        let pass = h
+            .pass1(|mut mails| {
+                for m in &mut mails {
+                    m.set_header("Subject", "Another subject");
+                }
+                render(&mails)
+            })
+            .await;
+        let r = &pass.scan.report;
+        assert_eq!((r.matched, r.differs), (0, 4));
+        assert_eq!(import::gate(r), Gate::Go);
+        let counts = h.apply(&pass).unwrap();
+        assert_eq!((counts.saved, counts.total), (0, 0));
+        assert_eq!(h.rows(), 0);
+    }
+
+    // ---- 10: labels ----
+
+    #[tokio::test]
+    async fn takeout_apply_spam_and_trash_are_skipped() {
+        let h = Harness::new("spam");
+        let pass = h
+            .pass1(|mut mails| {
+                mails[0].labels = "Inbox,Spam".into();
+                mails[1].labels = "Trash".into();
+                render(&mails)
+            })
+            .await;
+        let r = &pass.scan.report;
+        assert_eq!((r.skipped_spam, r.skipped_trash, r.matched), (1, 1, 2));
+        assert_eq!(h.apply(&pass).unwrap().saved, 2);
+        assert!(h.row(IDS[0]).is_none() && h.row(IDS[1]).is_none());
+        assert!(h.row(IDS[2]).is_some() && h.row(IDS[3]).is_some());
+    }
+
+    #[tokio::test]
+    async fn takeout_apply_unfamiliar_labels_are_saved_as_plain_and_counted() {
+        let h = Harness::new("labels");
+        let pass = h
+            .pass1(|mut mails| {
+                mails[0].labels = "Inbox,Bin,Receipts".into();
+                mails[1].labels = "Inbox,receipts".into();
+                mails[2].labels = "Inbox,\"Work, Home\"".into();
+                render(&mails)
+            })
+            .await;
+        // Bin, receipts (case ignored) and "Work, Home": three, as a number.
+        assert_eq!(pass.scan.report.unfamiliar_labels, 3);
+        assert_eq!(h.apply(&pass).unwrap().saved, 4, "unknown labels do not stop a mail");
+        for id in IDS {
+            let labels = h.row(id).unwrap().labels;
+            for text in ["Bin", "eceipts", "Work", "Home"] {
+                assert!(!labels.contains(text), "Takeout label text is never stored");
+            }
+        }
+        let rendered = pass.scan.report.render();
+        assert!(!rendered.contains("Receipts") && !rendered.contains("Work"));
+    }
+
+    #[test]
+    fn takeout_labels_with_a_quoted_comma_stay_one_label() {
+        use terminal_gmail::import::clean::parse_headers;
+        let raw = b"Message-ID: <a@x.test>\r\nX-Gmail-Labels: \"Work, Home\",Inbox\r\n\r\n";
+        let labels = parse_headers(raw).unwrap().labels;
+        assert_eq!(labels, vec!["Work, Home".to_string(), "Inbox".to_string()]);
+    }
+
 }

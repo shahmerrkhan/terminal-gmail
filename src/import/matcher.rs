@@ -3,21 +3,27 @@
 //!
 //! The rule is strict: Message-ID, thread ID, date, sender and subject must
 //! all agree with the same single IMAP mail. Anything else means "would
-//! download normally over IMAP". Nothing is ever saved by this step: it only
-//! counts.
+//! download normally over IMAP". Nothing is ever saved here: this only counts
+//! and remembers where each unique match sits in the file (step 7b-1 saves).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 
 use super::clean::{self, Discarded, MailKey};
 use super::mbox::MboxReader;
 
 /// One mail as read over IMAP.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImapMail {
-    /// `X-GM-MSGID`. Used only for the information line, never for matching.
+    /// `X-GM-MSGID`. The ID a saved mail gets. Never used for matching.
     pub msg_id: u64,
     pub key: MailKey,
+    /// What the server says now (step 7b-1 saves these, not Takeout's).
+    pub uid: Option<u32>,
+    pub flags: i64,
+    /// One label per line, as the IMAP download writes them.
+    pub labels: String,
+    pub internal_date: Option<i64>,
 }
 
 /// Which fields of the one candidate differ.
@@ -135,6 +141,12 @@ pub struct Report {
     /// Information only: of the matched mails, how many have the number in
     /// the mbox separator line equal to the IMAP `X-GM-MSGID`.
     pub separator_is_msg_id: u64,
+    /// Takeout mails whose Message-ID is already stored (step 7b-1): left
+    /// alone.
+    pub already_stored: u64,
+    /// How many different label texts were not names Gmail uses (user labels
+    /// or text never seen). Only the number is kept.
+    pub unfamiliar_labels: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +185,12 @@ impl Report {
              Takeout and over IMAP.",
             self.thread_same, self.thread_checked
         );
+        if self.thread_verdict() == ThreadVerdict::NothingToCheck && self.already_stored > 0 {
+            return format!(
+                "Nothing new to check: {} of {} Takeout mails are already stored.\n",
+                self.already_stored, self.total
+            );
+        }
         match self.thread_verdict() {
             ThreadVerdict::Pass => {}
             ThreadVerdict::Fail => {
@@ -215,6 +233,12 @@ impl Report {
             self.skipped_spam,
             self.skipped_trash,
         ));
+        if self.already_stored > 0 {
+            out.push_str(&format!(
+                "  already stored (left alone): {}\n",
+                self.already_stored
+            ));
+        }
         out.push_str(&format!(
             "Information only, not used for matching: {} of {} matched mails have the same \
              number in the mbox separator line as the IMAP message ID.\n",
@@ -224,25 +248,65 @@ impl Report {
     }
 }
 
+/// One unique match: the Takeout message at `offset` is the IMAP mail at
+/// `imap_index`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Match {
+    pub offset: u64,
+    pub imap_index: usize,
+}
+
+/// The result of pass 1: the counts, the unique matches (in file order) and
+/// the IMAP side, kept for the second look at each match.
+pub struct Scan {
+    pub report: Report,
+    pub matches: Vec<Match>,
+    pub matcher: Matcher,
+    /// The file's size when it was read, so a change can be noticed.
+    pub bytes_read: u64,
+}
+
+/// What the Takeout mails that found one IMAP mail by Message-ID say.
+#[derive(Default)]
+struct Claim {
+    /// Every Takeout mail that found this IMAP mail, matching or not.
+    total: u64,
+    /// Those whose other fields all agree.
+    clean: u64,
+    offset: u64,
+    same_separator: bool,
+}
+
 /// Reads the whole mbox as a stream and counts. Writes nothing anywhere.
 pub fn check<R: BufRead>(
     reader: R,
     imap: Vec<ImapMail>,
     imap_unreadable: u64,
 ) -> io::Result<Report> {
+    Ok(scan(reader, imap, imap_unreadable, &HashSet::new())?.report)
+}
+
+/// Pass 1. `stored_ids` are the cleaned Message-IDs of mail already stored:
+/// a Takeout mail with one of them is counted and left alone.
+pub fn scan<R: BufRead>(
+    reader: R,
+    imap: Vec<ImapMail>,
+    imap_unreadable: u64,
+    stored_ids: &HashSet<String>,
+) -> io::Result<Scan> {
     let matcher = Matcher::new(imap);
     let mut report = Report {
         imap_mails: matcher.len() as u64 + imap_unreadable,
         imap_unreadable,
         ..Report::default()
     };
-    // IMAP mail index -> (how many Takeout mails claim it, separator number
-    // equals the IMAP message ID).
-    let mut claims: HashMap<usize, (u64, bool)> = HashMap::new();
-    for message in MboxReader::new(reader) {
+    let mut claims: HashMap<usize, Claim> = HashMap::new();
+    let mut unfamiliar: HashSet<String> = HashSet::new();
+    let mut reader = MboxReader::new(reader);
+    for message in reader.by_ref() {
         let message = message?;
         report.total += 1;
-        if message.stray_data || message.header_too_big {
+        if message.stray_data || message.header_too_big || message.truncated {
             report.unreadable += 1;
             continue;
         }
@@ -261,8 +325,17 @@ pub fn check<R: BufRead>(
             }
             None => {}
         }
-        if parsed.key.message_id.is_none() {
+        for label in &parsed.labels {
+            if !clean::is_familiar_label(label) {
+                unfamiliar.insert(label.to_lowercase());
+            }
+        }
+        let Some(id) = &parsed.key.message_id else {
             report.unreadable += 1;
+            continue;
+        };
+        if stored_ids.contains(id) {
+            report.already_stored += 1;
             continue;
         }
         match matcher.classify(&parsed.key) {
@@ -273,6 +346,8 @@ pub fn check<R: BufRead>(
                 if !diff.thread {
                     report.thread_same += 1;
                 }
+                let claim = claims.entry(index).or_default();
+                claim.total += 1;
                 if diff.any() {
                     report.differs += 1;
                     report.differ_thread += u64::from(diff.thread);
@@ -280,21 +355,37 @@ pub fn check<R: BufRead>(
                     report.differ_sender += u64::from(diff.sender);
                     report.differ_subject += u64::from(diff.subject);
                 } else {
-                    let same = message.separator_number == Some(matcher.mail(index).msg_id);
-                    let claim = claims.entry(index).or_insert((0, same));
-                    claim.0 += 1;
+                    claim.clean += 1;
+                    claim.offset = message.offset;
+                    claim.same_separator = message.separator_number
+                        == Some(matcher.mail(index).msg_id);
                 }
             }
         }
     }
-    // Two Takeout mails claiming one IMAP mail are both ambiguous.
-    for (count, same) in claims.into_values() {
-        if count == 1 {
+    report.unfamiliar_labels = unfamiliar.len() as u64;
+    // Every Takeout mail that found an IMAP mail by Message-ID is a claim on
+    // it, also one whose other fields differ. Two claims on one IMAP mail
+    // mean none of them is trusted: a resent mail or a list copy must never
+    // put the wrong body under a real ID.
+    let mut matches = Vec::new();
+    for (index, claim) in claims {
+        if claim.total > 1 {
+            report.ambiguous += claim.clean;
+        } else if claim.clean == 1 {
             report.matched += 1;
-            report.separator_is_msg_id += u64::from(same);
-        } else {
-            report.ambiguous += count;
+            report.separator_is_msg_id += u64::from(claim.same_separator);
+            matches.push(Match {
+                offset: claim.offset,
+                imap_index: index,
+            });
         }
     }
-    Ok(report)
+    matches.sort_by_key(|m| m.offset);
+    Ok(Scan {
+        report,
+        matches,
+        matcher,
+        bytes_read: reader.bytes_read(),
+    })
 }
