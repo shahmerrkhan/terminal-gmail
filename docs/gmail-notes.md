@@ -157,3 +157,22 @@ Not confirmed:
 - Permanent delete. One mail may have been deleted for good; this is not sure.
 
 Not tested on real Gmail: the 6 hour full check.
+
+## Step 8b real run (`terminal-gmail watch`, throwaway Gmail)
+
+Counts and wording only. No addresses, no real IDs, no subjects, no mail content.
+
+Seen on real Gmail:
+- The full check at start worked.
+- New mail was caught by the 30 s timed check (twice).
+- In a `watch 600` run, new mail, marking unread and marking read were each pushed by Gmail. Some pushes took longer than 30 s to arrive.
+- Adding a custom label was not pushed in about 2 minutes. The run was stopped before the next timed check, so whether the timed check catches a label change is not confirmed.
+
+Not tested on real Gmail yet (to do later):
+- A label change caught by the timed check.
+- Trash and restore under `watch` with IDLE.
+- Reconnect after Wi-Fi off.
+- Laptop suspend and resume.
+- The Ctrl-C summary line (bytes counted during the run).
+- `diagnose` unread count after the run.
+- The 9-minute IDLE renewal.
