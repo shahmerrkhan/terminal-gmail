@@ -16,6 +16,7 @@ futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4.4"
 keyring = "4.2.0"
 log = { version = "0.4", features = ["std"] }
+mail-parser = { version = "0.11.9", default-features = false }
 rusqlite = { version = "0.40.2", features = ["bundled-sqlcipher-vendored-openssl"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time", "signal"] }
