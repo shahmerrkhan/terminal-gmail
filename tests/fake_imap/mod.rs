@@ -331,9 +331,95 @@ pub struct GmailState {
     /// this much: something changed while the client was working.
     pub bump_after_changedsince: u64,
     never_returned: Option<u64>,
+    /// Lines waiting to be written to a connection that is in IDLE (step 8b).
+    /// Dropped when any other command arrives.
+    pub pushes: Vec<String>,
+    /// Connections in IDLE right now.
+    pub idling: u32,
+    /// Connections served so far, the first one included.
+    pub connections: u32,
+    epoch: u64,
+    dead_before: u64,
+    silent_before: u64,
 }
 
 impl GmailState {
+    /// The size EXAMINE reports for All Mail.
+    pub fn all_mail_count(&self) -> u32 {
+        self.messages.len() as u32 + self.phantom_exists
+    }
+
+    /// The position of a message in All Mail (1 is the lowest UID).
+    fn seq_of(&self, msg_id: u64) -> usize {
+        let mut uids: Vec<(u32, u64)> = self
+            .messages
+            .iter()
+            .map(|m| (m.all_uid, m.msg_id))
+            .collect();
+        uids.sort();
+        uids.iter().position(|(_, id)| *id == msg_id).unwrap() + 1
+    }
+
+    /// Queues a line for a connection in IDLE. Shapes follow the 8-0 real run:
+    /// `EXISTS`, `EXPUNGE`, and `FETCH (UID FLAGS MODSEQ)` with no labels. The
+    /// wording of the IDLE continuation and its OK is a GUESS, to be checked in
+    /// the step 8b real run.
+    pub fn push_line(&mut self, line: &str) {
+        self.pushes.push(format!("{line}\r\n"));
+    }
+
+    /// Mail arrives and Gmail pushes the new size.
+    pub fn push_new_mail(&mut self, count: u32) -> Vec<u64> {
+        let ids = self.arrive(count);
+        let n = self.all_mail_count();
+        self.push_line(&format!("* {n} EXISTS"));
+        ids
+    }
+
+    /// Flags change and Gmail pushes a FETCH with UID, FLAGS and MODSEQ only.
+    pub fn push_flag_change(&mut self, msg_id: u64, flags: &[&'static str]) {
+        self.set_flags(msg_id, flags);
+        let seq = self.seq_of(msg_id);
+        let m = self.message(msg_id);
+        let line = format!(
+            "* {seq} FETCH (UID {} FLAGS ({}) MODSEQ ({}))",
+            m.all_uid,
+            m.flags.join(" "),
+            m.modseq
+        );
+        self.push_line(&line);
+    }
+
+    /// Mail leaves All Mail; Gmail pushes EXPUNGE and the new size.
+    pub fn push_trash(&mut self, msg_id: u64) {
+        let seq = self.seq_of(msg_id);
+        self.trash_message(msg_id);
+        self.push_line(&format!("* {seq} EXPUNGE"));
+        let n = self.all_mail_count();
+        self.push_line(&format!("* {n} EXISTS"));
+    }
+
+    /// Mail comes back to All Mail; Gmail pushes the new size.
+    pub fn push_untrash(&mut self, msg_id: u64) {
+        self.untrash(msg_id);
+        let n = self.all_mail_count();
+        self.push_line(&format!("* {n} EXISTS"));
+    }
+
+    /// Every connection open now is closed by the server, with no goodbye.
+    /// Connections made afterwards work.
+    pub fn drop_connections(&mut self) {
+        self.epoch += 1;
+        self.dead_before = self.epoch;
+    }
+
+    /// Every connection open now goes silent: it reads and never answers or
+    /// pushes, like a link that died while the computer slept.
+    pub fn stall_connections(&mut self) {
+        self.epoch += 1;
+        self.silent_before = self.epoch;
+    }
+
     /// Moves the mailbox number without changing any message.
     pub fn move_mailbox_number(&mut self, by: u64) {
         self.modseq += by;
@@ -510,6 +596,12 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
         phantom_exists: 0,
         bump_after_changedsince: 0,
         never_returned: None,
+        pushes: Vec::new(),
+        idling: 0,
+        connections: 0,
+        epoch: 0,
+        dead_before: 0,
+        silent_before: 0,
     }));
     let shared = Arc::clone(&state);
     tokio::spawn(async move {
@@ -537,6 +629,8 @@ struct Conn {
     /// The Inbox label was removed and not yet put back.
     removed: bool,
     selected: Option<FakeFolder>,
+    /// The tag of the IDLE command this connection is in, if any.
+    idle_tag: Option<String>,
 }
 
 async fn serve_gmail(
@@ -547,19 +641,101 @@ async fn serve_gmail(
     let (read, mut write) = tokio::io::split(stream);
     let mut lines = BufReader::new(read).lines();
     let greeting = b"* OK Fake Gmail ready\r\n";
-    state.lock().unwrap().bytes_written += greeting.len() as u64;
+    let epoch = {
+        let mut st = state.lock().unwrap();
+        st.bytes_written += greeting.len() as u64;
+        st.connections += 1;
+        st.epoch
+    };
     write.write_all(greeting).await.ok()?;
     let mut conn = Conn {
         removed: false,
         selected: None,
+        idle_tag: None,
     };
-    while let Ok(Some(line)) = lines.next_line().await {
+    let result = serve_loop(&mut lines, &mut write, &options, &state, &mut conn, epoch).await;
+    if conn.idle_tag.is_some() {
+        state.lock().unwrap().idling -= 1;
+    }
+    result
+}
+
+async fn serve_loop(
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<DuplexStream>>>,
+    write: &mut tokio::io::WriteHalf<DuplexStream>,
+    options: &GmailOptions,
+    state: &Arc<Mutex<GmailState>>,
+    conn: &mut Conn,
+    epoch: u64,
+) -> Option<()> {
+    loop {
+        // Closed or silenced from outside? Anything to push while idling?
+        let (dead, silent, pushes) = {
+            let mut st = state.lock().unwrap();
+            let dead = epoch < st.dead_before;
+            let silent = epoch < st.silent_before;
+            let pushes = if conn.idle_tag.is_some() && !silent {
+                std::mem::take(&mut st.pushes)
+            } else {
+                Vec::new()
+            };
+            let bytes: usize = pushes.iter().map(String::len).sum();
+            st.bytes_written += bytes as u64;
+            (dead, silent, pushes)
+        };
+        if dead {
+            return Some(());
+        }
+        for line in pushes {
+            write.write_all(line.as_bytes()).await.ok()?;
+        }
+        // Wake up now and then to look again; reading is cancel safe.
+        let line = tokio::select! {
+            read = lines.next_line() => match read {
+                Ok(Some(line)) => line,
+                _ => return Some(()),
+            },
+            () = tokio::time::sleep(std::time::Duration::from_millis(10)) => continue,
+        };
+        if silent {
+            continue;
+        }
+        // The end of IDLE has no tag.
+        if line.eq_ignore_ascii_case("DONE") {
+            let reply = {
+                let mut st = state.lock().unwrap();
+                st.commands.push("DONE".to_string());
+                conn.idle_tag.take().map(|tag| {
+                    st.idling -= 1;
+                    let reply = format!("{tag} OK IDLE terminated\r\n");
+                    st.bytes_written += reply.len() as u64;
+                    reply
+                })
+            };
+            if let Some(reply) = reply {
+                write.write_all(reply.as_bytes()).await.ok()?;
+            }
+            continue;
+        }
         let mut parts = line.splitn(2, ' ');
         let tag = parts.next()?.to_string();
         let rest = parts.next().unwrap_or("").to_string();
         let upper = rest.to_ascii_uppercase();
+        if upper == "IDLE" {
+            {
+                let mut st = state.lock().unwrap();
+                st.commands.push(rest.clone());
+                st.idling += 1;
+                st.bytes_written += "+ idling\r\n".len() as u64;
+            }
+            conn.idle_tag = Some(tag);
+            write.write_all(b"+ idling\r\n").await.ok()?;
+            continue;
+        }
         let reply = {
             let mut st = state.lock().unwrap();
+            // Pushes that nobody was idle for are not repeated later.
+            st.pushes.clear();
             // The password must not be kept, even in a test fake.
             let kept = if upper.starts_with("LOGIN ") {
                 "LOGIN".to_string()
@@ -574,24 +750,40 @@ async fn serve_gmail(
                     .is_some_and(|limit| st.meta_fetches >= limit)
             {
                 // The connection ends with no answer.
-                break;
+                return Some(());
             }
             if upper.starts_with("NOOP") && options.drop_on_noop {
-                break;
+                return Some(());
             }
             if is_meta {
                 st.meta_fetches += 1;
             }
-            let reply = gmail_reply(&tag, &rest, &upper, &options, &mut st, &mut conn);
+            let reply = gmail_reply(&tag, &rest, &upper, options, &mut st, conn);
             st.bytes_written += reply.len() as u64;
             reply
         };
         write.write_all(reply.as_bytes()).await.ok()?;
         if upper.starts_with("LOGOUT") {
-            break;
+            return Some(());
         }
     }
-    Some(())
+}
+
+/// Waits until `check` is true of the state, or panics after `secs` seconds.
+pub async fn wait_for(
+    state: &Arc<Mutex<GmailState>>,
+    secs: u64,
+    what: &str,
+    check: impl Fn(&GmailState) -> bool,
+) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while !check(&state.lock().unwrap()) {
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for: {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 /// The messages visible in a folder with their UID there, lowest UID first.

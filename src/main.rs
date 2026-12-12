@@ -48,10 +48,12 @@ Commands:
                      Also save the text of every mail that matches exactly, so
                      it does not have to be downloaded. Everything else is
                      downloaded normally later. Stop any running download first.
-  watch [SECONDS]    Keep the saved mail up to date: every SECONDS (default 300, 10 to
-                     600) check All Mail for new mail, changed flags and labels, and
-                     mail that left All Mail (kept, marked removed). Needs the first
-                     download finished. Press Ctrl-C to stop. Prints counts only.
+  watch [SECONDS]    Keep the saved mail up to date. Waits for Gmail to push a change
+                     (IDLE) and checks at once; also checks every SECONDS (default 30,
+                     10 to 600). Finds new mail, changed flags and labels, and mail that
+                     left All Mail (kept, marked removed). Reconnects by itself. Needs
+                     the first download finished. Press Ctrl-C to stop. Prints counts
+                     only.
 
 Options:
   -V, --version  Print the version
@@ -570,18 +572,18 @@ fn run_diagnose_changes(dir: &Path, seconds: Option<u64>) -> Result<(), String> 
     else {
         return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
     };
-    let window = seconds.map_or(diagnose_changes::DEFAULT_WINDOW, std::time::Duration::from_secs);
+    let window = seconds.map_or(
+        diagnose_changes::DEFAULT_WINDOW,
+        std::time::Duration::from_secs,
+    );
     let runtime = new_runtime()?;
     runtime.block_on(async {
         println!("Logging in...");
         let session = connect_gmail(&address, &password)
             .await
             .map_err(|e| e.to_string())?;
-        let (session, result) = diagnose_changes::run(
-            session,
-            window,
-            &mut |line| println!("{line}"),
-            &mut || {
+        let (session, result) =
+            diagnose_changes::run(session, window, &mut |line| println!("{line}"), &mut || {
                 println!(
                     "Suggested changes on the phone: mark one mail read or unread, star one, \
                      add or remove a label, archive one, move one to Trash, send a new mail \
@@ -589,9 +591,8 @@ fn run_diagnose_changes(dir: &Path, seconds: Option<u64>) -> Result<(), String> 
                 );
                 matches!(setup::read_line("Press Enter when ready (or type n to cancel): "),
                     Ok(Some(answer)) if !answer.eq_ignore_ascii_case("n"))
-            },
-        )
-        .await;
+            })
+            .await;
         if let Some(mut session) = session {
             logout(&mut session).await;
         }
@@ -608,15 +609,18 @@ fn run_diagnose_changes(dir: &Path, seconds: Option<u64>) -> Result<(), String> 
     })
 }
 
-/// Seconds between catch-up passes when `watch` is given no number.
-const WATCH_INTERVAL_SECS: u64 = 300;
+/// Seconds between timed catch-up passes when `watch` is given no number.
+/// IDLE wakes a pass sooner when Gmail pushes a change.
+const WATCH_INTERVAL_SECS: u64 = 30;
 
-/// `watch [SECONDS]`: step 8a. Keeps the saved mail up to date with timed
-/// catch-up passes (no IDLE yet, and no reconnect: a lost connection ends the
-/// run). Holds the writer lock. Uses the saved login. Prints counts only.
-/// Ctrl-C stops it: between passes with a clean logout, in the middle of a
-/// pass by dropping the session. Nothing half-stored is kept either way, and
-/// the change number is only saved after a pass stored all its new mail.
+/// `watch [SECONDS]`: steps 8a and 8b. Keeps the saved mail up to date: one
+/// connection waits in IDLE and Gmail's pushes start a catch-up pass at once;
+/// a timed pass runs every SECONDS anyway. A lost connection, a stalled one or
+/// a laptop that slept is replaced, and the first pass on the new connection
+/// starts with the full ID check. Holds the writer lock. Uses the saved login.
+/// Prints counts only. Ctrl-C stops it (logout when not in the middle of IDLE
+/// or a pass). Nothing half-stored is kept either way, and the change number is
+/// only saved after a pass stored all its new mail.
 fn run_watch(dir: &Path, seconds: Option<u64>) -> Result<(), String> {
     let limits = Limits::from_environment()?;
     if limits.is_test() {
@@ -636,10 +640,11 @@ fn run_watch(dir: &Path, seconds: Option<u64>) -> Result<(), String> {
     let runtime = new_runtime()?;
     let counter = ByteCounter::new();
     println!("Logging in...");
-    let mut session = runtime
+    let session = runtime
         .block_on(connect_gmail_counted(&address, &password, &counter))
         .map_err(|e| e.to_string())?;
     let interval = std::time::Duration::from_secs(seconds.unwrap_or(WATCH_INTERVAL_SECS));
+    let config = sync::IdleConfig::with_timer(interval);
     let mut pacing = Pacing::new(
         Budget::new(&store, account_id, limits, Arc::new(SystemClock)),
         counter.clone(),
@@ -652,42 +657,105 @@ fn run_watch(dir: &Path, seconds: Option<u64>) -> Result<(), String> {
             })
         },
     );
+    let used_before = pacing.budget.used().unwrap_or(0);
     println!(
-        "Watching All Mail every {} seconds. Press Ctrl-C to stop.",
+        "Watching All Mail: Gmail's pushes start a check at once, and a check runs every {} \
+         seconds anyway. Press Ctrl-C to stop.",
         interval.as_secs()
     );
-    // `Ok(true)`: stopped between passes. `Ok(false)`: stopped in a pass.
-    let result: Result<bool, String> = runtime.block_on(async {
-        let mut first = true;
-        loop {
-            let pass = tokio::select! {
-                outcome = sync::run_pass(&mut session, &store, account_id, &mut pacing, first) => Some(outcome),
-                _ = tokio::signal::ctrl_c() => None,
-            };
-            match pass {
-                None => return Ok(false),
-                Some(Ok(summary)) => println!("{}", describe_pass(&summary)),
-                Some(Err(error)) => return Err(error.to_string()),
-            }
-            first = false;
-            tokio::select! {
-                () = tokio::time::sleep(interval) => {}
-                _ = tokio::signal::ctrl_c() => return Ok(true),
-            }
+    let mut holder = Some(session);
+    let mut said_idle = false;
+    // `None`: stopped by Ctrl-C.
+    let result = runtime.block_on(async {
+        tokio::select! {
+            outcome = sync::watch(
+                &mut holder,
+                &store,
+                account_id,
+                &mut pacing,
+                &config,
+                || connect_gmail_counted(&address, &password, &counter),
+                |event| {
+                    if let Some(line) = describe_event(&event, &mut said_idle) {
+                        println!("{line}");
+                    }
+                },
+            ) => Some(outcome),
+            _ = tokio::signal::ctrl_c() => None,
         }
     });
+    // Bytes counted into today's budget by this run (the last pass may be
+    // missing if Ctrl-C cut it short).
+    let used = pacing
+        .budget
+        .used()
+        .unwrap_or(0)
+        .saturating_sub(used_before);
+    println!("Counted from Gmail during this run: {} KB.", used / 1024);
+    if let Some(mut session) = holder {
+        runtime.block_on(logout(&mut session));
+    }
+    log::info!("watch: ended");
     match result {
-        Ok(between) => {
-            if between {
-                runtime.block_on(logout(&mut session));
-            }
-            log::info!("watch: stopped by the user");
+        None => {
             println!("Stopped.");
             Ok(())
         }
-        Err(message) => Err(format!(
-            "{message} Watching stopped. Start it again to continue."
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) => Err(format!(
+            "{error} Watching stopped. Start it again to continue."
         )),
+    }
+}
+
+/// What `watch` shows for one event, if anything. Quiet timed passes show
+/// nothing. Counts only.
+fn describe_event(event: &sync::WatchEvent, said_idle: &mut bool) -> Option<String> {
+    use sync::WatchEvent as E;
+    match event {
+        E::Idling => {
+            if *said_idle {
+                return None;
+            }
+            *said_idle = true;
+            Some("Waiting for changes from Gmail (IDLE)...".to_string())
+        }
+        E::Pass { why, summary } => {
+            let nothing = summary.saved == 0
+                && summary.updated == 0
+                && summary.marked_removed == 0
+                && summary.revived == 0
+                && summary.skipped == 0
+                && summary.not_returned == 0
+                && summary.full_check.is_none();
+            if nothing {
+                return None;
+            }
+            Some(format!("{} [{}]", describe_pass(summary), why_word(*why)))
+        }
+        E::ConnectionLost => {
+            *said_idle = false;
+            Some("Connection to Gmail lost. Reconnecting...".to_string())
+        }
+        E::Retrying { after } => Some(format!(
+            "Could not connect. Trying again in {} seconds.",
+            after.as_secs()
+        )),
+        E::Reconnected => {
+            *said_idle = false;
+            Some("Reconnected. Checking everything that may have changed...".to_string())
+        }
+    }
+}
+
+/// What woke a pass, for the line.
+fn why_word(why: sync::Why) -> &'static str {
+    match why {
+        sync::Why::Start => "start",
+        sync::Why::Reconnect => "after reconnect",
+        sync::Why::Push => "pushed by Gmail",
+        sync::Why::Expunge => "pushed by Gmail: mail left",
+        sync::Why::Timer => "timed check",
     }
 }
 
@@ -718,6 +786,8 @@ fn describe_pass(pass: &sync::PassSummary) -> String {
                 sync::FullReason::Start => "start",
                 sync::FullReason::CountsDiffer => "counts differ",
                 sync::FullReason::SixHours => "every 6 hours",
+                sync::FullReason::Reconnect => "after reconnect",
+                sync::FullReason::Expunge => "mail left All Mail",
             };
             line.push_str(&format!(". Full check ({why})"));
             if pass.removals_skipped {
