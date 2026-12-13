@@ -10,7 +10,7 @@ Final decisions at approval:
 
 ## What this piece does
 
-Log in with a Gmail app password, save mail on your computer, show a Gmail-like full-screen inbox, read emails, and change them (read, star, archive, trash, spam, labels). It works offline.
+Log in with a Gmail app password, save mail on your computer, show a Gmail-like full-screen inbox, read emails, and change them (read, star, archive, trash, spam, labels). It works offline, except the Trash view, which needs internet.
 
 Not in this piece: sending and replying, search, the focus view.
 
@@ -19,12 +19,12 @@ Not in this piece: sending and replying, search, the focus view.
 | Topic | Decision |
 |---|---|
 | Connection | IMAP with `async-imap`, app password |
-| Saved locally | All mail except spam and trash: headers and full text/HTML now, attachments and inline pictures when opened |
+| Saved locally | All mail except spam and trash: headers and full text/HTML now, attachments and inline pictures when opened. Trash is fetched only when its view is opened, and is not saved |
 | Storage | SQLite for everything, **encrypted** |
 | Secrets | System keyring; if there is none, a passphrase at each start |
 | Opened attachments | Kept encrypted in the database; temporary plain copy for viewing |
 | Server changes | Changes in the app show up on Gmail web and phone |
-| Actions | Read/unread, star, archive, trash, report spam, add/remove labels |
+| Actions | Read/unread, star, archive, trash, restore from Trash, report spam, add/remove labels |
 | Reading | Open a message: clean readable text and attachments, understandable by a non-technical person |
 | Hard-to-show mail | A key and button that open that email in Gmail in the browser |
 | Inbox | Conversations (one row per thread), looks like Gmail: category tabs, rows, left sidebar |
@@ -81,12 +81,12 @@ Versions checked on 2026-12-11; recheck when adding them.
 
 ## Design in brief
 
-- **One source folder.** Sync only the All Mail folder (found by its `\All` marker, since its name is translated). It already excludes spam and trash. "Inbox", "Starred", "Sent" and labels are read from each message's Gmail labels and flags.
+- **One source folder.** Sync only the All Mail folder (found by its `\All` marker, since its name is translated). It already excludes spam and trash. The Trash view is the exception: it reads the Trash folder when opened and saves nothing. "Inbox", "Starred", "Sent" and labels are read from each message's Gmail labels and flags.
 - **IDs.** A message is `(account, X-GM-MSGID)`, a conversation `(account, X-GM-THRID)`. IMAP UIDs are only a lookup, because they can be reset.
 - **Server state and your changes are kept apart.** Sync writes what Gmail says. Your actions go into a queue. The screen shows both combined, so a sync never overwrites a pending change.
 - **Conversation summary table.** One ready-made row per thread, updated on every write, so the list never has to compute anything over 20,000 emails.
 - **Three connections:** waiting for new mail (IDLE), background download, and your actions and attachments.
-- **Nothing waits for the network.** The screen is drawn from the database first.
+- **Nothing waits for the network.** The screen is drawn from the database first. The Trash view is the exception: it needs internet.
 - **Ready for later:** the queue can hold outgoing mail (durable writes, never dropped without telling you); full headers (`Message-ID`, `References`, `Reply-To`) are saved for replies; body text is saved as plain text for full-text search; sender, labels and headers are columns for focus rules.
 
 ## Steps
@@ -172,10 +172,10 @@ Each step ends with all earlier tests still passing. Commands are what you run y
 
 ### Step 10. Tabs and sidebar
 
-- **Files:** `src/ui/{sidebar,tabs}.rs`, `src/sync/categories.rs`.
-- **Change:** sidebar with Inbox, Starred, Sent, All Mail and your labels. Tabs Primary, Promotions, Social, Updates, Forums, filled with Gmail's own search (`category:...`), which returns IDs only. Empty tabs are hidden.
-- **Could break:** tabs differing from the web, especially if you turned them off there; non-English label names (decode IMAP's UTF-7).
-- **Check:** `cargo test categories labels`. Manual: compare tab contents with Gmail web on the test account.
+- **Files:** `src/ui/{sidebar,tabs}.rs`, `src/sync/categories.rs`, `src/store/{schema,threads}.rs`.
+- **Change:** sidebar with Inbox, Starred, Sent, All Mail and your labels. Tabs Primary, Promotions, Social, Updates, Forums, filled with Gmail's own search (`category:...`), which returns IDs only. Empty tabs are hidden. Choosing a label in the sidebar shows its conversations from saved mail, so it works offline. No creating, renaming or deleting labels.
+- **Could break:** tabs differing from the web, especially if you turned them off there; non-English label names (decode IMAP's UTF-7). Slow label lists: the conversation table records Inbox and starred but not other labels, so it likely needs a database upgrade. Lists are incomplete until the first download finishes.
+- **Check:** `cargo test categories labels`. Manual: compare tab contents with Gmail web on the test account. With the network off, open a label; later compare it with Gmail web.
 
 ### Step 11. Reading an email
 
@@ -204,6 +204,18 @@ Each step ends with all earlier tests still passing. Commands are what you run y
 - **Change:** report spam (move to Spam, remove locally); label picker to add or remove existing labels. Same queue and undo.
 - **Could break:** label names with spaces, quotes or non-English characters; a label deleted on the web while queued.
 - **Check:** `cargo test spam labels`. Manual: confirm on Gmail web.
+
+### Step 14b. Trash view
+
+- **Files:** `src/ui/trash.rs`, `src/imap/trash.rs`, `src/sync/actions.rs`, `src/store/queue.rs`, `tests/fake_imap/mod.rs`, `docs/gmail-notes.md`.
+- **Change:** a Trash entry in the sidebar. Opening it fetches the list from Gmail's Trash folder (found by `\Trash`, not by name); without internet it says so. Nothing from Trash is saved locally or synced. You can list, read and restore. Restore goes through the queue with undo, and sync brings the mail back. Downloads count towards the daily budget. Fetches use `BODY.PEEK`.
+  - Restored mail goes to the Inbox.
+  - Restore acts on all trashed messages in the conversation.
+  - The newest 50 conversations load, with "load more".
+  - Attachments in Trash are not opened in this step.
+  - If the connection drops after you press restore, it stays queued and sends later.
+- **Could break:** reading marking mail read; a conversation partly in Trash; mail purged or restored elsewhere while the view is open; restore repeated after a lost reply; labels not surviving trash and restore; a slow or large Trash freezing the screen.
+- **Check:** `cargo test trash`: offline message, nothing written to the mail tables, restore, undo, repeat, already gone. Manual: first check on the throwaway account how Trash and restore really behave, then make the fake match; confirm a restore on your phone.
 
 ### Step 15. Speed
 
