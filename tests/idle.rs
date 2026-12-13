@@ -306,6 +306,118 @@ async fn incremental_idle_pushed_new_mail_wakes_a_pass_at_once() {
     assert_eq!(state.lock().unwrap().non_peek_fetches, 0);
 }
 
+/// The 60 s timer and the 60 s renewal are far off, so only the line that
+/// arrived while the loop was busy can start the second pushed pass. The
+/// first pass of a run lists everything, so the mail arrives during a later,
+/// ordinary one.
+#[tokio::test]
+async fn incremental_idle_mail_pushed_during_a_check_starts_another() {
+    let mut e = baselined("during-check").await;
+    let (state, log) = (e.state.clone(), new_log());
+    let driver = {
+        let (state, log) = (state.clone(), log.clone());
+        async move {
+            idling(&state).await;
+            {
+                let mut st = state.lock().unwrap();
+                st.mail_during_check = 1;
+                st.push_flag_change(INBOX_2, &["\\Seen"]);
+            }
+            wait_log(&log, "a pass for the mail that arrived mid-check", |l| {
+                count_why(l, Why::Push) >= 2
+            })
+            .await;
+        }
+    };
+    assert!(
+        drive(&mut e, config(), &Net::default(), &log, driver)
+            .await
+            .is_none()
+    );
+    let events = log.lock().unwrap().clone();
+    let pushed: Vec<PassSummary> = passes(&events)
+        .into_iter()
+        .filter_map(|(why, pass)| (why == Why::Push).then_some(pass))
+        .collect();
+    assert_eq!((pushed[0].saved, pushed[1].saved), (0, 1));
+    assert_eq!(count_why(&events, Why::Timer), 0);
+}
+
+#[tokio::test]
+async fn incremental_idle_mail_pushed_while_idle_starts_starts_a_check() {
+    let mut e = baselined("idle-start").await;
+    let (state, log) = (e.state.clone(), new_log());
+    state.lock().unwrap().mail_at_idle_start = 1;
+    let driver = {
+        let log = log.clone();
+        async move {
+            wait_log(&log, "a pass for the mail that arrived at IDLE", |l| {
+                count_why(l, Why::Push) >= 1
+            })
+            .await;
+        }
+    };
+    assert!(
+        drive(&mut e, config(), &Net::default(), &log, driver)
+            .await
+            .is_none()
+    );
+    assert_eq!(first_pass(&log, Why::Push).saved, 1);
+    assert_eq!(count_why(&log.lock().unwrap(), Why::Timer), 0);
+}
+
+#[tokio::test]
+async fn incremental_idle_a_flag_change_pushed_during_a_check_starts_another() {
+    let mut e = baselined("flag-during-check").await;
+    let (state, log) = (e.state.clone(), new_log());
+    let driver = {
+        let (state, log) = (state.clone(), log.clone());
+        async move {
+            idling(&state).await;
+            {
+                let mut st = state.lock().unwrap();
+                st.flags_during_check = Some((INBOX_1, vec!["\\Flagged"]));
+                st.push_flag_change(INBOX_2, &["\\Seen"]);
+            }
+            wait_log(&log, "a pass for the flag changed mid-check", |l| {
+                count_why(l, Why::Push) >= 2
+            })
+            .await;
+        }
+    };
+    assert!(
+        drive(&mut e, config(), &Net::default(), &log, driver)
+            .await
+            .is_none()
+    );
+    assert_ne!(stored(&e, INBOX_1).flags & flag::FLAGGED, 0);
+}
+
+#[tokio::test]
+async fn incremental_idle_a_noisy_server_cannot_keep_the_loop_busy() {
+    let mut e = baselined("noisy").await;
+    let (state, log) = (e.state.clone(), new_log());
+    state.lock().unwrap().exists_on_every_check = true;
+    let driver = {
+        let log = log.clone();
+        async move {
+            wait_log(&log, "a few catch-up passes", |l| {
+                count_why(l, Why::Push) >= 3
+            })
+            .await;
+            // Long enough for many more, if nothing stopped them.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+    };
+    assert!(
+        drive(&mut e, config(), &Net::default(), &log, driver)
+            .await
+            .is_none()
+    );
+    let pushes = count_why(&log.lock().unwrap(), Why::Push);
+    assert!(pushes <= 4, "{pushes} passes");
+}
+
 #[tokio::test]
 async fn incremental_idle_a_pushed_flag_change_is_written() {
     let mut e = baselined("push-flag").await;

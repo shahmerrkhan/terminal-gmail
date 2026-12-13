@@ -10,6 +10,91 @@ use rusqlite::Connection;
 
 use super::StoreError;
 
+/// The preview as migration 6 made it: the start of the text as it is.
+macro_rules! raw_preview {
+    () => {
+        "substr(replace(replace(n.body_text, char(10), ' '), char(9), ' '), 1, 300)"
+    };
+}
+
+/// The preview since migration 7 (see `preview.rs`).
+macro_rules! clean_preview {
+    () => {
+        "tg_preview(n.body_text)"
+    };
+}
+
+/// The one definition of a conversation's summary row (migration 6). `$driver`
+/// is a sub-query that names the conversations to build: one row from the
+/// trigger's `NEW` or `OLD`, or every conversation for the backfill. Only
+/// messages not marked removed count. `$preview` is the only part that differs
+/// between migrations 6 and 7. Never change what an old migration builds.
+macro_rules! thread_rows {
+    ($driver:expr, $preview:ident) => {
+        concat!(
+            "INSERT INTO threads (account_id, gm_thrid, last_date, last_msgid, msg_count,
+                 unread_count, starred, in_inbox, subject, senders, preview, partial)
+             SELECT t.account_id, t.gm_thrid,
+                 max(coalesce(m.internal_date, 0)),
+                 (SELECT n.gm_msgid FROM messages n
+                   WHERE n.account_id = t.account_id AND n.gm_thrid = t.gm_thrid
+                     AND n.removed_at IS NULL
+                   ORDER BY n.internal_date DESC, n.gm_msgid DESC LIMIT 1),
+                 count(*),
+                 sum(CASE WHEN m.flags & 9 = 0 THEN 1 ELSE 0 END),
+                 max(CASE WHEN m.flags & 4 != 0 THEN 1 ELSE 0 END),
+                 max(CASE WHEN instr(char(10) || m.labels || char(10), char(10) || '\\\\Inbox' || char(10)) > 0
+                            OR instr(char(10) || m.labels || char(10), char(10) || '\\Inbox' || char(10)) > 0
+                          THEN 1 ELSE 0 END),
+                 coalesce((SELECT substr(n.subject, 1, 300) FROM messages n
+                   WHERE n.account_id = t.account_id AND n.gm_thrid = t.gm_thrid
+                     AND n.removed_at IS NULL
+                   ORDER BY n.internal_date, n.gm_msgid LIMIT 1), ''),
+                 coalesce((SELECT substr(group_concat(f, char(10)), 1, 600) FROM
+                    (SELECT n.from_addr AS f FROM messages n
+                      WHERE n.account_id = t.account_id AND n.gm_thrid = t.gm_thrid
+                        AND n.removed_at IS NULL AND n.from_addr != ''
+                      GROUP BY n.from_addr
+                      ORDER BY min(n.internal_date), min(n.gm_msgid) LIMIT 5)), ''),
+                 coalesce((SELECT ",
+            $preview!(),
+            "
+                   FROM messages n
+                   WHERE n.account_id = t.account_id AND n.gm_thrid = t.gm_thrid
+                     AND n.removed_at IS NULL
+                   ORDER BY n.internal_date DESC, n.gm_msgid DESC LIMIT 1), ''),
+                 max(CASE WHEN m.body_state != 1 THEN 1 ELSE 0 END)
+             FROM (", $driver, ") t
+             JOIN messages m ON m.account_id = t.account_id AND m.gm_thrid = t.gm_thrid
+                            AND m.removed_at IS NULL
+             GROUP BY t.account_id, t.gm_thrid;"
+        )
+    };
+}
+
+/// Drops a conversation's row and builds it again from its messages.
+macro_rules! rebuild_thread {
+    ($account:literal, $thread:literal, $preview:ident) => {
+        concat!(
+            "DELETE FROM threads WHERE account_id = ",
+            $account,
+            " AND gm_thrid = ",
+            $thread,
+            ";",
+            thread_rows!(
+                concat!(
+                    "SELECT ",
+                    $account,
+                    " AS account_id, ",
+                    $thread,
+                    " AS gm_thrid"
+                ),
+                $preview
+            )
+        )
+    };
+}
+
 const MIGRATIONS: &[&str] = &[
     // 1: accounts, messages, and the slot for the app password.
     "CREATE TABLE accounts (
@@ -99,6 +184,82 @@ const MIGRATIONS: &[&str] = &[
          last_full_check INTEGER NOT NULL DEFAULT 0,
          skipped         INTEGER NOT NULL DEFAULT 0
      );",
+    // 6: step 9, the conversation list. One ready-made row per conversation
+    // (`threads`), kept by triggers so no write path can forget it. The list
+    // reads only this table. Only messages not marked removed count; a
+    // conversation with none left has no row. Filled once from the stored
+    // messages. Text is capped so drawing a row is always cheap. Numbers and
+    // text of mail only inside the encrypted database, never in a log.
+    concat!(
+        "CREATE TABLE threads (
+             account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+             gm_thrid     INTEGER NOT NULL,
+             last_date    INTEGER NOT NULL,
+             last_msgid   INTEGER NOT NULL,
+             msg_count    INTEGER NOT NULL,
+             unread_count INTEGER NOT NULL,
+             starred      INTEGER NOT NULL,
+             in_inbox     INTEGER NOT NULL,
+             subject      TEXT NOT NULL,
+             senders      TEXT NOT NULL,
+             preview      TEXT NOT NULL,
+             partial      INTEGER NOT NULL,
+             PRIMARY KEY (account_id, gm_thrid)
+         ) WITHOUT ROWID;
+         CREATE INDEX threads_inbox_list
+             ON threads (account_id, in_inbox, last_date DESC, gm_thrid DESC);
+         -- A narrow copy of what a conversation's row needs, so rebuilding a
+         -- row never reads the big text columns of its messages (without it,
+         -- a conversation of 2,000 messages makes a download of it crawl).
+         CREATE INDEX messages_for_threads ON messages
+             (account_id, gm_thrid, removed_at, internal_date, gm_msgid, flags, labels,
+              from_addr, subject, body_state);",
+        thread_rows!(
+            "SELECT DISTINCT account_id, gm_thrid FROM messages",
+            raw_preview
+        ),
+        "CREATE TRIGGER threads_after_insert AFTER INSERT ON messages BEGIN ",
+        rebuild_thread!("NEW.account_id", "NEW.gm_thrid", raw_preview),
+        " END;
+         CREATE TRIGGER threads_after_update AFTER UPDATE OF gm_thrid, flags, labels, subject,
+             from_addr, internal_date, body_text, body_state, removed_at ON messages BEGIN ",
+        rebuild_thread!("NEW.account_id", "NEW.gm_thrid", raw_preview),
+        " END;
+         CREATE TRIGGER threads_after_move AFTER UPDATE OF gm_thrid ON messages
+             WHEN OLD.gm_thrid IS NOT NEW.gm_thrid BEGIN ",
+        rebuild_thread!("OLD.account_id", "OLD.gm_thrid", raw_preview),
+        " END;
+         CREATE TRIGGER threads_after_delete AFTER DELETE ON messages BEGIN ",
+        rebuild_thread!("OLD.account_id", "OLD.gm_thrid", raw_preview),
+        " END;"
+    ),
+    // 7: previews without HTML comments and with character references
+    // decoded. The triggers are made again with the new preview, and the
+    // previews already saved are redone from the stored text.
+    concat!(
+        "DROP TRIGGER threads_after_insert;
+         DROP TRIGGER threads_after_update;
+         DROP TRIGGER threads_after_move;
+         DROP TRIGGER threads_after_delete;
+         UPDATE threads SET preview = coalesce(
+             (SELECT tg_preview(n.body_text) FROM messages n
+               WHERE n.account_id = threads.account_id AND n.gm_msgid = threads.last_msgid),
+             '');
+         CREATE TRIGGER threads_after_insert AFTER INSERT ON messages BEGIN ",
+        rebuild_thread!("NEW.account_id", "NEW.gm_thrid", clean_preview),
+        " END;
+         CREATE TRIGGER threads_after_update AFTER UPDATE OF gm_thrid, flags, labels, subject,
+             from_addr, internal_date, body_text, body_state, removed_at ON messages BEGIN ",
+        rebuild_thread!("NEW.account_id", "NEW.gm_thrid", clean_preview),
+        " END;
+         CREATE TRIGGER threads_after_move AFTER UPDATE OF gm_thrid ON messages
+             WHEN OLD.gm_thrid IS NOT NEW.gm_thrid BEGIN ",
+        rebuild_thread!("OLD.account_id", "OLD.gm_thrid", clean_preview),
+        " END;
+         CREATE TRIGGER threads_after_delete AFTER DELETE ON messages BEGIN ",
+        rebuild_thread!("OLD.account_id", "OLD.gm_thrid", clean_preview),
+        " END;"
+    ),
 ];
 
 pub fn latest_version() -> u32 {
@@ -116,6 +277,8 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
 }
 
 fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
+    // The triggers call it, so it must be there before any write.
+    super::preview::register(conn)?;
     let found = current_version(conn)?;
     let known = migrations.len() as u32;
     if found > known {

@@ -8,6 +8,10 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
+# The library's queue of unasked-for server lines (already in the tree).
+async-channel = "2"
+# Signals, the foreground check and a hung-up terminal (already in the tree).
+libc = "0.2"
 async-imap = { path = "vendor/async-imap", default-features = false, features = ["runtime-tokio", "compress"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossterm = "0.29.0"
@@ -17,8 +21,11 @@ getrandom = "0.4.4"
 keyring = "4.2.0"
 log = { version = "0.4", features = ["std"] }
 mail-parser = { version = "0.11.9", default-features = false }
-rusqlite = { version = "0.40.2", features = ["bundled-sqlcipher-vendored-openssl"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+rusqlite = { version = "0.40.2", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time", "signal"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+unicode-segmentation = "1.14.0"
+unicode-width = "0.2.3"
 webpki-roots = "1.0.12"

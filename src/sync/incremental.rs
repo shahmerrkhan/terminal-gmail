@@ -43,7 +43,7 @@ use crate::store::messages::ServerRow;
 
 use super::initial::{
     Listed, Summary, SyncError, all_mail_name, classify, count, download_listed, examine_mailbox,
-    flags_of, labels_of,
+    flags_of, is_pushed_line, labels_of,
 };
 use super::pacing::Pacing;
 
@@ -123,6 +123,9 @@ pub struct PassSummary {
     pub removals_skipped: bool,
     /// The change number was written.
     pub number_saved: bool,
+    /// Gmail pushed a changed message while the pass was fetching. It may not
+    /// be in what the pass read, so another pass is due.
+    pub pushed_during: bool,
 }
 
 /// Runs one catch-up pass. `first_in_run` is true for the first pass after the
@@ -178,7 +181,8 @@ pub async fn run_pass_for<S: Secure>(
     //    below is the baseline.
     let mut late_saved = 0u32;
     if let Some(since) = state.highest_modseq {
-        let (rows, unreadable) = fetch_rows(session, "1:*", Some(since)).await?;
+        let (rows, unreadable) =
+            fetch_rows(session, "1:*", Some(since), &mut out.pushed_during).await?;
         pacing.record_traffic()?;
         if unreadable > 0 {
             log::warn!(
@@ -292,7 +296,7 @@ async fn full_check<S: Secure>(
         let (rows, unreadable) = if mailbox.exists == 0 {
             (Vec::new(), 0)
         } else {
-            fetch_rows(session, "1:*", None).await?
+            fetch_rows(session, "1:*", None, &mut out.pushed_during).await?
         };
         pacing.record_traffic()?;
         if count(rows.len()) + unreadable == mailbox.exists {
@@ -408,6 +412,7 @@ async fn download_new<S: Secure>(
     .await;
     pacing.record_traffic()?;
     result?;
+    out.pushed_during |= summary.pushed;
     out.saved += summary.saved;
     out.skipped += summary.skipped();
     out.not_returned += summary.not_returned;
@@ -421,6 +426,7 @@ async fn fetch_rows<S: Secure>(
     session: &mut Session<S>,
     set: &str,
     since: Option<u64>,
+    pushed: &mut bool,
 ) -> Result<(Vec<ServerRow>, u32), SyncError> {
     let query = match since {
         Some(n) => format!("{FIELDS} (CHANGEDSINCE {n})"),
@@ -437,6 +443,10 @@ async fn fetch_rows<S: Secure>(
             classify(&e);
             SyncError::Connection
         })?;
+        if is_pushed_line(&fetch) {
+            *pushed = true;
+            continue;
+        }
         match (fetch.uid, fetch.gmail_msg_id(), fetch.gmail_thr_id()) {
             (Some(uid), Some(&msgid), Some(&thrid)) => rows.push(ServerRow {
                 msgid,

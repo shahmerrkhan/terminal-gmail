@@ -8,6 +8,10 @@
 //! [`IdleConfig::timer`], so a change Gmail did not push, or a push that got
 //! lost, is found within that time.
 //!
+//! * A line can also arrive while no IDLE is waiting for it: during a pass or
+//!   while IDLE is starting. The library queues it (or, for a changed flag,
+//!   mixes it into the running fetch). Once IDLE is on, either one starts the
+//!   next pass at once.
 //! * An `EXPUNGE` (or `VANISHED`) in a burst makes the pass start with the full
 //!   ID check, so mail that left All Mail is marked at once.
 //! * IDLE is renewed before Gmail can drop it ([`IdleConfig::renew`]). A renewal
@@ -26,6 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_imap::Session;
 use async_imap::extensions::idle::IdleResponse;
+use async_imap::types::UnsolicitedResponse;
 use tokio::time::{sleep, timeout};
 
 use crate::diagnose_changes::{Shape, shape_of};
@@ -140,10 +145,51 @@ impl std::error::Error for WatchError {}
 enum Wake {
     /// Gmail pushed something; `true` if an EXPUNGE was among it.
     Pushed(bool),
+    /// The same, for a line that arrived before IDLE was waiting.
+    Missed(bool),
     /// The wait ran out (renewal or the timed pass).
     Deadline,
     /// The connection is gone, stalled or was asleep.
     Lost,
+}
+
+/// After this many passes in a row that were started by a missed line and
+/// found nothing, the next missed line is not acted on. Real changes always
+/// give a pass something; this only stops a server that sends a line with
+/// every answer from keeping the loop busy for ever.
+const MAX_EMPTY_CATCH_UPS: u32 = 3;
+
+/// Empties the library's queue of lines nobody was waiting for. `Some` if one
+/// of them was a change; `true` if an EXPUNGE was among them.
+fn take_missed(queue: &async_channel::Receiver<UnsolicitedResponse>) -> Option<bool> {
+    let mut missed = None;
+    while let Ok(line) = queue.try_recv() {
+        let gone = match line {
+            UnsolicitedResponse::Exists(_) => false,
+            UnsolicitedResponse::Expunge(_) => true,
+            UnsolicitedResponse::Other(data) => match shape_of(data.parsed()) {
+                Shape::Vanished => true,
+                Shape::Fetch(_) => false,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        missed = Some(missed.unwrap_or(false) || gone);
+    }
+    missed
+}
+
+/// The word for the log. States only.
+fn trigger_word(why: Why, missed: bool) -> &'static str {
+    match why {
+        Why::Start => "start",
+        Why::Reconnect => "reconnect",
+        Why::Push if missed => "push that arrived while busy",
+        Why::Expunge if missed => "expunge that arrived while busy",
+        Why::Push => "push",
+        Why::Expunge => "expunge",
+        Why::Timer => "timer",
+    }
 }
 
 /// Runs until an error that retrying cannot fix. `session` is the logged-in
@@ -167,6 +213,9 @@ where
     let mut why = Why::Start;
     // Connection losses in a row, with no good IDLE stretch between.
     let mut losses = 0u32;
+    // The pass about to run was started by a line that arrived while busy.
+    let mut catching_up = false;
+    let mut empty_catch_ups = 0u32;
     loop {
         if session.is_none() {
             if losses >= 2 {
@@ -178,8 +227,24 @@ where
             why = Why::Reconnect;
         }
         let live = session.as_mut().expect("session was just set");
+        log::info!("watch: check started by {}", trigger_word(why, catching_up));
+        // The pass reads everything, so older queued lines say nothing new.
+        let queue = live.unsolicited_responses.clone();
+        take_missed(&queue);
+        let pushed_during;
         match run_pass_for(live, store, account_id, pacing, why.kind()).await {
-            Ok(summary) => on_event(WatchEvent::Pass { why, summary }),
+            Ok(summary) => {
+                pushed_during = summary.pushed_during;
+                let empty = summary.changed_rows == 0
+                    && summary.new_found == 0
+                    && summary.marked_removed == 0;
+                empty_catch_ups = if catching_up && empty {
+                    empty_catch_ups + 1
+                } else {
+                    0
+                };
+                on_event(WatchEvent::Pass { why, summary });
+            }
             Err(SyncError::Connection) => {
                 *session = None;
                 losses += 1;
@@ -193,6 +258,9 @@ where
         // Idle until the next pass is due or Gmail pushes something.
         let next_pass = Instant::now() + config.timer;
         on_event(WatchEvent::Idling);
+        // Only the first IDLE after a pass looks for what the pass missed.
+        let mut pass_missed = pushed_during.then_some(false);
+        catching_up = false;
         loop {
             let left = next_pass.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -200,7 +268,15 @@ where
                 break;
             }
             let taken = session.take().expect("session is in place");
-            let (back, wake) = idle_once(taken, config, left.min(config.renew)).await;
+            let listen = empty_catch_ups < MAX_EMPTY_CATCH_UPS;
+            let (back, wake) = idle_once(
+                taken,
+                config,
+                left.min(config.renew),
+                pass_missed.take(),
+                listen,
+            )
+            .await;
             *session = back;
             match wake {
                 Wake::Lost => {
@@ -211,6 +287,12 @@ where
                 }
                 Wake::Pushed(expunge) => {
                     losses = 0;
+                    why = if expunge { Why::Expunge } else { Why::Push };
+                    break;
+                }
+                Wake::Missed(expunge) => {
+                    losses = 0;
+                    catching_up = true;
                     why = if expunge { Why::Expunge } else { Why::Push };
                     break;
                 }
@@ -275,7 +357,10 @@ async fn idle_once<S: Secure>(
     session: Session<S>,
     config: &IdleConfig,
     until: Duration,
+    pass_missed: Option<bool>,
+    listen: bool,
 ) -> (Option<Session<S>>, Wake) {
+    let queue = session.unsolicited_responses.clone();
     let mut handle = session.idle();
     match timeout(config.io_timeout, handle.init()).await {
         Ok(Ok(())) => {}
@@ -284,8 +369,16 @@ async fn idle_once<S: Secure>(
     let started = Instant::now();
     let wall_started = SystemTime::now();
     let deadline = started + until;
+    // Lines that arrived during the pass or while IDLE was starting.
+    let queued = take_missed(&queue);
+    let missed = match (pass_missed, queued) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(false) || b.unwrap_or(false)),
+    }
+    .filter(|_| listen);
     // `Some((first line at, quiet until, EXPUNGE seen))` once Gmail pushes.
-    let mut burst: Option<(Instant, Instant, bool)> = None;
+    let mut burst: Option<(Instant, Instant, bool)> =
+        missed.map(|gone| (started, started + config.debounce, gone));
     loop {
         let stop_at = match burst {
             Some((first, quiet, _)) => quiet.min(first + config.max_debounce),
@@ -323,6 +416,7 @@ async fn idle_once<S: Secure>(
         return (None, Wake::Lost);
     }
     let wake = match burst {
+        Some((_, _, expunge)) if missed.is_some() => Wake::Missed(expunge),
         Some((_, _, expunge)) => Wake::Pushed(expunge),
         None => Wake::Deadline,
     };
