@@ -127,6 +127,8 @@ pub struct Summary {
     pub not_returned: u32,
     /// Stored messages whose UID changed.
     pub uids_updated: u32,
+    /// Gmail pushed a changed message in the middle of a fetch.
+    pub pushed: bool,
 }
 
 impl Summary {
@@ -240,6 +242,21 @@ pub(crate) fn labels_of(fetch: &Fetch) -> String {
         .unwrap_or_default()
 }
 
+/// A `FETCH` line Gmail sent on its own about a changed message (UID, FLAGS
+/// and MODSEQ only, step 8-0). It arrives inside whatever fetch is running,
+/// so the reader of that fetch has to notice it. What was asked for always
+/// carries more than this.
+pub(crate) fn is_pushed_line(fetch: &Fetch) -> bool {
+    fetch.modseq.is_some()
+        && fetch.gmail_msg_id().is_none()
+        && fetch.gmail_thr_id().is_none()
+        && fetch.gmail_labels().is_none()
+        && fetch.internal_date().is_none()
+        && fetch.bodystructure().is_none()
+        && fetch.header().is_none()
+        && fetch.body().is_none()
+}
+
 impl Meta {
     fn from_fetch(fetch: &Fetch) -> Option<Self> {
         Some(Self {
@@ -266,6 +283,7 @@ fn uid_set(uids: &[u32]) -> String {
 async fn fetch_meta<S: Secure>(
     session: &mut Session<S>,
     uids: &[u32],
+    pushed: &mut bool,
 ) -> (Vec<Meta>, Option<Failure>) {
     let query = format!(
         "(UID X-GM-MSGID X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE BODYSTRUCTURE \
@@ -280,6 +298,7 @@ async fn fetch_meta<S: Secure>(
     let mut stream = pin!(stream);
     while let Some(item) = stream.next().await {
         match item {
+            Ok(fetch) if is_pushed_line(&fetch) => *pushed = true,
             Ok(fetch) => rows.extend(Meta::from_fetch(&fetch)),
             Err(error) => return (rows, Some(classify(&error))),
         }
@@ -292,6 +311,7 @@ async fn fetch_sections<S: Secure>(
     session: &mut Session<S>,
     uid: u32,
     sections: &[&str],
+    pushed: &mut bool,
 ) -> Result<Vec<Option<Vec<u8>>>, Failure> {
     let query = format!(
         "({})",
@@ -309,12 +329,15 @@ async fn fetch_sections<S: Secure>(
     let mut found: Vec<Option<Vec<u8>>> = vec![None; sections.len()];
     while let Some(item) = stream.next().await {
         let fetch = item.map_err(|e| classify(&e))?;
+        let mut answered = false;
         for (slot, section) in found.iter_mut().zip(sections) {
             let path: Vec<u32> = section.split('.').filter_map(|n| n.parse().ok()).collect();
             if let Some(data) = fetch.section(&SectionPath::Part(path, None)) {
                 *slot = Some(data.to_vec());
+                answered = true;
             }
         }
+        *pushed |= !answered && is_pushed_line(&fetch);
     }
     Ok(found)
 }
@@ -366,7 +389,9 @@ impl Listed {
 
 /// Every message of the selected folder: UID, message ID, thread ID. Returns
 /// how many rows had to be left out because an ID was missing.
-pub(crate) async fn list_ids<S: Secure>(session: &mut Session<S>) -> Result<(Vec<Listed>, u32), SyncError> {
+pub(crate) async fn list_ids<S: Secure>(
+    session: &mut Session<S>,
+) -> Result<(Vec<Listed>, u32), SyncError> {
     let stream = session
         .uid_fetch("1:*", "(X-GM-MSGID X-GM-THRID)")
         .await
@@ -617,7 +642,7 @@ async fn run_batch<S: Secure>(
 ) -> Result<BatchOutcome, SyncError> {
     // 1. Metadata for the whole batch. The count is checked: a stream can end
     //    early without an error.
-    let (mut metas, failure) = fetch_meta(session, uids).await;
+    let (mut metas, failure) = fetch_meta(session, uids, &mut summary.pushed).await;
     if failure == Some(Failure::Fatal) {
         return Err(SyncError::Connection);
     }
@@ -635,7 +660,7 @@ async fn run_batch<S: Secure>(
     //    not serve cannot stop the rest.
     let (mut broken, mut not_returned) = (0u32, 0u32);
     for uid in missing {
-        let (rows, failure) = fetch_meta(session, &[uid]).await;
+        let (rows, failure) = fetch_meta(session, &[uid], &mut summary.pushed).await;
         match (rows.is_empty(), failure) {
             (_, Some(Failure::Fatal)) => return Err(SyncError::Connection),
             (false, _) => metas.extend(rows),
@@ -681,7 +706,7 @@ async fn run_batch<S: Secure>(
         let mut partly = meta.headers.is_none() || meta.plan.is_none() || plan.left_out_too_big;
         if !plan.wanted.is_empty() {
             let sections: Vec<&str> = plan.wanted.iter().map(|p| p.section.as_str()).collect();
-            match fetch_sections(session, meta.uid, &sections).await {
+            match fetch_sections(session, meta.uid, &sections, &mut summary.pushed).await {
                 Ok(parts) => {
                     for (part, raw) in plan.wanted.iter().zip(parts) {
                         let Some(raw) = raw else {

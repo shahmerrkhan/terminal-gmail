@@ -224,6 +224,7 @@ fn copy_verified(legacy: &dyn KeyStore, current: &dyn KeyStore, old: &str) -> Mo
 }
 
 /// The database key, ready to hand to SQLCipher. Never printed.
+#[derive(Clone)]
 pub struct DbKey(String);
 
 impl DbKey {
@@ -312,13 +313,27 @@ fn to_hex(bytes: &[u8]) -> String {
 
 /// The real system keyring.
 pub struct SystemKeyring {
+    service: &'static str,
     user: String,
 }
+
+/// Where the speed test keeps its own throwaway key: another service name, so
+/// it can never read, replace or delete the key of the real database.
+const BENCH_SERVICE: &str = "terminal-gmail-bench";
 
 impl SystemKeyring {
     pub fn database_key() -> Self {
         Self {
+            service: SERVICE,
             user: DB_KEY_USER.to_string(),
+        }
+    }
+
+    /// The throwaway key of the speed test (`bench`). Never the real one.
+    pub fn bench_database_key() -> Self {
+        Self {
+            service: BENCH_SERVICE,
+            user: "bench-database-key".to_string(),
         }
     }
 
@@ -327,6 +342,7 @@ impl SystemKeyring {
     /// encrypted database.
     pub fn app_password(account: &AccountKey) -> Self {
         Self {
+            service: SERVICE,
             user: account.keyring_user(),
         }
     }
@@ -335,12 +351,13 @@ impl SystemKeyring {
     /// its password to the account's own slot.
     pub fn legacy_app_password() -> Self {
         Self {
+            service: SERVICE,
             user: APP_PASSWORD_USER.to_string(),
         }
     }
 
     fn entry(&self) -> Result<keyring::Entry, SecretsError> {
-        keyring::Entry::new(SERVICE, &self.user).map_err(map_error)
+        keyring::Entry::new(self.service, &self.user).map_err(map_error)
     }
 }
 

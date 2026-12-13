@@ -1165,14 +1165,26 @@ mod apply_tests {
 
         let sync = WriterLock::acquire(&dir, Who::Sync).unwrap();
         let refused = WriterLock::acquire(&dir, Who::Import).unwrap_err();
-        assert_eq!(refused, LockError::Busy(Who::Import));
-        assert!(refused.to_string().contains("download is running"));
+        assert!(matches!(
+            refused,
+            LockError::Busy {
+                asker: Who::Import,
+                ..
+            }
+        ));
+        assert!(refused.to_string().contains("window (process "));
         drop(sync);
 
         let import = WriterLock::acquire(&dir, Who::Import).unwrap();
         let refused = WriterLock::acquire(&dir, Who::Sync).unwrap_err();
-        assert_eq!(refused, LockError::Busy(Who::Sync));
-        assert!(refused.to_string().contains("import is running"));
+        assert!(matches!(
+            refused,
+            LockError::Busy {
+                asker: Who::Sync,
+                ..
+            }
+        ));
+        assert!(refused.to_string().contains("A Takeout import (process "));
         drop(import);
 
         // Freed when dropped: a dead run never blocks the next one.

@@ -6,14 +6,16 @@
 
 pub mod budget;
 pub mod messages;
+pub mod preview;
 pub mod schema;
+pub mod threads;
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
 use crate::secrets::{AccountKey, DbKey};
 
@@ -26,6 +28,9 @@ pub enum StoreError {
         found: u32,
         known: u32,
     },
+    /// A read-only connection was asked for before the writer upgraded the
+    /// database.
+    NeedsUpgrade,
     /// A Gmail ID is too big for the database's signed 64-bit column. Nothing
     /// is stored for it.
     IdTooBig,
@@ -41,6 +46,7 @@ impl fmt::Display for StoreError {
                 f,
                 "the database is version {found} but this app only knows up to {known}"
             ),
+            Self::NeedsUpgrade => f.write_str("the database has not been upgraded yet"),
             Self::IdTooBig => f.write_str("a Gmail ID is too big for the database"),
             Self::Io(error) => write!(f, "database file error: {error}"),
             Self::Sqlite(error) => write!(f, "database error: {error}"),
@@ -84,6 +90,37 @@ impl Store {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
         schema::migrate(&mut conn)?;
+        Ok(Self { conn })
+    }
+
+    /// A second, read-only connection for the screen. It never makes the
+    /// file and never upgrades it, so it cannot race the writer: the writer
+    /// (`open`) must have run first. An older layout is refused.
+    pub fn open_reader(path: &Path, key: &DbKey) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(&format!("PRAGMA key = {};", key.pragma_literal()))?;
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .map_err(|error| match error {
+                rusqlite::Error::SqliteFailure(e, _) if e.code == ErrorCode::NotADatabase => {
+                    StoreError::WrongKey
+                }
+                other => StoreError::Sqlite(other),
+            })?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        let found = schema::current_version(&conn)?;
+        if found != schema::latest_version() {
+            return Err(if found > schema::latest_version() {
+                StoreError::NewerSchema {
+                    found,
+                    known: schema::latest_version(),
+                }
+            } else {
+                StoreError::NeedsUpgrade
+            });
+        }
         Ok(Self { conn })
     }
 

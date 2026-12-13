@@ -6,48 +6,121 @@
 //! program ends, also after a crash or Ctrl-C, so a dead program never blocks
 //! the next one. The saved `sync_progress.complete` flag is not used for this:
 //! Ctrl-C leaves it at 0.
+//!
+//! A program that is only suspended (not ended) still holds its lock, so the
+//! holder writes its process number and kind into the file, and the next one
+//! can say who it is and how to end it.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 /// The name of the lock file inside the data folder.
 pub const LOCK_FILE: &str = "writer.lock";
 
-/// Who is asking for the lock. Only used to say the right thing when it is
-/// taken.
+/// Who takes the lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
+    /// The app itself: the screen or the first download.
     Sync,
+    /// `terminal-gmail watch`.
+    Watch,
     Import,
+}
+
+impl Who {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Sync => "app",
+            Self::Watch => "watch",
+            Self::Import => "import",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sync => "Another terminal-gmail window",
+            Self::Watch => "`terminal-gmail watch`",
+            Self::Import => "A Takeout import",
+        }
+    }
+}
+
+/// The program that has the lock, as far as it can be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holder {
+    pub pid: u32,
+    pub who: Who,
+    /// Stopped by job control: it will not finish by itself.
+    pub suspended: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockError {
-    /// Another run holds the lock.
-    Busy(Who),
+    /// Another run holds the lock. `asker` is the one that was refused.
+    Busy { asker: Who, holder: Option<Holder> },
     /// The lock file could not be made or locked.
     Io(io::ErrorKind),
 }
 
 impl std::fmt::Display for LockError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Busy(Who::Import) => write!(
+        let (asker, holder) = match self {
+            Self::Busy { asker, holder } => (*asker, *holder),
+            Self::Io(kind) => return write!(f, "Could not take the lock file: {kind}."),
+        };
+        match holder {
+            Some(h) if h.suspended => write!(
                 f,
-                "A download is running (this or another window). Stop it or wait for it to \
-                 finish, then run the import again."
+                "{} (process {}) is suspended and still holds the mailbox. End it with: \
+                 kill {pid}; kill -CONT {pid}",
+                h.who.name(),
+                h.pid,
+                pid = h.pid
             ),
-            Self::Busy(Who::Sync) => write!(
-                f,
-                "A Takeout import is running. Wait for it to finish, then start again."
-            ),
-            Self::Io(kind) => write!(f, "Could not take the lock file: {kind}."),
+            _ => {
+                match holder {
+                    Some(h) => write!(f, "{} (process {})", h.who.name(), h.pid)?,
+                    None => f.write_str("Another terminal-gmail run")?,
+                }
+                f.write_str(" is using the mailbox. ")?;
+                f.write_str(if asker == Who::Import {
+                    "Stop it or wait for it to finish, then run the import again."
+                } else {
+                    "Wait for it to finish or close it."
+                })
+            }
         }
     }
 }
 
 impl std::error::Error for LockError {}
+
+/// Is the process stopped (state `T`)? Unknown counts as no.
+fn is_suspended(stat: &str) -> bool {
+    // "pid (name) state ..."; the name may hold anything, so look after the
+    // last bracket.
+    stat.rsplit_once(") ")
+        .is_some_and(|(_, rest)| rest.starts_with(['T', 't']))
+}
+
+/// Reads what the holder wrote. `None` if it wrote nothing usable or that
+/// process is gone.
+fn read_holder(file: &mut File) -> Option<Holder> {
+    let mut text = String::new();
+    file.take(64).read_to_string(&mut text).ok()?;
+    let (pid, word) = text.trim().split_once(' ')?;
+    let pid: u32 = pid.parse().ok().filter(|p| *p > 1)?;
+    let who = [Who::Sync, Who::Watch, Who::Import]
+        .into_iter()
+        .find(|w| w.word() == word)?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(Holder {
+        pid,
+        who,
+        suspended: is_suspended(&stat),
+    })
+}
 
 /// Held while this program writes mail. Dropping it frees the lock.
 #[derive(Debug)]
@@ -66,13 +139,89 @@ impl WriterLock {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options
+        let mut file = options
             .open(dir.join(LOCK_FILE))
             .map_err(|e| LockError::Io(e.kind()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => Err(LockError::Busy(who)),
+            Ok(()) => {
+                // Only to name the holder; the lock works without it.
+                let note = format!("{} {}\n", std::process::id(), who.word());
+                if file
+                    .set_len(0)
+                    .and_then(|()| file.write_all(note.as_bytes()))
+                    .is_err()
+                {
+                    log::warn!("lock: could not note the holder");
+                }
+                Ok(Self { _file: file })
+            }
+            Err(TryLockError::WouldBlock) => Err(LockError::Busy {
+                asker: who,
+                holder: read_holder(&mut file),
+            }),
             Err(TryLockError::Error(e)) => Err(LockError::Io(e.kind())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn busy(asker: Who, who: Who, suspended: bool) -> String {
+        LockError::Busy {
+            asker,
+            holder: Some(Holder {
+                pid: 4321,
+                who,
+                suspended,
+            }),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn lock_message_names_the_holder_not_the_asker() {
+        let text = busy(Who::Sync, Who::Watch, false);
+        assert!(
+            text.starts_with("`terminal-gmail watch` (process 4321)"),
+            "{text}"
+        );
+        assert!(!text.contains("Takeout"), "{text}");
+        let text = busy(Who::Watch, Who::Import, false);
+        assert!(
+            text.starts_with("A Takeout import (process 4321)"),
+            "{text}"
+        );
+        let text = busy(Who::Watch, Who::Sync, true);
+        assert!(text.contains("suspended"), "{text}");
+        assert!(text.contains("kill 4321; kill -CONT 4321"), "{text}");
+    }
+
+    #[test]
+    fn lock_busy_reads_who_holds_it() {
+        let dir = std::env::temp_dir().join(format!("tg-lock-{}", std::process::id()));
+        let held = WriterLock::acquire(&dir, Who::Import).unwrap();
+        let refused = WriterLock::acquire(&dir, Who::Sync).unwrap_err();
+        assert_eq!(
+            refused,
+            LockError::Busy {
+                asker: Who::Sync,
+                holder: Some(Holder {
+                    pid: std::process::id(),
+                    who: Who::Import,
+                    suspended: false
+                })
+            }
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_process_state_is_read_after_the_name() {
+        assert!(is_suspended("12 (a) b) T 1 12"));
+        assert!(!is_suspended("12 (T) T) S 1 12"));
+        assert!(!is_suspended(""));
     }
 }

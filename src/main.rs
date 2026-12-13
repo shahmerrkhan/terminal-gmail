@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use terminal_gmail::imap::connect::{
     ByteCounter, GmailSession, GmailStream, Secure, connect_gmail, connect_gmail_counted, logout,
 };
 use terminal_gmail::import;
-use terminal_gmail::lock::{Who, WriterLock};
+use terminal_gmail::lock::{LockError, Who, WriterLock};
 use terminal_gmail::secrets::{
     self, AccountKey, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring,
 };
@@ -19,8 +19,9 @@ use terminal_gmail::store::Store;
 use terminal_gmail::sync::budget::{
     Budget, Limits, Status, SystemClock, WaitReason, format_clock, format_wait,
 };
+use terminal_gmail::sync::runner::{Control, SyncStatus};
 use terminal_gmail::sync::{self, Pacing, Progress, Reconnect, Wait};
-use terminal_gmail::{logging, ui::setup};
+use terminal_gmail::{logging, ui, ui::setup};
 
 /// Where the app keeps its files. The variable is for manual tests, so they
 /// can use a throwaway folder.
@@ -33,6 +34,7 @@ Usage: terminal-gmail [OPTION]
        terminal-gmail diagnose [--write | --changes [SECONDS]]
        terminal-gmail import <mbox file> [--apply]
        terminal-gmail watch [SECONDS]
+       terminal-gmail bench generate|startup|inbox|all [N]
 
 Commands:
   diagnose           Check what Gmail supports. Prints no mail content.
@@ -55,11 +57,16 @@ Commands:
                      the first download finished. Press Ctrl-C to stop. Prints counts
                      only.
 
+  bench              Speed test with a made-up mailbox in a temporary folder, deleted at
+                     the end. Uses its own throwaway key, never yours. Use a release
+                     build. See `terminal-gmail bench` for the parts.
+
 Options:
   -V, --version  Print the version
   -h, --help     Print this help";
 
 fn main() -> ExitCode {
+    started_at();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args
         .iter()
@@ -74,7 +81,14 @@ fn main() -> ExitCode {
         ["diagnose", "--changes", seconds] => match seconds.parse::<u64>() {
             Ok(n) if (30..=600).contains(&n) => run(Command::DiagnoseChanges { seconds: Some(n) }),
             _ => {
-                eprintln!("SECONDS must be a number from 30 to 600.");
+                say_error("SECONDS must be a number from 30 to 600.");
+                ExitCode::FAILURE
+            }
+        },
+        ["bench", rest @ ..] => match terminal_gmail::bench::run(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                say_error(&message);
                 ExitCode::FAILURE
             }
         },
@@ -82,7 +96,7 @@ fn main() -> ExitCode {
         ["watch", seconds] => match seconds.parse::<u64>() {
             Ok(n) if (10..=600).contains(&n) => run(Command::Watch { seconds: Some(n) }),
             _ => {
-                eprintln!("SECONDS must be a number from 10 to 600.");
+                say_error("SECONDS must be a number from 10 to 600.");
                 ExitCode::FAILURE
             }
         },
@@ -103,7 +117,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("Unknown option.\n\n{HELP}");
+            say_error(&format!("Unknown option.\n\n{HELP}"));
             ExitCode::from(2)
         }
     }
@@ -130,14 +144,19 @@ enum Command {
     Watch { seconds: Option<u64> },
 }
 
+/// Prints an error. `eprintln!` would panic if the terminal is gone.
+fn say_error(message: &str) {
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
 fn run(command: Command) -> ExitCode {
     let Some(dir) = data_dir() else {
-        eprintln!("No home folder found.");
+        say_error("No home folder found.");
         return ExitCode::FAILURE;
     };
     // A broken log must not stop the app from starting.
     if let Err(error) = logging::init(&dir) {
-        eprintln!("Warning: no log file: {error}");
+        say_error(&format!("Warning: no log file: {error}"));
     }
     log::info!("started, version {}", env!("CARGO_PKG_VERSION"));
     let result = match command {
@@ -150,7 +169,7 @@ fn run(command: Command) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("{message}");
+            say_error(&message);
             ExitCode::FAILURE
         }
     }
@@ -169,6 +188,14 @@ struct SavedLogin {
 type Account = (Store, KeyMode, Option<SavedLogin>);
 
 fn open_account(dir: &Path) -> Result<Account, String> {
+    open_account_with_key(dir).map(|(store, mode, saved, _key)| (store, mode, saved))
+}
+
+/// Like `open_account`, and also gives the database key (the screen opens a
+/// second connection and the sync thread a third).
+fn open_account_with_key(
+    dir: &Path,
+) -> Result<(Store, KeyMode, Option<SavedLogin>, DbKey), String> {
     let db_path = dir.join("mail.db");
     let (key, mode) = open_key(!db_path.exists())?;
     let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
@@ -182,7 +209,7 @@ fn open_account(dir: &Path) -> Result<Account, String> {
             })
         }
     };
-    Ok((store, mode, saved))
+    Ok((store, mode, saved, key))
 }
 
 fn new_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -200,9 +227,50 @@ fn start(dir: &Path) -> Result<(), String> {
         println!("{}", limits.notice());
         log::info!("{}", limits.notice());
     }
-    let (store, mode, saved) = open_account(dir)?;
+    // In the background the screen could not use the terminal: the program
+    // would be stopped, or fight the shell for it. Say so before the lock.
+    if std::io::stdin().is_terminal() && !ui::in_foreground() {
+        return Err("terminal-gmail must run in the foreground (without `&`).".into());
+    }
+    let (store, mode, saved, key) = open_account_with_key(dir)?;
+    // The screen needs a real terminal. Without one (a pipe, a script) the
+    // app keeps its old text behaviour.
+    let screen = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
     // One writer at a time: a Takeout import must not run while this does.
-    let _writer = WriterLock::acquire(dir, Who::Sync).map_err(|e| e.to_string())?;
+    // With a screen, a busy lock only means waiting before syncing.
+    let writer = match WriterLock::acquire(dir, Who::Sync) {
+        Ok(lock) => Some(lock),
+        Err(LockError::Busy { .. }) if screen && saved.is_some() => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    // A saved login with a second password to try needs the plain-text login
+    // once (it repairs the slot); everything else with a saved login opens
+    // the screen at once, with or without a network.
+    let go_straight = screen && saved.as_ref().is_some_and(|login| login.fallback.is_none());
+    let (address, password) = if go_straight {
+        let login = saved.expect("checked above");
+        (login.address, login.password)
+    } else {
+        match text_login(dir, &store, mode, saved, limits.clone(), screen)? {
+            Some(login) => login,
+            None => return Ok(()),
+        }
+    };
+    open_screen(dir, store, key, address, password, limits, writer)
+}
+
+/// The first-run questions and the login check, in plain text. With
+/// `to_screen` it ends after a good login and gives the login back; without,
+/// it downloads right here, as before, and gives `None`.
+fn text_login(
+    dir: &Path,
+    store: &Store,
+    mode: KeyMode,
+    saved: Option<SavedLogin>,
+    limits: Limits,
+    to_screen: bool,
+) -> Result<Option<(String, AppPassword)>, String> {
+    let _ = dir;
     let runtime = new_runtime()?;
 
     let mut next = saved;
@@ -225,7 +293,7 @@ fn start(dir: &Path) -> Result<(), String> {
                 Ok(mut session) => {
                     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
                     if from_setup {
-                        save_password(mode, &store, &address, &password)?;
+                        save_password(mode, store, &address, &password)?;
                         println!("Logged in. Your app password is saved.");
                     } else {
                         println!("Logged in.");
@@ -233,19 +301,24 @@ fn start(dir: &Path) -> Result<(), String> {
                             repair_password_slot(mode, &address);
                         }
                     }
+                    if to_screen {
+                        runtime.block_on(logout(&mut session));
+                        return Ok(Some((address, password)));
+                    }
                     let login = Login {
                         address: &address,
                         password: &password,
                     };
-                    return download_after_login(
+                    download_after_login(
                         &runtime,
-                        &store,
+                        store,
                         account_id,
                         &mut session,
                         &counter,
                         limits,
                         login,
-                    );
+                    )?;
+                    return Ok(None);
                 }
                 Err(error) => {
                     // The account's own slot and the old shared slot held
@@ -269,6 +342,79 @@ fn start(dir: &Path) -> Result<(), String> {
             println!("Enter your details again.");
         }
     }
+}
+
+/// The inbox screen, with sync on its own thread.
+fn open_screen(
+    dir: &Path,
+    store: Store,
+    key: DbKey,
+    address: String,
+    password: AppPassword,
+    limits: Limits,
+    writer: Option<WriterLock>,
+) -> Result<(), String> {
+    let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
+    let downloaded = store
+        .sync_progress(account_id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|p| p.complete);
+    let db_path = dir.join("mail.db");
+    // The writer connection has done its work (the upgrade); the screen
+    // reads through its own, the sync thread writes through its own.
+    drop(store);
+    let reader = Store::open_reader(&db_path, &key).map_err(|e| e.to_string())?;
+
+    let control = Control::new();
+    let (to_screen, from_threads) = ui::channel();
+    let (sync_tx, sync_rx) = std::sync::mpsc::channel();
+    let thread_error = |e: std::io::Error| format!("Could not start: {e}");
+    ui::spawn_forwarder(sync_rx, to_screen.clone()).map_err(thread_error)?;
+    ui::spawn_input(to_screen.clone()).map_err(thread_error)?;
+    ui::spawn_signals(control.clone(), to_screen).map_err(thread_error)?;
+
+    let handle = sync::runner::spawn(
+        sync::runner::Spawn {
+            db_path,
+            key,
+            address: address.clone(),
+            password,
+            account_id,
+            limits,
+            interval: std::time::Duration::from_secs(WATCH_INTERVAL_SECS),
+            dir: dir.to_path_buf(),
+            lock: writer,
+        },
+        control.clone(),
+        sync_tx,
+    )
+    .map_err(thread_error)?;
+    let result = ui::run(
+        ui::ScreenArgs {
+            reader,
+            account_id,
+            address,
+            downloaded,
+            control: control.clone(),
+            status: SyncStatus::Starting,
+            started: started_at(),
+        },
+        &from_threads,
+    );
+    // Give the sync thread a moment to log out; never wait for a stalled one.
+    control.quit();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !handle.is_finished() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    result
+}
+
+/// When the program started (set first thing in `main`).
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn started_at() -> std::time::Instant {
+    *STARTED.get_or_init(std::time::Instant::now)
 }
 
 /// The login to use again if the connection dies during a long wait.
@@ -629,7 +775,7 @@ fn run_watch(dir: &Path, seconds: Option<u64>) -> Result<(), String> {
     }
     let (store, _mode, saved) = open_account(dir)?;
     // One writer at a time: not while a download or an import runs.
-    let _writer = WriterLock::acquire(dir, Who::Sync).map_err(|e| e.to_string())?;
+    let _writer = WriterLock::acquire(dir, Who::Watch).map_err(|e| e.to_string())?;
     let Some(SavedLogin {
         address, password, ..
     }) = saved
