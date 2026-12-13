@@ -176,3 +176,21 @@ Not tested on real Gmail yet (to do later):
 - The Ctrl-C summary line (bytes counted during the run).
 - `diagnose` unread count after the run.
 - The 9-minute IDLE renewal.
+
+## Step 9 real run (inbox screen, throwaway Gmail)
+
+Counts and wording only. No addresses, no real IDs, no subjects, no mail content.
+
+Passed on real Gmail:
+- Previews showed no raw HTML entities or comments.
+- 4 mails sent seconds apart all appeared. The logged checks were `start` and the 30 s `timer` only; no push-triggered check was seen.
+- With Wi-Fi off the screen showed `Offline`, `r` retried, and with Wi-Fi on it ended `Up to date`.
+- A second window named the first process and started syncing once the first quit.
+- `kill -TSTP` quit cleanly.
+- After `kill -STOP`, `watch 30` reported the suspended holder and gave the two `kill` commands.
+- Closing the terminal window left no process.
+
+Not tested on real Gmail:
+- Hostile and Urdu subjects.
+- Resize.
+- Ctrl-C from the inbox screen.
