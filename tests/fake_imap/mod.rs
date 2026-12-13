@@ -334,6 +334,16 @@ pub struct GmailState {
     /// Lines waiting to be written to a connection that is in IDLE (step 8b).
     /// Dropped when any other command arrives.
     pub pushes: Vec<String>,
+    /// Mail that arrives while the next `CHANGEDSINCE` fetch is answered: the
+    /// answer does not hold it, and `EXISTS` is sent inside the answer.
+    pub mail_during_check: u32,
+    /// A flag change in the same window, sent as a `FETCH` line.
+    pub flags_during_check: Option<(u64, Vec<&'static str>)>,
+    /// Mail that arrives as `IDLE` starts: `EXISTS` is sent before the
+    /// continuation line.
+    pub mail_at_idle_start: u32,
+    /// Sends an `EXISTS` with every `CHANGEDSINCE` answer (a noisy server).
+    pub exists_on_every_check: bool,
     /// Connections in IDLE right now.
     pub idling: u32,
     /// Connections served so far, the first one included.
@@ -366,6 +376,25 @@ impl GmailState {
     /// the step 8b real run.
     pub fn push_line(&mut self, line: &str) {
         self.pushes.push(format!("{line}\r\n"));
+    }
+
+    /// What happens while a `CHANGEDSINCE` answer is on its way: the lines go
+    /// in front of the tagged end of the answer.
+    fn add_lines_during_check(&mut self, reply: &mut String) {
+        let mut lines = String::new();
+        let arriving = std::mem::take(&mut self.mail_during_check);
+        if arriving > 0 {
+            self.arrive(arriving);
+        }
+        if arriving > 0 || self.exists_on_every_check {
+            lines.push_str(&format!("* {} EXISTS\r\n", self.all_mail_count()));
+        }
+        if let Some((msg_id, flags)) = self.flags_during_check.take() {
+            self.push_flag_change(msg_id, &flags);
+            lines.push_str(&self.pushes.pop().expect("just pushed"));
+        }
+        let end = reply.trim_end().rfind("\r\n").map_or(0, |at| at + 2);
+        reply.insert_str(end, &lines);
     }
 
     /// Mail arrives and Gmail pushes the new size.
@@ -597,6 +626,10 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
         bump_after_changedsince: 0,
         never_returned: None,
         pushes: Vec::new(),
+        mail_during_check: 0,
+        flags_during_check: None,
+        mail_at_idle_start: 0,
+        exists_on_every_check: false,
         idling: 0,
         connections: 0,
         epoch: 0,
@@ -722,14 +755,22 @@ async fn serve_loop(
         let rest = parts.next().unwrap_or("").to_string();
         let upper = rest.to_ascii_uppercase();
         if upper == "IDLE" {
-            {
+            let early = {
                 let mut st = state.lock().unwrap();
                 st.commands.push(rest.clone());
                 st.idling += 1;
-                st.bytes_written += "+ idling\r\n".len() as u64;
-            }
+                let mut early = String::new();
+                let arriving = std::mem::take(&mut st.mail_at_idle_start);
+                if arriving > 0 {
+                    st.arrive(arriving);
+                    early = format!("* {} EXISTS\r\n", st.all_mail_count());
+                }
+                early.push_str("+ idling\r\n");
+                st.bytes_written += early.len() as u64;
+                early
+            };
             conn.idle_tag = Some(tag);
-            write.write_all(b"+ idling\r\n").await.ok()?;
+            write.write_all(early.as_bytes()).await.ok()?;
             continue;
         }
         let reply = {
@@ -758,7 +799,10 @@ async fn serve_loop(
             if is_meta {
                 st.meta_fetches += 1;
             }
-            let reply = gmail_reply(&tag, &rest, &upper, options, &mut st, conn);
+            let mut reply = gmail_reply(&tag, &rest, &upper, options, &mut st, conn);
+            if upper.contains("CHANGEDSINCE") {
+                st.add_lines_during_check(&mut reply);
+            }
             st.bytes_written += reply.len() as u64;
             reply
         };
