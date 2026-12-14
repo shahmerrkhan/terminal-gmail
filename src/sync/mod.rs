@@ -2,6 +2,7 @@
 //! download, step 7a the daily budget; later steps add staying current.
 
 pub mod budget;
+pub mod categories;
 pub mod idle;
 pub mod incremental;
 pub mod initial;

@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use super::app::App;
 use super::status::status_text;
 use super::text::{cut, display_clean, sender_name, squeeze, width};
+use super::{sidebar, tabs};
 use crate::store::threads::ThreadRow;
 
 /// The smallest screen that gets a list; below it a short notice.
@@ -136,23 +137,22 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer, now: i64, zone: Zone) {
         return;
     }
     let list_height = area.height - 1;
-    let cols = Columns::for_width(usize::from(area.width));
-    for i in 0..list_height {
-        let index = app.top() + usize::from(i);
-        if index >= app.total() {
-            break;
+    let beside = app.sidebar_width().min(area.width);
+    let body = Rect::new(area.x, area.y, area.width, list_height);
+    if beside == 0 && app.sidebar_focused() {
+        // A narrow screen: the sidebar is over the list while in use.
+        sidebar::render(app, body, buf, false);
+    } else {
+        if beside > 0 {
+            sidebar::render(
+                app,
+                Rect::new(area.x, area.y, beside, list_height),
+                buf,
+                true,
+            );
         }
-        let line = Rect::new(area.x, area.y + i, area.width, 1);
-        draw_row(app, index, line, buf, cols, now, zone);
-    }
-    if let Some(message) = app.empty_message() {
-        buf.set_stringn(
-            area.x + 2,
-            area.y + 1,
-            cut(message, usize::from(area.width).saturating_sub(4)),
-            usize::from(area.width).saturating_sub(4),
-            Style::new().add_modifier(Modifier::DIM),
-        );
+        let list = Rect::new(area.x + beside, area.y, area.width - beside, list_height);
+        draw_list(app, list, buf, now, zone);
     }
     if app.help {
         draw_help(area, list_height, buf);
@@ -162,6 +162,30 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer, now: i64, zone: Zone) {
         Rect::new(area.x, area.y + list_height, area.width, 1),
         buf,
     );
+}
+
+/// The tab line, the rows, or why there are none.
+fn draw_list(app: &App, area: Rect, buf: &mut Buffer, now: i64, zone: Zone) {
+    let mut top = area.y;
+    if let Some((shown, current)) = app.tab_line() {
+        tabs::render(shown, current, Rect::new(area.x, top, area.width, 1), buf);
+        top += 1;
+    }
+    let cols = Columns::for_width(usize::from(area.width));
+    for (y, index) in (top..area.y + area.height).zip(app.top()..app.total()) {
+        let line = Rect::new(area.x, y, area.width, 1);
+        draw_row(app, index, line, buf, cols, now, zone);
+    }
+    if let Some(message) = app.empty_message() {
+        let room = usize::from(area.width).saturating_sub(4);
+        buf.set_stringn(
+            area.x + 2,
+            top + 1,
+            cut(message, room),
+            room,
+            Style::new().add_modifier(Modifier::DIM),
+        );
+    }
 }
 
 fn draw_status(app: &App, line: Rect, buf: &mut Buffer) {
@@ -275,7 +299,7 @@ fn to_u16(n: usize) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
 }
 
-const HELP: [&str; 14] = [
+const HELP: [&str; 17] = [
     "Keys",
     "  j, Down       next conversation",
     "  k, Up         previous conversation",
@@ -283,6 +307,9 @@ const HELP: [&str; 14] = [
     "  g, Home       first conversation",
     "  G, End        last conversation",
     "  Enter         open (not built yet)",
+    "  Tab, S-Tab    next, previous tab",
+    "  h, l          to the sidebar and back",
+    "  Esc           back to the Inbox",
     "  r             connect to Gmail now",
     "  ?             this help",
     "  q, Ctrl-C     quit",

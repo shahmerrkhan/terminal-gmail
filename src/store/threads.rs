@@ -4,8 +4,10 @@
 //! to date (migration 6). Only the rows asked for are read. The text in these
 //! rows is mail: never log it.
 
+use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Row, params};
 
+use super::labels::Category;
 use super::messages::{gmail_id_from_i64, gmail_id_to_i64};
 use super::{Store, StoreError};
 
@@ -35,8 +37,8 @@ impl ThreadRow {
     }
 }
 
-const COLUMNS: &str = "gm_thrid, last_date, msg_count, unread_count, starred, subject, senders,
-                       preview, partial";
+const COLUMNS: &str = "t.gm_thrid, t.last_date, t.msg_count, t.unread_count, t.starred,
+                       t.subject, t.senders, t.preview, t.partial";
 
 fn count(value: i64) -> u32 {
     u32::try_from(value).unwrap_or(0)
@@ -64,31 +66,91 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<Option<ThreadRow>> {
     }))
 }
 
+/// What the list is showing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum View {
+    /// The inbox: one tab, or all of it.
+    Inbox(Option<Category>),
+    Starred,
+    Sent,
+    AllMail,
+    /// A user label, by its raw name (see `labels.rs`).
+    Label(String),
+}
+
+/// The SQL for one view: the tables (the conversation row is `t`), the
+/// condition (`?1` is the account, `?2` the value) and the table that holds
+/// the list's order.
+struct Query {
+    from: &'static str,
+    wanted: &'static str,
+    value: Value,
+    order: &'static str,
+}
+
+impl View {
+    fn query(&self) -> Query {
+        let plain = |wanted, value| Query {
+            from: "threads t",
+            wanted,
+            value,
+            order: "t",
+        };
+        match self {
+            Self::Inbox(None) => plain("t.in_inbox = 1 AND ?2 IS NULL", Value::Null),
+            Self::Inbox(Some(c)) => plain(
+                "t.in_inbox = 1 AND t.category = ?2",
+                Value::Integer(c.number()),
+            ),
+            Self::Starred => plain("t.starred = 1 AND ?2 IS NULL", Value::Null),
+            Self::Sent => plain("t.sent = 1 AND ?2 IS NULL", Value::Null),
+            Self::AllMail => plain("?2 IS NULL", Value::Null),
+            Self::Label(name) => Query {
+                from: "thread_labels l JOIN threads t
+                         ON t.account_id = l.account_id AND t.gm_thrid = l.gm_thrid",
+                wanted: "l.account_id = ?1 AND l.label = ?2",
+                value: Value::Text(name.clone()),
+                order: "l",
+            },
+        }
+    }
+}
+
 impl Store {
-    /// How many conversations are in the inbox.
-    pub fn inbox_count(&self, account_id: i64) -> Result<usize, StoreError> {
+    /// How many conversations a view has.
+    pub fn view_count(&self, account_id: i64, view: &View) -> Result<usize, StoreError> {
+        let q = view.query();
         let n: i64 = self.conn.query_row(
-            "SELECT count(*) FROM threads WHERE account_id = ?1 AND in_inbox = 1",
-            [account_id],
+            &format!(
+                "SELECT count(*) FROM {} WHERE t.account_id = ?1 AND {}",
+                q.from, q.wanted
+            ),
+            params![account_id, q.value],
             |row| row.get(0),
         )?;
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
-    /// `limit` inbox conversations from position `offset` (0 is the newest).
-    pub fn inbox_page(
+    /// `limit` conversations of a view from position `offset` (0 is the newest).
+    pub fn view_page(
         &self,
         account_id: i64,
+        view: &View,
         offset: usize,
         limit: usize,
     ) -> Result<Vec<ThreadRow>, StoreError> {
+        let q = view.query();
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM threads WHERE account_id = ?1 AND in_inbox = 1
-             ORDER BY last_date DESC, gm_thrid DESC LIMIT ?2 OFFSET ?3"
+            "SELECT {COLUMNS} FROM {from} WHERE t.account_id = ?1 AND {wanted}
+             ORDER BY {o}.last_date DESC, {o}.gm_thrid DESC LIMIT ?3 OFFSET ?4",
+            from = q.from,
+            wanted = q.wanted,
+            o = q.order
         ))?;
         let rows = stmt.query_map(
             params![
                 account_id,
+                q.value,
                 i64::try_from(limit).unwrap_or(i64::MAX),
                 i64::try_from(offset).unwrap_or(i64::MAX)
             ],
@@ -101,27 +163,69 @@ impl Store {
         Ok(out)
     }
 
-    /// One conversation, if it is in the inbox.
-    pub fn inbox_thread(
+    /// One conversation, if the view has it.
+    pub fn view_thread(
         &self,
         account_id: i64,
+        view: &View,
         gm_thrid: u64,
     ) -> Result<Option<ThreadRow>, StoreError> {
         let Ok(thrid) = gmail_id_to_i64(gm_thrid) else {
             return Ok(None);
         };
+        let q = view.query();
         let found = self
             .conn
             .query_row(
                 &format!(
-                    "SELECT {COLUMNS} FROM threads
-                     WHERE account_id = ?1 AND gm_thrid = ?2 AND in_inbox = 1"
+                    "SELECT {COLUMNS} FROM {} WHERE t.account_id = ?1 AND {}
+                       AND {}.gm_thrid = ?3",
+                    q.from, q.wanted, q.order
                 ),
-                params![account_id, thrid],
+                params![account_id, q.value, thrid],
                 read_row,
             )
             .optional()?;
         Ok(found.flatten())
+    }
+
+    /// How many conversations of the view come before the position `key` (see
+    /// [`ThreadRow::key`]). That is the row number the conversation has, or
+    /// would have.
+    pub fn view_position(
+        &self,
+        account_id: i64,
+        view: &View,
+        key: (i64, i64),
+    ) -> Result<usize, StoreError> {
+        let q = view.query();
+        let n: i64 = self.conn.query_row(
+            &format!(
+                "SELECT count(*) FROM {from} WHERE t.account_id = ?1 AND {wanted}
+                   AND ({o}.last_date > ?3 OR ({o}.last_date = ?3 AND {o}.gm_thrid > ?4))",
+                from = q.from,
+                wanted = q.wanted,
+                o = q.order
+            ),
+            params![account_id, q.value, key.0, key.1],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// How many conversations are in the inbox.
+    pub fn inbox_count(&self, account_id: i64) -> Result<usize, StoreError> {
+        self.view_count(account_id, &View::Inbox(None))
+    }
+
+    /// [`Store::view_page`] of the whole inbox.
+    pub fn inbox_page(
+        &self,
+        account_id: i64,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<ThreadRow>, StoreError> {
+        self.view_page(account_id, &View::Inbox(None), offset, limit)
     }
 
     /// Only for the speed test's comparison: removes the triggers that keep
@@ -130,22 +234,10 @@ impl Store {
     pub fn drop_summary_triggers_for_bench(&self) -> Result<(), StoreError> {
         self.conn.execute_batch(
             "DROP TRIGGER threads_after_insert; DROP TRIGGER threads_after_update;
-             DROP TRIGGER threads_after_move; DROP TRIGGER threads_after_delete;",
+             DROP TRIGGER threads_after_move; DROP TRIGGER threads_after_delete;
+             DROP TRIGGER IF EXISTS threads_after_category;",
         )?;
         Ok(())
-    }
-
-    /// How many inbox conversations come before the position `key` (see
-    /// [`ThreadRow::key`]). That is the row number the conversation has, or
-    /// would have.
-    pub fn inbox_position(&self, account_id: i64, key: (i64, i64)) -> Result<usize, StoreError> {
-        let n: i64 = self.conn.query_row(
-            "SELECT count(*) FROM threads WHERE account_id = ?1 AND in_inbox = 1
-               AND (last_date > ?2 OR (last_date = ?2 AND gm_thrid > ?3))",
-            params![account_id, key.0, key.1],
-            |row| row.get(0),
-        )?;
-        Ok(usize::try_from(n).unwrap_or(0))
     }
 }
 
@@ -179,6 +271,24 @@ mod tests {
             ..NewMessage::default()
         }
     }
+
+    /// Takes away what migration 8 added, except the triggers, which the
+    /// older migrations make again. (`messages_for_threads` is dropped by the
+    /// test of migration 6 itself.)
+    const UNDO_8: &str = "
+        DROP TRIGGER threads_after_insert; DROP TRIGGER threads_after_update;
+        DROP TRIGGER threads_after_move; DROP TRIGGER threads_after_delete;
+        DROP TRIGGER threads_after_category; DROP TABLE gmail_labels; DROP TABLE thread_labels;
+        DROP INDEX threads_tab_list; DROP INDEX threads_all_list;
+        DROP INDEX threads_starred_list; DROP INDEX threads_sent_list;
+        DROP INDEX messages_for_categories; DROP INDEX messages_for_threads;
+        ALTER TABLE messages DROP COLUMN category;
+        ALTER TABLE threads DROP COLUMN category; ALTER TABLE threads DROP COLUMN sent;
+        CREATE INDEX messages_for_threads ON messages (account_id, gm_thrid);
+        CREATE TRIGGER threads_after_insert AFTER INSERT ON messages BEGIN SELECT 1; END;
+        CREATE TRIGGER threads_after_update AFTER UPDATE ON messages BEGIN SELECT 1; END;
+        CREATE TRIGGER threads_after_move AFTER UPDATE ON messages BEGIN SELECT 1; END;
+        CREATE TRIGGER threads_after_delete AFTER DELETE ON messages BEGIN SELECT 1; END;";
 
     fn rows(store: &Store, account: i64) -> Vec<ThreadRow> {
         store.inbox_page(account, 0, 1000).unwrap()
@@ -417,12 +527,14 @@ mod tests {
         );
         assert!(store.inbox_page(a, 25, 5).unwrap().is_empty());
         assert_eq!(store.inbox_page(a, 20, 50).unwrap().len(), 5);
-        assert_eq!(store.inbox_position(a, page[0].key()).unwrap(), 10);
+        let inbox = View::Inbox(None);
+        let position = |key| store.view_position(a, &inbox, key).unwrap();
+        assert_eq!(position(page[0].key()), 10);
         // A position that no longer exists still gives its place in the order.
-        assert_eq!(store.inbox_position(a, (100, 0)).unwrap(), 0);
-        assert_eq!(store.inbox_position(a, (0, 0)).unwrap(), 25);
-        assert!(store.inbox_thread(a, 15).unwrap().is_some());
-        assert!(store.inbox_thread(a, 999).unwrap().is_none());
+        assert_eq!(position((100, 0)), 0);
+        assert_eq!(position((0, 0)), 25);
+        assert!(store.view_thread(a, &inbox, 15).unwrap().is_some());
+        assert!(store.view_thread(a, &inbox, 999).unwrap().is_none());
     }
 
     #[test]
@@ -470,10 +582,11 @@ mod tests {
                 let id = 1 + next(60);
                 let mut m = msg(id, 1 + next(12), next(1000) as i64);
                 m.flags = next(16) as i64;
-                m.labels = if next(3) == 0 {
-                    "Work".into()
-                } else {
-                    "\\\\Inbox".into()
+                m.labels = match next(5) {
+                    0 => "Work".into(),
+                    1 => "\\\\Sent\nSay \\\"hi\\\"\nWork".into(),
+                    2 => "\\\\Inbox\n&BicGMQ-".into(),
+                    _ => "\\\\Inbox".into(),
                 };
                 m.body_state = next(3) as i64;
                 batch.push(m);
@@ -499,14 +612,41 @@ mod tests {
                     )
                     .unwrap();
             }
+            if round % 5 == 0 {
+                let by_uid = std::collections::HashMap::from([(1, Category::Social)]);
+                store.save_categories(a, &by_uid).unwrap();
+            }
         }
-        let before = dump(&store);
+        let before = dump_all(&store);
         store
             .conn
-            .execute_batch("DELETE FROM threads; UPDATE messages SET removed_at = removed_at;")
+            .execute_batch(
+                "DELETE FROM threads; DELETE FROM thread_labels;
+                 UPDATE messages SET removed_at = removed_at;",
+            )
             .unwrap();
-        assert_eq!(before, dump(&store));
+        assert_eq!(before, dump_all(&store));
+        assert!(before.iter().any(|row| row.starts_with("label|")));
         assert!(!before.is_empty());
+    }
+
+    /// `dump`, plus what migration 8 keeps.
+    fn dump_all(store: &Store) -> Vec<String> {
+        let mut stmt = store
+            .conn
+            .prepare(
+                "SELECT 'label|' || account_id || '|' || label || '|' || gm_thrid || '|' || last_date
+                   FROM thread_labels
+                 UNION ALL
+                 SELECT 'extra|' || account_id || '|' || gm_thrid || '|' || sent || '|' || category
+                   FROM threads
+                 ORDER BY 1",
+            )
+            .unwrap();
+        let extras = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        let mut out = dump(store);
+        out.extend(extras.map(Result::unwrap));
+        out
     }
 
     fn dump(store: &Store) -> Vec<String> {
@@ -523,6 +663,49 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    #[test]
+    fn labels_views_page_in_order_and_drop_removed_mail() {
+        let (store, a, _d) = open("views");
+        let b = store.add_account("other@example.test").unwrap();
+        let batch: Vec<_> = (1..=12u64)
+            .map(|i| {
+                let mut m = msg(i, i, i as i64);
+                m.labels = "\\\\Inbox\n\\\\Sent\nWork".into();
+                m.flags = flag::SEEN | flag::FLAGGED;
+                m
+            })
+            .collect();
+        store.save_batch(a, &batch).unwrap();
+        store.save_batch(b, &batch[..1]).unwrap();
+        let views = [
+            View::Inbox(Some(Category::Primary)),
+            View::Starred,
+            View::Sent,
+            View::AllMail,
+            View::Label("Work".into()),
+        ];
+        let ids = |view: &View, offset, limit| -> Vec<u64> {
+            let page = store.view_page(a, view, offset, limit).unwrap();
+            page.iter().map(|r| r.gm_thrid).collect()
+        };
+        for view in &views {
+            assert_eq!(store.view_count(a, view).unwrap(), 12, "{view:?}");
+            assert_eq!(store.view_count(b, view).unwrap(), 1, "{view:?}");
+            assert_eq!(ids(view, 3, 3), [9, 8, 7], "{view:?}");
+            let row = store.view_thread(a, view, 9).unwrap().unwrap();
+            assert_eq!(store.view_position(a, view, row.key()).unwrap(), 3);
+        }
+        store.mark_removed(a, &[9], 1).unwrap();
+        for view in &views {
+            assert_eq!(store.view_count(a, view).unwrap(), 11, "{view:?}");
+            assert!(store.view_thread(a, view, 9).unwrap().is_none(), "{view:?}");
+        }
+        assert_eq!(
+            store.view_count(a, &View::Label("No such".into())).unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -548,10 +731,10 @@ mod tests {
         // Back to version 6: the raw preview and no migration 7.
         store
             .conn
-            .execute_batch(
-                "UPDATE threads SET preview = (SELECT body_text FROM messages);
-                 PRAGMA user_version = 6;",
-            )
+            .execute_batch(&format!(
+                "{UNDO_8} UPDATE threads SET preview = (SELECT body_text FROM messages);
+                     PRAGMA user_version = 6;"
+            ))
             .unwrap();
         assert!(dump(&store)[0].contains("&#39;"));
         drop(store);
@@ -574,11 +757,11 @@ mod tests {
         let expected = dump(&store);
         store
             .conn
-            .execute_batch(
-                "DROP TRIGGER threads_after_insert; DROP TRIGGER threads_after_update;
+            .execute_batch(&format!(
+                "{UNDO_8} DROP TRIGGER threads_after_insert; DROP TRIGGER threads_after_update;
                  DROP TRIGGER threads_after_move; DROP TRIGGER threads_after_delete;
-                 DROP TABLE threads; DROP INDEX messages_for_threads; PRAGMA user_version = 5;",
-            )
+                 DROP TABLE threads; DROP INDEX messages_for_threads; PRAGMA user_version = 5;"
+            ))
             .unwrap();
         drop(store);
         let store =

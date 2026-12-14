@@ -24,12 +24,14 @@ use std::pin::pin;
 use async_imap::Session;
 use async_imap::error::Error as ImapLibError;
 use async_imap::imap_proto::SectionPath;
-use async_imap::types::{Fetch, Flag, NameAttribute};
+use async_imap::imap_proto::{MailboxDatum, MailboxListData, NameAttribute, Response, Status};
+use async_imap::types::{Fetch, Flag};
 use futures_util::StreamExt;
 
 use crate::imap::connect::Secure;
 use crate::mime::{self, Headers, Plan};
 use crate::store::Store;
+use crate::store::labels::{Label, unescape};
 use crate::store::messages::{NewMessage, body_state, flag, gmail_id_to_i64};
 
 use super::pacing::Pacing;
@@ -342,30 +344,81 @@ async fn fetch_sections<S: Secure>(
     Ok(found)
 }
 
-/// The name of the folder marked `\All`, never found by its name.
+/// What `LIST` says: the All Mail folder and the user's labels.
+pub(crate) struct Folders {
+    pub all_mail: String,
+    pub labels: Vec<Label>,
+}
+
+/// Lists every folder. The answer must end with OK: a refused or cut short
+/// `LIST` is an error, so it never makes a saved label look deleted. All Mail
+/// is the folder marked `\All`, never found by its name.
+pub(crate) async fn list_folders<S: Secure>(
+    session: &mut Session<S>,
+) -> Result<Folders, SyncError> {
+    let lost = |e: async_imap::error::Error| {
+        classify(&e);
+        SyncError::Connection
+    };
+    let id = session.run_command("LIST \"\" \"*\"").await.map_err(lost)?;
+    let (mut all_mail, mut labels) = (None, Vec::new());
+    loop {
+        let Ok(Some(response)) = session.read_response().await else {
+            return Err(SyncError::Connection);
+        };
+        match response.parsed() {
+            Response::Done { tag, status, .. } if *tag == id => {
+                if !matches!(status, Status::Ok) {
+                    log::warn!("sync: the folder list was refused");
+                    return Err(SyncError::Connection);
+                }
+                break;
+            }
+            Response::MailboxData(MailboxDatum::List(data)) => {
+                let marked = |wanted: &NameAttribute<'_>| data.name_attributes.contains(wanted);
+                if marked(&NameAttribute::All) {
+                    all_mail = Some(data.name.to_string());
+                } else if let Some(label) = user_label(data) {
+                    labels.push(label);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Folders {
+        all_mail: all_mail.ok_or(SyncError::NoAllMail)?,
+        labels,
+    })
+}
+
+/// A `LIST` line as a label, unless it is one of Gmail's own folders.
+fn user_label(data: &MailboxListData<'_>) -> Option<Label> {
+    let system = data.name_attributes.iter().any(|a| match a {
+        NameAttribute::All
+        | NameAttribute::Drafts
+        | NameAttribute::Flagged
+        | NameAttribute::Junk
+        | NameAttribute::Sent
+        | NameAttribute::Trash => true,
+        NameAttribute::Extension(text) => text.eq_ignore_ascii_case("\\Important"),
+        _ => false,
+    });
+    let name = unescape(&data.name);
+    if system || matches!(name.as_str(), "INBOX" | "[Gmail]" | "[Google Mail]") {
+        return None;
+    }
+    Some(Label {
+        name,
+        delimiter: data.delimiter.as_deref().unwrap_or_default().to_string(),
+        selectable: !data.name_attributes.contains(&NameAttribute::NoSelect),
+    })
+}
+
+/// The name of the folder marked `\All`.
 pub(crate) async fn all_mail_name<S: Secure>(
     session: &mut Session<S>,
 ) -> Result<String, SyncError> {
-    let stream = session.list(Some(""), Some("*")).await.map_err(|e| {
-        classify(&e);
-        SyncError::Connection
-    })?;
-    let mut stream = pin!(stream);
-    let mut found = None;
-    while let Some(item) = stream.next().await {
-        let name = item.map_err(|e| {
-            classify(&e);
-            SyncError::Connection
-        })?;
-        if name
-            .attributes()
-            .iter()
-            .any(|a| matches!(a, NameAttribute::All))
-        {
-            found = Some(name.name().to_string());
-        }
-    }
-    found.ok_or(SyncError::NoAllMail)
+    Ok(list_folders(session).await?.all_mail)
 }
 
 /// What EXAMINE said about All Mail.
@@ -462,7 +515,10 @@ pub async fn initial_sync<S: Secure>(
     pacing: &mut Pacing<'_, S>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Summary, SyncError> {
-    let folder = all_mail_name(session).await?;
+    let folders = list_folders(session).await?;
+    // The sidebar fills while the first download is still running.
+    store.save_label_list(account_id, &folders.labels)?;
+    let folder = folders.all_mail;
     let (uid_validity, exists) = examine(session, &folder).await?;
     let mailbox = Listing {
         exists,

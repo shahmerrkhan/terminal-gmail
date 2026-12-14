@@ -194,3 +194,15 @@ Not tested on real Gmail:
 - Hostile and Urdu subjects.
 - Resize.
 - Ctrl-C from the inbox screen.
+
+## Step 10-0 real run (`diagnose --labels` and `watch 30`, throwaway Gmail)
+
+As reported by the owner. Counts and findings only.
+
+- 19 mails, all labels read, including ones with a quote or a backslash.
+- A non-English (Urdu) label name comes back in IMAP's modified UTF-7.
+- 2 mails matched two category searches.
+- The Primary search is not the same as "not in the other four".
+- A custom label added on the web was caught by the 30 s timed check.
+- Not checked: nested and empty labels, label removal, `\Sent` on All Mail rows, whether every label on a mail matches a `LIST` name. See `manual-checks.md`.
+

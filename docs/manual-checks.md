@@ -1,0 +1,82 @@
+# Manual checks on real Gmail
+
+Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
+
+## Before the first real run of the step 10 build
+
+### Back up the database (step 10, upgrade to version 8)
+
+The new build upgrades the database the first time it opens it, and older builds then refuse it. Close every `terminal-gmail` window first. If you set `TERMINAL_GMAIL_DATA_DIR`, use that folder for `d`.
+
+```sh
+pgrep -a terminal-gmail          # must print nothing
+d="$HOME/.local/share/terminal-gmail"
+b="$d/backup-before-8"
+mkdir -m 700 "$b" && cp -a "$d"/mail.db* "$b"/
+for f in "$d"/mail.db*; do cmp "$f" "$b/${f##*/}" && echo "OK ${f##*/}"; done
+```
+
+Check: one `OK` line for `mail.db` (and for `mail.db-wal` and `mail.db-shm` if they exist), and no error. Only then run the new build.
+
+To go back: close the app, then
+
+```sh
+rm -f "$d"/mail.db*
+cp -a "$b"/mail.db* "$d"/
+```
+
+and run the old build.
+
+- [ ] (step 10) Backup made and checked.
+- [ ] (step 10) The new build opens the upgraded database with no database error, and the inbox has the same conversations as before.
+
+## Risky
+
+- [ ] (step 10) **Label removal.** With the app open, take a custom label off a mail on the web. It leaves that label's view within about a minute. Only adding a label has been confirmed.
+- [ ] (step 10) **`\Sent` in All Mail.** `diagnose --labels` should show `Messages with \Sent` above 0 after you send a mail, and the Sent view should match the web.
+- [ ] (step 10) **Label names match.** `diagnose --labels` should show `with no LIST name: 0`. Anything else means some labels open empty.
+- [ ] (step 10) **Label rename and delete.** With the app open, rename one label and delete another. Sidebar and views follow within about a minute.
+- [ ] (step 10) **Move between tabs.** Move a mail from Primary to Promotions on the web. It follows within 10 minutes; restarting makes it immediate.
+- [ ] (step 10) **Two categories.** For a mail that is in two categories, note which tab the web shows. Ours takes the first of Promotions, Social, Updates, Forums.
+- [ ] (step 10) **Conversations across tabs.** For a conversation whose mails are in different categories, compare its tab with the web. Ours follows the newest inbox mail.
+- [ ] (step 10) **Tabs switched off.** Turn tabs off in Gmail settings and see whether the app's tabs still fill.
+- [ ] (step 10) **A label with "Show in IMAP" off** is expected to be missing from the sidebar.
+- [ ] (step 8b) Trash and restore while the app is open, with IDLE.
+- [ ] (step 8b) Wi-Fi off and on again: it reconnects and catches up.
+- [ ] (step 8b) Laptop suspend and resume.
+- [ ] (step 8b) Leave it idle past the 9-minute IDLE renewal.
+- [ ] (step 7a) A wait of hours at the download limit: it resumes by itself.
+- [ ] (step 7a) Gmail's real reply when it throttles (needs about 2.5 GB downloaded).
+- [ ] (step 7b) The Takeout label text for spam and trash.
+- [ ] (step 7b) A Takeout mail that does not match on a real mailbox.
+- [ ] (step 8a) Delete a mail for good: it leaves the app.
+
+## Other
+
+### Step 10, tabs and sidebar
+
+Set up on the web first: all five tabs on; one mail each in Promotions and Social; labels `Taxes` (empty), `Work/Old` (nested), one with an Urdu name, one with a quote, one with `&`; two labelled mails, one of them archived; one starred, one sent.
+
+- [ ] Each tab holds the same mail as the web. Primary may differ: ours is everything the other four do not claim.
+- [ ] Empty tabs are hidden.
+- [ ] Each sidebar entry holds the same mail as the web.
+- [ ] **Nested labels:** `Old` sits indented under `Work` and both open.
+- [ ] **Empty labels:** `Taxes` is listed and opens empty.
+- [ ] Urdu, quote and `&` names are shown as on the web.
+- [ ] Wi-Fi off, restart the app (after one run online): labels open with saved mail.
+- [ ] Mail you did not open is still unread.
+- [ ] Tab, Shift-Tab, `h`, `l`, Esc and mouse clicks work, in a wide window and in one under 60 columns.
+
+### Earlier steps
+
+- [ ] (step 6) Ctrl-C in the middle of a download, then start again.
+- [ ] (step 6) The 2,000-message guard of `diagnose`.
+- [ ] (step 6) A message Gmail refuses to send.
+- [ ] (step 7b) Character sets other than UTF-8 and Latin-1 in an import.
+- [ ] (step 7b) Stop an import in the middle of a long run.
+- [ ] (step 8a) The full check that runs every 6 hours.
+- [ ] (step 8b) The byte count in the Ctrl-C summary of `watch`.
+- [ ] (step 8b) Unread count from `diagnose` after a `watch` run.
+- [ ] (step 9) Hostile and Urdu subjects.
+- [ ] (step 9) Resizing the window.
+- [ ] (step 9) Ctrl-C from the inbox screen.
