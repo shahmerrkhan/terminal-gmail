@@ -13,5 +13,7 @@
 - Gmail's daily download cap is real: don't re-download what is stored.
 - `vendor/async-imap` is a patched copy (adds `gmail_thr_id`). Nothing goes upstream without the owner's OK.
 - Build output goes outside the project folder (`CARGO_TARGET_DIR`).
+- `cargo fmt` also rewrites files you did not change: afterwards, restore those from git.
 - A fake is trusted only after its replies are checked against real Gmail output (shapes only, never mail content).
 - Permission tests (store and log file modes) must run with the default temp folder, not D: D is fuseblk and gives wrong file modes. Do not set TMPDIR to D for `cargo test`.
+- Real-Gmail checks, risky ones too, run after the whole app is built: put each in `docs/manual-checks.md`, risky at the top, with the step it affects. Never run anything against the real Gmail or database.

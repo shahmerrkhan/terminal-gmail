@@ -29,11 +29,17 @@ macro_rules! clean_preview {
 /// trigger's `NEW` or `OLD`, or every conversation for the backfill. Only
 /// messages not marked removed count. `$preview` is the only part that differs
 /// between migrations 6 and 7. Never change what an old migration builds.
+/// `$columns` and `$values` are what later migrations add (empty before 8).
 macro_rules! thread_rows {
     ($driver:expr, $preview:ident) => {
+        thread_rows!($driver, $preview, "", "")
+    };
+    ($driver:expr, $preview:ident, $columns:expr, $values:expr) => {
         concat!(
             "INSERT INTO threads (account_id, gm_thrid, last_date, last_msgid, msg_count,
-                 unread_count, starred, in_inbox, subject, senders, preview, partial)
+                 unread_count, starred, in_inbox, subject, senders, preview, partial",
+            $columns,
+            ")
              SELECT t.account_id, t.gm_thrid,
                  max(coalesce(m.internal_date, 0)),
                  (SELECT n.gm_msgid FROM messages n
@@ -63,8 +69,12 @@ macro_rules! thread_rows {
                    WHERE n.account_id = t.account_id AND n.gm_thrid = t.gm_thrid
                      AND n.removed_at IS NULL
                    ORDER BY n.internal_date DESC, n.gm_msgid DESC LIMIT 1), ''),
-                 max(CASE WHEN m.body_state != 1 THEN 1 ELSE 0 END)
-             FROM (", $driver, ") t
+                 max(CASE WHEN m.body_state != 1 THEN 1 ELSE 0 END)",
+            $values,
+            "
+             FROM (",
+            $driver,
+            ") t
              JOIN messages m ON m.account_id = t.account_id AND m.gm_thrid = t.gm_thrid
                             AND m.removed_at IS NULL
              GROUP BY t.account_id, t.gm_thrid;"
@@ -75,6 +85,9 @@ macro_rules! thread_rows {
 /// Drops a conversation's row and builds it again from its messages.
 macro_rules! rebuild_thread {
     ($account:literal, $thread:literal, $preview:ident) => {
+        rebuild_thread!($account, $thread, $preview, "", "")
+    };
+    ($account:literal, $thread:literal, $preview:ident, $columns:expr, $values:expr) => {
         concat!(
             "DELETE FROM threads WHERE account_id = ",
             $account,
@@ -89,8 +102,117 @@ macro_rules! rebuild_thread {
                     $thread,
                     " AS gm_thrid"
                 ),
-                $preview
+                $preview,
+                $columns,
+                $values
             )
+        )
+    };
+}
+
+/// Is `\Inbox` or `\Sent` a whole line of the labels, in either quoting?
+macro_rules! has_label {
+    ($alias:literal, $name:literal) => {
+        concat!(
+            "(instr(char(10) || ",
+            $alias,
+            ".labels || char(10), char(10) || '\\\\",
+            $name,
+            "' || char(10)) > 0 OR instr(char(10) || ",
+            $alias,
+            ".labels || char(10), char(10) || '\\",
+            $name,
+            "' || char(10)) > 0)"
+        )
+    };
+}
+
+/// The tab of a conversation: that of its newest inbox message.
+macro_rules! newest_category {
+    ($account:literal, $thread:literal) => {
+        concat!(
+            "coalesce((SELECT n.category FROM messages n INDEXED BY messages_for_threads
+                  WHERE n.account_id = ",
+            $account,
+            " AND n.gm_thrid = ",
+            $thread,
+            "
+                    AND n.removed_at IS NULL AND ",
+            has_label!("n", "Inbox"),
+            "
+                  ORDER BY n.internal_date DESC, n.gm_msgid DESC LIMIT 1), 0)"
+        )
+    };
+}
+
+/// The columns migration 8 adds to a conversation's row: whether mail in it
+/// was sent, and its tab, which is that of its newest inbox message. Both are
+/// cheap for most conversations, which matters when one holds thousands of
+/// messages: the text is only looked at closely if it says `Sent`, and the
+/// newest inbox message is only looked for if some message has a tab. That
+/// look-up stays on the narrow index: the columns added late sit behind the
+/// message text in the table.
+macro_rules! new_columns {
+    () => {
+        ", sent, category"
+    };
+}
+
+macro_rules! new_values {
+    () => {
+        concat!(
+            ", max(CASE WHEN instr(m.labels, 'Sent') = 0 THEN 0 WHEN ",
+            has_label!("m", "Sent"),
+            " THEN 1 ELSE 0 END),
+              CASE WHEN max(m.category) = 0 THEN 0 ELSE ",
+            newest_category!("t.account_id", "t.gm_thrid"),
+            " END"
+        )
+    };
+}
+
+/// One row for every user label on a conversation. `$where` names the
+/// messages. A conversation's messages mostly carry the same labels, so each
+/// different list is read once, not once for every message.
+macro_rules! label_rows {
+    ($where:expr) => {
+        concat!(
+            "INSERT INTO thread_labels (account_id, label, last_date, gm_thrid)
+             SELECT h.account_id, j.value, h.last_date, h.gm_thrid
+               FROM (SELECT DISTINCT account_id, gm_thrid, labels
+                       FROM messages INDEXED BY messages_for_threads
+                      WHERE removed_at IS NULL AND labels != ''",
+            $where,
+            ") n
+               JOIN threads h ON h.account_id = n.account_id AND h.gm_thrid = n.gm_thrid
+               JOIN json_each(tg_labels(n.labels)) j
+              GROUP BY h.account_id, j.value, h.gm_thrid;"
+        )
+    };
+}
+
+/// [`rebuild_thread`] plus what migration 8 keeps for the views.
+macro_rules! rebuild_views {
+    ($account:literal, $thread:literal) => {
+        concat!(
+            rebuild_thread!(
+                $account,
+                $thread,
+                clean_preview,
+                new_columns!(),
+                new_values!()
+            ),
+            " DELETE FROM thread_labels WHERE account_id = ",
+            $account,
+            " AND gm_thrid = ",
+            $thread,
+            ";",
+            label_rows!(concat!(
+                " AND account_id = ",
+                $account,
+                " AND gm_thrid = ",
+                $thread
+            ))
         )
     };
 }
@@ -260,6 +382,82 @@ const MIGRATIONS: &[&str] = &[
         rebuild_thread!("OLD.account_id", "OLD.gm_thrid", clean_preview),
         " END;"
     ),
+    // 8: step 10, tabs and the sidebar. A tab per message and conversation,
+    // "was sent" per conversation, the label list from `LIST`, and one row per
+    // label of a conversation. The triggers are made again to keep them, and
+    // they are filled from the stored mail (all of it in Primary until the
+    // category searches have run).
+    concat!(
+        "ALTER TABLE messages ADD COLUMN category INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE threads ADD COLUMN category INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE threads ADD COLUMN sent INTEGER NOT NULL DEFAULT 0;
+         CREATE TABLE gmail_labels (
+             account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+             name       TEXT NOT NULL,
+             delimiter  TEXT NOT NULL,
+             selectable INTEGER NOT NULL,
+             PRIMARY KEY (account_id, name)
+         ) WITHOUT ROWID;
+         CREATE TABLE thread_labels (
+             account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+             label      TEXT NOT NULL,
+             last_date  INTEGER NOT NULL,
+             gm_thrid   INTEGER NOT NULL,
+             PRIMARY KEY (account_id, label, gm_thrid)
+         ) WITHOUT ROWID;
+         CREATE INDEX thread_labels_list
+             ON thread_labels (account_id, label, last_date DESC, gm_thrid DESC);
+         CREATE INDEX thread_labels_by_thread ON thread_labels (account_id, gm_thrid);
+         CREATE INDEX threads_tab_list
+             ON threads (account_id, in_inbox, category, last_date DESC, gm_thrid DESC);
+         CREATE INDEX threads_all_list
+             ON threads (account_id, last_date DESC, gm_thrid DESC);
+         CREATE INDEX threads_starred_list
+             ON threads (account_id, last_date DESC, gm_thrid DESC) WHERE starred = 1;
+         CREATE INDEX threads_sent_list
+             ON threads (account_id, last_date DESC, gm_thrid DESC) WHERE sent = 1;
+         DROP INDEX messages_for_threads;
+         CREATE INDEX messages_for_threads ON messages
+             (account_id, gm_thrid, removed_at, internal_date, gm_msgid, flags, labels,
+              from_addr, subject, body_state, category);
+         -- `uid` first on purpose: with `account_id` first, SQLite picks this
+         -- index for a conversation's queries and reads the whole mailbox.
+         CREATE INDEX messages_for_categories ON messages
+             (uid, account_id, removed_at, category);",
+        "DELETE FROM threads;",
+        thread_rows!(
+            "SELECT DISTINCT account_id, gm_thrid FROM messages",
+            clean_preview,
+            new_columns!(),
+            new_values!()
+        ),
+        label_rows!(""),
+        "DROP TRIGGER threads_after_insert;
+         DROP TRIGGER threads_after_update;
+         DROP TRIGGER threads_after_move;
+         DROP TRIGGER threads_after_delete;
+         CREATE TRIGGER threads_after_insert AFTER INSERT ON messages BEGIN ",
+        rebuild_views!("NEW.account_id", "NEW.gm_thrid"),
+        " END;
+         CREATE TRIGGER threads_after_update AFTER UPDATE OF gm_thrid, flags, labels, subject,
+             from_addr, internal_date, body_text, body_state, removed_at ON messages BEGIN ",
+        rebuild_views!("NEW.account_id", "NEW.gm_thrid"),
+        " END;
+         CREATE TRIGGER threads_after_move AFTER UPDATE OF gm_thrid ON messages
+             WHEN OLD.gm_thrid IS NOT NEW.gm_thrid BEGIN ",
+        rebuild_views!("OLD.account_id", "OLD.gm_thrid"),
+        " END;
+         CREATE TRIGGER threads_after_delete AFTER DELETE ON messages BEGIN ",
+        rebuild_views!("OLD.account_id", "OLD.gm_thrid"),
+        " END;
+         -- Moving between tabs changes one column of the row, so the row is
+         -- not built again.
+         CREATE TRIGGER threads_after_category AFTER UPDATE OF category ON messages BEGIN
+             UPDATE threads SET category = ",
+        newest_category!("NEW.account_id", "NEW.gm_thrid"),
+        " WHERE account_id = NEW.account_id AND gm_thrid = NEW.gm_thrid;
+         END;"
+    ),
 ];
 
 pub fn latest_version() -> u32 {
@@ -279,6 +477,7 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
 fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
     // The triggers call it, so it must be there before any write.
     super::preview::register(conn)?;
+    super::labels::register(conn)?;
     let found = current_version(conn)?;
     let known = migrations.len() as u32;
     if found > known {
@@ -418,5 +617,47 @@ mod tests {
             migrate(&mut conn),
             Err(StoreError::NewerSchema { found: 99, .. })
         ));
+    }
+
+    /// The database of the step 9 build, with mail in it, gets its views.
+    #[test]
+    fn labels_upgrade_from_version_7_fills_the_views_and_keeps_the_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..7]).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO accounts (email) VALUES ('a@example.test');
+               INSERT INTO messages (account_id, gm_msgid, gm_thrid, labels, subject, internal_date)
+               VALUES (1, 1, 10, '\\Inbox' || char(10) || 'Work', 'kept', 100),
+                      (1, 2, 10, '\\Sent' || char(10) || 'Say \"hi\"', 'x', 200),
+                      (1, 3, 11, 'Work', 'y', 300);"#,
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 8);
+        let rows = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            rows(
+                "SELECT gm_thrid || ' ' || in_inbox || sent || category || ' ' || msg_count
+                   FROM threads ORDER BY gm_thrid"
+            ),
+            ["10 110 2", "11 000 1"]
+        );
+        assert_eq!(
+            rows(
+                "SELECT label || ' ' || gm_thrid || ' ' || last_date FROM thread_labels
+                  ORDER BY label, gm_thrid"
+            ),
+            ["Say \"hi\" 10 200", "Work 10 200", "Work 11 300"]
+        );
+        assert_eq!(
+            rows("SELECT subject FROM messages WHERE gm_msgid = 1"),
+            ["kept"]
+        );
     }
 }

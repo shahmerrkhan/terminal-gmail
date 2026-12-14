@@ -42,8 +42,8 @@ use crate::store::Store;
 use crate::store::messages::ServerRow;
 
 use super::initial::{
-    Listed, Summary, SyncError, all_mail_name, classify, count, download_listed, examine_mailbox,
-    flags_of, is_pushed_line, labels_of,
+    Listed, Summary, SyncError, classify, count, download_listed, examine_mailbox, flags_of,
+    is_pushed_line, labels_of, list_folders,
 };
 use super::pacing::Pacing;
 
@@ -73,6 +73,8 @@ pub enum FullReason {
     Reconnect,
     /// Gmail pushed an EXPUNGE while idling: mail left All Mail (step 8b).
     Expunge,
+    /// A label was renamed or deleted, which may move no change number.
+    LabelsChanged,
 }
 
 /// Why a pass runs. Decides whether it starts with a full ID check.
@@ -126,6 +128,10 @@ pub struct PassSummary {
     /// Gmail pushed a changed message while the pass was fetching. It may not
     /// be in what the pass read, so another pass is due.
     pub pushed_during: bool,
+    /// The saved label list changed.
+    pub labels_changed: bool,
+    /// Messages that moved to another tab. Set by `watch`, not by the pass.
+    pub categories_changed: u32,
 }
 
 /// Runs one catch-up pass. `first_in_run` is true for the first pass after the
@@ -159,7 +165,9 @@ pub async fn run_pass_for<S: Secure>(
         Some(p) if p.complete => p,
         _ => return Err(SyncError::FirstDownloadUnfinished),
     };
-    let folder = all_mail_name(session).await?;
+    let folders = list_folders(session).await?;
+    let label_gone = store.labels_disappeared(account_id, &folders.labels)?;
+    let folder = folders.all_mail;
     let mailbox = examine_mailbox(session, &folder).await?;
     // Read once, now. This is the number that is saved at the end.
     let start_number = mailbox.highest_modseq.ok_or(SyncError::NoChangeNumber)?;
@@ -227,6 +235,8 @@ pub async fn run_pass_for<S: Secure>(
         Some(FullReason::NoBaseline)
     } else if let Some(forced) = kind.forced_check() {
         Some(forced)
+    } else if label_gone {
+        Some(FullReason::LabelsChanged)
     } else if now - state.last_full_check >= FULL_CHECK_EVERY_SECS {
         Some(FullReason::SixHours)
     } else {
@@ -254,6 +264,12 @@ pub async fn run_pass_for<S: Secure>(
         .await?;
         out.removals_skipped = !finished;
         baseline_ok |= finished;
+    }
+
+    // The new label list is saved only once the mail has been read again for
+    // a label that is gone; otherwise the next pass still sees the difference.
+    if !(label_gone && out.removals_skipped) {
+        out.labels_changed = store.save_label_list(account_id, &folders.labels)?;
     }
 
     // 3. The number, last. Everything new is stored, or nothing moves.
