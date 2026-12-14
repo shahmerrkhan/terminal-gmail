@@ -1,4 +1,4 @@
-//! The state of the inbox screen: what is selected, what is on screen, and
+//! The state of the screen: what is selected, what is on screen, and
 //! what the keys and the mouse do. Nothing here touches the terminal, so all
 //! of it can be tested.
 //!
@@ -14,41 +14,60 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
-use crate::store::threads::ThreadRow;
+use super::{sidebar, tabs};
+use crate::store::labels::{Category, Label};
+use crate::store::threads::{ThreadRow, View};
 use crate::store::{Store, StoreError};
 use crate::sync::runner::SyncStatus;
 
 /// Where the list comes from. The database in the program, a plain list in
 /// the tests.
 pub trait RowSource {
-    fn count(&self) -> Result<usize, StoreError>;
-    fn page(&self, offset: usize, limit: usize) -> Result<Vec<ThreadRow>, StoreError>;
-    fn thread(&self, gm_thrid: u64) -> Result<Option<ThreadRow>, StoreError>;
+    fn count(&self, view: &View) -> Result<usize, StoreError>;
+    fn page(&self, view: &View, offset: usize, limit: usize) -> Result<Vec<ThreadRow>, StoreError>;
+    fn thread(&self, view: &View, gm_thrid: u64) -> Result<Option<ThreadRow>, StoreError>;
     /// How many rows come before this position.
-    fn position(&self, key: (i64, i64)) -> Result<usize, StoreError>;
+    fn position(&self, view: &View, key: (i64, i64)) -> Result<usize, StoreError>;
+    /// The inbox tabs that have mail.
+    fn tabs(&self) -> Result<Vec<Category>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The user's labels.
+    fn labels(&self) -> Result<Vec<Label>, StoreError> {
+        Ok(Vec::new())
+    }
 }
 
-/// The inbox of one account in a (read-only) database connection.
+/// One account in a (read-only) database connection.
 pub struct StoreSource<'a> {
     pub store: &'a Store,
     pub account_id: i64,
 }
 
 impl RowSource for StoreSource<'_> {
-    fn count(&self) -> Result<usize, StoreError> {
-        self.store.inbox_count(self.account_id)
+    fn count(&self, view: &View) -> Result<usize, StoreError> {
+        self.store.view_count(self.account_id, view)
     }
 
-    fn page(&self, offset: usize, limit: usize) -> Result<Vec<ThreadRow>, StoreError> {
-        self.store.inbox_page(self.account_id, offset, limit)
+    fn page(&self, view: &View, offset: usize, limit: usize) -> Result<Vec<ThreadRow>, StoreError> {
+        self.store.view_page(self.account_id, view, offset, limit)
     }
 
-    fn thread(&self, gm_thrid: u64) -> Result<Option<ThreadRow>, StoreError> {
-        self.store.inbox_thread(self.account_id, gm_thrid)
+    fn thread(&self, view: &View, gm_thrid: u64) -> Result<Option<ThreadRow>, StoreError> {
+        self.store.view_thread(self.account_id, view, gm_thrid)
     }
 
-    fn position(&self, key: (i64, i64)) -> Result<usize, StoreError> {
-        self.store.inbox_position(self.account_id, key)
+    fn position(&self, view: &View, key: (i64, i64)) -> Result<usize, StoreError> {
+        self.store.view_position(self.account_id, view, key)
+    }
+
+    fn tabs(&self) -> Result<Vec<Category>, StoreError> {
+        let found = self.store.tabs_with_mail(self.account_id)?;
+        Ok(found.into_iter().map(|(category, _)| category).collect())
+    }
+
+    fn labels(&self) -> Result<Vec<Label>, StoreError> {
+        self.store.label_list(self.account_id)
     }
 }
 
@@ -72,6 +91,7 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const WHEEL_ROWS: usize = 3;
 pub const CONNECTING: &str = "Trying to connect...";
 const NOT_YET: &str = "Reading mail is not built yet.";
+const START_VIEW: View = View::Inbox(Some(Category::Primary));
 
 pub struct App {
     pub own_address: String,
@@ -91,6 +111,15 @@ pub struct App {
     list_height: usize,
     selected_key: Option<(i64, i64)>,
     last_click: Option<(usize, Instant)>,
+    view: View,
+    /// The screen's size. A width of 0 (never set) has no sidebar.
+    width: u16,
+    height: u16,
+    tabs: Vec<Category>,
+    side: Vec<sidebar::Entry>,
+    side_focus: bool,
+    cursor: usize,
+    side_top: usize,
 }
 
 impl App {
@@ -110,7 +139,60 @@ impl App {
             list_height: 0,
             selected_key: None,
             last_click: None,
+            view: START_VIEW,
+            width: 0,
+            height: 0,
+            tabs: Vec::new(),
+            side: sidebar::entries(&[]),
+            side_focus: false,
+            cursor: 0,
+            side_top: 0,
         }
+    }
+
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    pub fn side_entries(&self) -> &[sidebar::Entry] {
+        &self.side
+    }
+
+    pub fn sidebar_focused(&self) -> bool {
+        self.side_focus
+    }
+
+    /// The sidebar line the keyboard is on.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn side_top(&self) -> usize {
+        self.side_top
+    }
+
+    /// Columns the sidebar takes beside the list.
+    pub fn sidebar_width(&self) -> u16 {
+        if self.width >= sidebar::MIN_SCREEN {
+            sidebar::COLUMNS
+        } else {
+            0
+        }
+    }
+
+    /// The tabs to draw and the current one. `None`: no tab line (not in the
+    /// inbox, or only Primary has mail).
+    pub fn tab_line(&self) -> Option<(&[Category], Category)> {
+        match self.view {
+            View::Inbox(Some(current)) if self.tabs.iter().any(|c| *c != Category::Primary) => {
+                Some((&self.tabs, current))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_width(&mut self, width: u16) {
+        self.width = width;
     }
 
     pub fn total(&self) -> usize {
@@ -164,8 +246,10 @@ impl App {
 
     /// The screen has a new size. `height` counts the status line too.
     pub fn resize(&mut self, height: u16, src: &dyn RowSource) {
-        self.list_height = usize::from(height).saturating_sub(1);
+        self.height = height;
+        self.lay_out();
         self.keep_in_range();
+        self.scroll_side();
         self.load(src);
     }
 
@@ -175,12 +259,102 @@ impl App {
             return None;
         }
         Some(if self.downloaded {
-            "Your inbox is empty."
+            match self.view {
+                View::Inbox(_) => "Your inbox is empty.",
+                View::Starred => "No starred mail.",
+                View::Sent => "No sent mail.",
+                View::AllMail => "No mail.",
+                View::Label(_) => "No conversations with this label.",
+            }
         } else if matches!(self.status, SyncStatus::Offline { .. }) {
             "Offline. Nothing is saved yet."
         } else {
             "Downloading your mail..."
         })
+    }
+
+    fn lay_out(&mut self) {
+        let lines = 1 + usize::from(self.tab_line().is_some());
+        self.list_height = usize::from(self.height).saturating_sub(lines);
+    }
+
+    /// Keeps the sidebar's cursor on screen.
+    fn scroll_side(&mut self) {
+        let h = usize::from(self.height).saturating_sub(1).max(1);
+        self.cursor = self.cursor.min(self.side.len().saturating_sub(1));
+        if self.cursor < self.side_top {
+            self.side_top = self.cursor;
+        } else if self.cursor >= self.side_top + h {
+            self.side_top = self.cursor + 1 - h;
+        }
+        self.side_top = self.side_top.min(self.side.len().saturating_sub(h));
+    }
+
+    /// The sidebar line of the current view.
+    fn view_line(&self) -> usize {
+        self.side
+            .iter()
+            .position(|e| match (&e.view, &self.view) {
+                (Some(View::Inbox(_)), View::Inbox(_)) => true,
+                (Some(view), now) => view == now,
+                (None, _) => false,
+            })
+            .unwrap_or(0)
+    }
+
+    /// Changes what the list shows, from its top. Call `refresh` after it.
+    fn set_view(&mut self, view: View) {
+        self.view = view;
+        self.selected = 0;
+        self.top = 0;
+        self.selected_key = None;
+        self.window.clear();
+        self.last_click = None;
+    }
+
+    fn open_view(&mut self, view: View, src: &dyn RowSource) {
+        self.side_focus = false;
+        if view != self.view {
+            self.set_view(view);
+        }
+        self.refresh(src);
+    }
+
+    /// Reads the label list and which tabs have mail, and leaves a view or a
+    /// tab that is gone.
+    fn refresh_places(&mut self, src: &dyn RowSource) -> Result<(), StoreError> {
+        // The cursor stays on its entry when labels come and go.
+        let under_cursor = self.side.get(self.cursor).and_then(|e| e.view.clone());
+        self.side = sidebar::entries(&src.labels()?);
+        self.tabs = src.tabs()?;
+        if matches!(self.view, View::Label(_))
+            && !self
+                .side
+                .iter()
+                .any(|e| e.view.as_ref() == Some(&self.view))
+        {
+            self.set_view(START_VIEW);
+        }
+        if let View::Inbox(Some(current)) = self.view
+            && let Some(&first) = self.tabs.first()
+            && !self.tabs.contains(&current)
+        {
+            self.set_view(View::Inbox(Some(first)));
+        }
+        self.cursor = self
+            .side
+            .iter()
+            .position(|e| self.side_focus && e.view.is_some() && e.view == under_cursor)
+            .unwrap_or_else(|| {
+                if self.side_focus {
+                    self.cursor
+                } else {
+                    self.view_line()
+                }
+            });
+        self.lay_out();
+        self.scroll_side();
+        Ok(())
     }
 
     fn max_top(&self) -> usize {
@@ -222,7 +396,7 @@ impl App {
             self.window_start <= self.top && self.window_start + self.window.len() >= need_end;
         if !covered {
             let start = self.top.saturating_sub(h);
-            match src.page(start, h * 3) {
+            match src.page(&self.view, start, h * 3) {
                 Ok(rows) => {
                     self.window = rows;
                     self.window_start = start;
@@ -243,7 +417,10 @@ impl App {
     /// What was selected stays selected; at the very top, the view stays at
     /// the top so new mail shows.
     pub fn refresh(&mut self, src: &dyn RowSource) {
-        let total = match src.count() {
+        let total = match self
+            .refresh_places(src)
+            .and_then(|()| src.count(&self.view))
+        {
             Ok(total) => total,
             Err(error) => {
                 log::error!("ui: could not count the list: {error}");
@@ -263,10 +440,13 @@ impl App {
             return;
         }
         if !following_top && let Some(key) = key {
-            let found = match u64::try_from(key.1).ok().map(|id| src.thread(id)) {
-                Some(Ok(Some(row))) => src.position(row.key()),
-                // Gone from the inbox: the next row takes its place.
-                _ => src.position(key),
+            let found = match u64::try_from(key.1)
+                .ok()
+                .map(|id| src.thread(&self.view, id))
+            {
+                Some(Ok(Some(row))) => src.position(&self.view, row.key()),
+                // Gone from the view: the next row takes its place.
+                _ => src.position(&self.view, key),
             };
             if let Ok(position) = found {
                 self.selected = position;
@@ -304,11 +484,75 @@ impl App {
                 Action::None
             };
         }
-        let page = self.list_height.max(1);
         match key.code {
             KeyCode::Char('q') if !ctrl => return Action::Quit,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('r') if !ctrl => return Action::Retry,
+            KeyCode::Esc => self.open_view(START_VIEW, src),
+            _ if self.side_focus => self.on_side_key(key.code, ctrl, src),
+            _ => self.on_list_key(key.code, ctrl, src),
+        }
+        Action::None
+    }
+
+    fn on_side_key(&mut self, code: KeyCode, ctrl: bool, src: &dyn RowSource) {
+        match code {
+            KeyCode::Char('j') | KeyCode::Down if !ctrl => self.move_cursor(true),
+            KeyCode::Char('k') | KeyCode::Up if !ctrl => self.move_cursor(false),
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.cursor = 0;
+                self.scroll_side();
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                let last = self.side.iter().rposition(|e| e.view.is_some());
+                self.cursor = last.unwrap_or(0);
+                self.scroll_side();
+            }
+            KeyCode::Enter | KeyCode::Right => self.open_entry(self.cursor, src),
+            KeyCode::Char('l') if !ctrl => self.open_entry(self.cursor, src),
+            _ => {}
+        }
+    }
+
+    /// To the next line that can be opened, if there is one.
+    fn move_cursor(&mut self, down: bool) {
+        let opens = |i: &usize| self.side[*i].view.is_some();
+        let next = if down {
+            (self.cursor + 1..self.side.len()).find(opens)
+        } else {
+            (0..self.cursor).rev().find(opens)
+        };
+        if let Some(next) = next {
+            self.cursor = next;
+            self.scroll_side();
+        }
+    }
+
+    fn open_entry(&mut self, index: usize, src: &dyn RowSource) {
+        if let Some(view) = self.side.get(index).and_then(|e| e.view.clone()) {
+            // Inbox again keeps the tab.
+            let same_inbox = matches!(view, View::Inbox(_)) && matches!(self.view, View::Inbox(_));
+            self.open_view(if same_inbox { self.view.clone() } else { view }, src);
+        }
+    }
+
+    fn change_tab(&mut self, forward: bool, src: &dyn RowSource) {
+        let Some((shown, current)) = self.tab_line() else {
+            return;
+        };
+        let at = shown.iter().position(|c| *c == current).unwrap_or(0);
+        let step = if forward { 1 } else { shown.len() - 1 };
+        let next = shown[(at + step) % shown.len()];
+        self.open_view(View::Inbox(Some(next)), src);
+    }
+
+    fn on_list_key(&mut self, code: KeyCode, ctrl: bool, src: &dyn RowSource) {
+        let page = self.list_height.max(1);
+        match code {
+            KeyCode::Tab => self.change_tab(true, src),
+            KeyCode::BackTab => self.change_tab(false, src),
+            KeyCode::Left => self.focus_sidebar(),
+            KeyCode::Char('h') if !ctrl => self.focus_sidebar(),
             KeyCode::Char('j') | KeyCode::Down if !ctrl => self.move_by(1, src),
             KeyCode::Char('k') | KeyCode::Up if !ctrl => self.move_by(-1, src),
             KeyCode::PageDown => self.move_by(to_isize(page), src),
@@ -320,36 +564,75 @@ impl App {
             KeyCode::Enter => self.open_selected(),
             _ => {}
         }
-        Action::None
     }
 
-    fn on_mouse(&mut self, mouse: MouseEvent, now: Instant, _src: &dyn RowSource) -> Action {
+    fn focus_sidebar(&mut self) {
+        self.side_focus = true;
+        self.cursor = self.view_line();
+        self.scroll_side();
+    }
+
+    fn on_mouse(&mut self, mouse: MouseEvent, now: Instant, src: &dyn RowSource) -> Action {
         if self.help {
             if matches!(mouse.kind, MouseEventKind::Down(_)) {
                 self.help = false;
             }
             return Action::None;
         }
+        let beside = self.sidebar_width();
+        let in_sidebar = if beside > 0 {
+            mouse.column < beside
+        } else {
+            self.side_focus
+        };
+        let row = usize::from(mouse.row);
         match mouse.kind {
+            MouseEventKind::ScrollDown if in_sidebar => self.move_cursor(true),
+            MouseEventKind::ScrollUp if in_sidebar => self.move_cursor(false),
             MouseEventKind::ScrollDown => self.scroll_view(to_isize(WHEEL_ROWS)),
             MouseEventKind::ScrollUp => self.scroll_view(-to_isize(WHEEL_ROWS)),
-            MouseEventKind::Down(MouseButton::Left) => {
-                let row = usize::from(mouse.row);
-                let index = self.top + row;
-                if row < self.list_height && index < self.total {
-                    self.select(index);
-                    let double = self.last_click.is_some_and(|(at, when)| {
-                        at == index && now.duration_since(when) < DOUBLE_CLICK
-                    });
-                    self.last_click = if double { None } else { Some((index, now)) };
-                    if double {
-                        self.open_selected();
-                    }
+            MouseEventKind::Down(MouseButton::Left) if in_sidebar => {
+                if row + 1 < usize::from(self.height) {
+                    self.open_entry(self.side_top + row, src);
                 }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.side_focus = false;
+                self.click_list(mouse.column.saturating_sub(beside), row, now, src);
             }
             _ => {}
         }
         Action::None
+    }
+
+    /// A click right of the sidebar, `column` counted from the list's edge.
+    fn click_list(&mut self, column: u16, row: usize, now: Instant, src: &dyn RowSource) {
+        let mut row = row;
+        if let Some((shown, current)) = self.tab_line() {
+            let Some(below) = row.checked_sub(1) else {
+                let columns = usize::from(self.width.saturating_sub(self.sidebar_width()));
+                let column = usize::from(column);
+                let hit = tabs::spans(shown, current, columns)
+                    .into_iter()
+                    .find(|(_, x, text)| (*x..*x + super::text::width(text)).contains(&column));
+                if let Some((category, ..)) = hit {
+                    self.open_view(View::Inbox(Some(category)), src);
+                }
+                return;
+            };
+            row = below;
+        }
+        let index = self.top + row;
+        if row < self.list_height && index < self.total {
+            self.select(index);
+            let double = self
+                .last_click
+                .is_some_and(|(at, when)| at == index && now.duration_since(when) < DOUBLE_CLICK);
+            self.last_click = if double { None } else { Some((index, now)) };
+            if double {
+                self.open_selected();
+            }
+        }
     }
 
     fn open_selected(&mut self) {
@@ -438,11 +721,16 @@ pub(crate) mod tests {
     }
 
     impl RowSource for Fake {
-        fn count(&self) -> Result<usize, StoreError> {
+        fn count(&self, _: &View) -> Result<usize, StoreError> {
             Ok(self.rows.borrow().len())
         }
 
-        fn page(&self, offset: usize, limit: usize) -> Result<Vec<ThreadRow>, StoreError> {
+        fn page(
+            &self,
+            _: &View,
+            offset: usize,
+            limit: usize,
+        ) -> Result<Vec<ThreadRow>, StoreError> {
             let rows = self.rows.borrow();
             let page: Vec<_> = rows.iter().skip(offset).take(limit).cloned().collect();
             self.read.set(self.read.get() + page.len());
@@ -450,7 +738,7 @@ pub(crate) mod tests {
             Ok(page)
         }
 
-        fn thread(&self, id: u64) -> Result<Option<ThreadRow>, StoreError> {
+        fn thread(&self, _: &View, id: u64) -> Result<Option<ThreadRow>, StoreError> {
             Ok(self
                 .rows
                 .borrow()
@@ -459,7 +747,7 @@ pub(crate) mod tests {
                 .cloned())
         }
 
-        fn position(&self, key: (i64, i64)) -> Result<usize, StoreError> {
+        fn position(&self, _: &View, key: (i64, i64)) -> Result<usize, StoreError> {
             Ok(self.rows.borrow().iter().filter(|r| r.key() > key).count())
         }
     }

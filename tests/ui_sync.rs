@@ -17,6 +17,7 @@ use terminal_gmail::imap::ImapError;
 use terminal_gmail::imap::connect::{ByteCounter, Counted, login};
 use terminal_gmail::secrets::{AppPassword, key_from_passphrase};
 use terminal_gmail::store::Store;
+use terminal_gmail::store::labels::Category;
 use terminal_gmail::sync::IdleConfig;
 use terminal_gmail::sync::budget::{Limits, ManualClock};
 use terminal_gmail::sync::runner::{Control, Ctx, SyncMsg, SyncStatus, run};
@@ -93,6 +94,7 @@ fn idle_config() -> IdleConfig {
         backoff_start: Duration::from_millis(10),
         backoff_max: Duration::from_millis(40),
         sleep_gap: Duration::from_secs(60),
+        categories_every: Duration::from_secs(600),
     }
 }
 
@@ -347,6 +349,32 @@ async fn ui_sync_new_mail_tells_the_screen_to_read_again() {
     })
     .await;
     assert_eq!(e.store.account_message_count(e.account).unwrap(), 5);
+}
+
+#[tokio::test]
+async fn ui_sync_a_move_between_tabs_alone_tells_the_screen_to_read_again() {
+    let e = env("tabmove");
+    let mut seen = Vec::new();
+    drive(&e, short_backoff(), || async {
+        wait_for_status(&e, &mut seen, "up to date", |s| *s == SyncStatus::UpToDate).await;
+        drain(&e, &mut seen);
+        seen.clear();
+        {
+            let mut st = e.state.lock().unwrap();
+            st.by_uid(10).categories = vec!["social"];
+            // A push that changes no flag or label of any mail.
+            st.push_flag_change(1_000_010, &["\\Seen"]);
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while !seen.contains(&SyncMsg::Changed) {
+            drain(&e, &mut seen);
+            assert!(Instant::now() < end, "no Changed after a tab move");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let tabs = e.store.tabs_with_mail(e.account).unwrap();
+    assert!(tabs.iter().any(|t| t.0 == Category::Social), "{tabs:?}");
 }
 
 #[tokio::test]

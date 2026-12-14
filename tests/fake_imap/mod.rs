@@ -141,6 +141,8 @@ pub struct GmailOptions {
     pub user_label_on_inbox: bool,
     /// GUESS (see above): off, so `X-GM-LABELS \Inbox` finds nothing.
     pub label_search_finds_inbox: bool,
+    /// GUESS: `UID SEARCH X-GM-RAW` is answered with NO.
+    pub refuse_raw_search: bool,
     /// Removing a label is refused.
     pub refuse_removal: bool,
     /// Adding a label with the plain `\Inbox` form is refused (the quoted
@@ -175,6 +177,7 @@ impl Default for GmailOptions {
             hide_inbox_label: false,
             user_label_on_inbox: false,
             label_search_finds_inbox: false,
+            refuse_raw_search: false,
             refuse_removal: false,
             refuse_restore_atom: false,
             refuse_restore: false,
@@ -219,6 +222,10 @@ pub struct GmailMessage {
     /// The parts of the message, in order. One part is a plain message; more
     /// than one is a multipart message. Section numbers are 1, 2, ...
     pub parts: Vec<FakePart>,
+    /// The words of the `category:` searches that find this message while it
+    /// is in the inbox. GUESS beyond the word itself: the real run showed one
+    /// mail can be in two.
+    pub categories: Vec<&'static str>,
 }
 
 /// One part of a fake message. `body` is stored the way the server holds it,
@@ -266,6 +273,7 @@ impl GmailMessage {
             in_inbox: false,
             modseq: 50,
             extra_labels: Vec::new(),
+            categories: Vec::new(),
             flags: vec!["\\Seen"],
             internal_date: format!("{:02}-Nov-2026 10:00:00 +0000", 1 + all_uid % 28),
             headers: vec![
@@ -300,6 +308,13 @@ pub struct StoreCall {
 pub struct GmailState {
     pub messages: Vec<GmailMessage>,
     pub modseq: u64,
+    /// The user's folders in `LIST`: attributes, and the name as written
+    /// between the quotes (UTF-7 and IMAP escapes included).
+    pub labels: Vec<(&'static str, &'static str)>,
+    /// `LIST` sends its lines and then answers NO.
+    pub refuse_list: bool,
+    /// The search for this category is answered with NO.
+    pub refuse_category: Option<&'static str>,
     /// Every command line the client sent, tag removed.
     pub commands: Vec<String>,
     pub stores: Vec<StoreCall>,
@@ -611,6 +626,9 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
     let state = Arc::new(Mutex::new(GmailState {
         messages,
         modseq: 200,
+        labels: vec![("\\HasNoChildren", "Secret Project")],
+        refuse_list: false,
+        refuse_category: None,
         commands: Vec::new(),
         stores: Vec::new(),
         unselected_refusals: 0,
@@ -915,6 +933,13 @@ fn search(rest: &str, options: &GmailOptions, st: &GmailState, folder: FakeFolde
             .filter(|(u, _)| in_set(arg, *u, max))
             .map(|(u, _)| *u)
             .collect(),
+        "X-GM-RAW" => {
+            let word = arg
+                .trim_matches('"')
+                .strip_prefix("in:inbox category:")
+                .unwrap_or("");
+            keep(&|m| m.in_inbox && m.categories.contains(&word))
+        }
         "X-GM-LABELS" => match arg {
             "\\Inbox" | "\"\\\\Inbox\"" if options.label_search_finds_inbox => {
                 keep(&|m| m.in_inbox)
@@ -1065,6 +1090,12 @@ fn gmail_reply(
             options.features
         )
     } else if upper.starts_with("LIST ") {
+        let user: String = st
+            .labels
+            .iter()
+            .map(|(marks, name)| format!("* LIST ({marks}) \"/\" \"{name}\"\r\n"))
+            .collect();
+        let end = if st.refuse_list { "NO" } else { "OK" };
         format!(
             "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
              * LIST (\\Noselect \\HasChildren) \"/\" \"[Gmail]\"\r\n\
@@ -1075,8 +1106,7 @@ fn gmail_reply(
              * LIST (\\HasNoChildren \\Junk) \"/\" \"[Gmail]/Spam\"\r\n\
              * LIST (\\Flagged \\HasNoChildren) \"/\" \"[Gmail]/Starred\"\r\n\
              * LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Bin\"\r\n\
-             * LIST (\\HasNoChildren) \"/\" \"Secret Project\"\r\n\
-             {tag} OK Success\r\n",
+             {user}{tag} {end} Success\r\n",
             options.all_mail_name
         )
     } else if upper.starts_with("STATUS ") {
@@ -1114,6 +1144,12 @@ fn gmail_reply(
              {tag} OK [{mode} completed\r\n",
             options.uid_validity, st.modseq
         )
+    } else if (options.refuse_raw_search && upper.starts_with("UID SEARCH X-GM-RAW"))
+        || st.refuse_category.is_some_and(|word| {
+            upper.ends_with(&format!("CATEGORY:{}\"", word.to_ascii_uppercase()))
+        })
+    {
+        format!("{tag} NO [CANNOT] search refused\r\n")
     } else if upper.starts_with("UID SEARCH") {
         let uids: Vec<String> = search(rest, options, st, folder)
             .iter()

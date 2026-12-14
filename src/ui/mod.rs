@@ -8,7 +8,9 @@
 pub mod app;
 pub mod list;
 pub mod setup;
+pub mod sidebar;
 pub mod status;
+pub mod tabs;
 pub mod terminal;
 pub mod text;
 
@@ -175,6 +177,7 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
     let mut screen =
         terminal::Screen::enter().map_err(|e| format!("Could not use the terminal: {e}"))?;
     let mut size = screen.size().map_err(|e| e.to_string())?;
+    app.set_width(size.width);
     app.resize(size.height, &src);
 
     let mut pending = false;
@@ -184,6 +187,7 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         let now_size = screen.size().map_err(|e| e.to_string())?;
         if now_size != size {
             size = now_size;
+            app.set_width(size.width);
             app.resize(size.height, &src);
         }
         let now = chrono::Local::now().timestamp();

@@ -38,6 +38,7 @@ use crate::imap::ImapError;
 use crate::imap::connect::Secure;
 use crate::store::Store;
 
+use super::categories;
 use super::incremental::{PassKind, PassSummary, run_pass_for};
 use super::initial::SyncError;
 use super::pacing::Pacing;
@@ -61,6 +62,9 @@ pub struct IdleConfig {
     /// If the wall clock ran this much longer than the program's own clock
     /// during one IDLE, the computer slept and the connection is dead.
     pub sleep_gap: Duration,
+    /// The tabs are asked for again after this long even if nothing changed: a
+    /// move between tabs may change nothing else.
+    pub categories_every: Duration,
 }
 
 impl IdleConfig {
@@ -75,6 +79,7 @@ impl IdleConfig {
             backoff_start: Duration::from_secs(2),
             backoff_max: Duration::from_secs(60),
             sleep_gap: Duration::from_secs(60),
+            categories_every: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -216,6 +221,8 @@ where
     // The pass about to run was started by a line that arrived while busy.
     let mut catching_up = false;
     let mut empty_catch_ups = 0u32;
+    // When the tabs were last asked for on this connection.
+    let mut categories_at: Option<Instant> = None;
     loop {
         if session.is_none() {
             if losses >= 2 {
@@ -225,6 +232,7 @@ where
             log::info!("watch: reconnected");
             on_event(WatchEvent::Reconnected);
             why = Why::Reconnect;
+            categories_at = None;
         }
         let live = session.as_mut().expect("session was just set");
         log::info!("watch: check started by {}", trigger_word(why, catching_up));
@@ -233,7 +241,26 @@ where
         take_missed(&queue);
         let pushed_during;
         match run_pass_for(live, store, account_id, pacing, why.kind()).await {
-            Ok(summary) => {
+            Ok(mut summary) => {
+                let changed = summary.changed_rows > 0
+                    || summary.new_found > 0
+                    || summary.marked_removed > 0
+                    || summary.revived > 0;
+                let due = categories_at.is_none_or(|at| at.elapsed() >= config.categories_every);
+                let mut lost = false;
+                if changed || due {
+                    match categories::refresh(live, store, account_id, &mut summary.pushed_during)
+                        .await
+                    {
+                        Ok(moved) => summary.categories_changed = moved.unwrap_or(0),
+                        Err(SyncError::Connection) => lost = true,
+                        Err(error) => return Err(WatchError::Sync(error)),
+                    }
+                    categories_at = Some(Instant::now());
+                    pacing
+                        .record_traffic()
+                        .map_err(|e| WatchError::Sync(e.into()))?;
+                }
                 pushed_during = summary.pushed_during;
                 let empty = summary.changed_rows == 0
                     && summary.new_found == 0
@@ -244,6 +271,13 @@ where
                     0
                 };
                 on_event(WatchEvent::Pass { why, summary });
+                if lost {
+                    *session = None;
+                    losses += 1;
+                    log::warn!("watch: connection lost while reading the tabs");
+                    on_event(WatchEvent::ConnectionLost);
+                    continue;
+                }
             }
             Err(SyncError::Connection) => {
                 *session = None;

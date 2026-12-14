@@ -25,6 +25,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 
 use crate::secrets::{self, DbKey, KeyStore, SecretsError, SystemKeyring};
 use crate::store::Store;
+use crate::store::labels::Category;
 use crate::store::messages::{NewMessage, body_state, flag};
 use crate::sync::runner::SyncStatus;
 use crate::ui::app::{App, Input, StoreSource};
@@ -482,6 +483,7 @@ fn open_like_the_program(
             account_id: account,
         };
         app.refresh(&src);
+        app.set_width(SCREEN.0);
         app.resize(SCREEN.1, &src);
     }
     let query = t.elapsed();
@@ -573,6 +575,42 @@ fn scroll_script(o: &mut Opened, refresh_every: Option<Duration>) -> Run {
     run
 }
 
+/// Spreads the mail over the five tabs, then times Tab: the key, the queries
+/// and the drawing.
+fn switch_tabs(o: &mut Opened, store: &Store, total: u32) -> Result<Stats, String> {
+    let by_uid = (1..=total)
+        .filter_map(|uid| {
+            let tab = Category::ALL[uid as usize % Category::ALL.len()];
+            (tab != Category::Primary).then_some((uid, tab))
+        })
+        .collect();
+    let began = Instant::now();
+    store
+        .save_categories(ACCOUNT, &by_uid)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "Moving mail into tabs: {:.1} s",
+        began.elapsed().as_secs_f64()
+    );
+    let mut terminal = sink_terminal();
+    let now = chrono::Local::now().timestamp();
+    let src = StoreSource {
+        store: &o.reader,
+        account_id: o.account,
+    };
+    o.app.refresh(&src);
+    let mut times = Vec::new();
+    for _ in 0..100 {
+        let began = Instant::now();
+        o.app.handle(key_event(KeyCode::Tab), began, &src);
+        draw(&mut terminal, &o.app, now);
+        times.push(began.elapsed());
+    }
+    let switch = stats(times);
+    show("switch tab + draw", switch);
+    Ok(switch)
+}
+
 struct InboxNumbers {
     open: Stats,
     scroll: Stats,
@@ -580,6 +618,7 @@ struct InboxNumbers {
     refresh_busy: Stats,
     memory_mb: u64,
     written_per_second: f64,
+    tabs: Stats,
 }
 
 fn inbox_numbers(work: &Work, key: &DbKey, total: u32) -> Result<InboxNumbers, String> {
@@ -613,6 +652,7 @@ fn inbox_numbers(work: &Work, key: &DbKey, total: u32) -> Result<InboxNumbers, S
         stats(alone.handle.clone()),
     );
     show("  of which drawing", stats(alone.draw.clone()));
+    let tabs = switch_tabs(&mut o, &store, total)?;
     // Scroll again while a second connection writes as fast as it can.
     let stop = Arc::new(AtomicBool::new(false));
     let written = Arc::new(AtomicU64::new(0));
@@ -665,6 +705,7 @@ fn inbox_numbers(work: &Work, key: &DbKey, total: u32) -> Result<InboxNumbers, S
         refresh_busy,
         memory_mb: memory,
         written_per_second: per_second,
+        tabs,
     })
 }
 
@@ -842,6 +883,7 @@ fn verdict(inbox: Option<&InboxNumbers>, startup: Option<&StartupNumbers>) {
             n.scroll_busy.p99,
             50.0,
         );
+        line("switch tab, p95", n.tabs.p95, 50.0);
         line(
             "refresh after sync said changed, p95 (own target)",
             n.refresh_busy.p95,
@@ -852,5 +894,4 @@ fn verdict(inbox: Option<&InboxNumbers>, startup: Option<&StartupNumbers>) {
             n.memory_mb, n.written_per_second
         );
     }
-    println!("  n/a     switching tabs: tabs arrive in step 10");
 }

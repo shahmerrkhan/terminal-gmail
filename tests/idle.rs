@@ -124,6 +124,7 @@ fn config() -> IdleConfig {
         backoff_start: Duration::from_millis(10),
         backoff_max: Duration::from_millis(40),
         sleep_gap: Duration::from_secs(60),
+        categories_every: Duration::from_secs(600),
     }
 }
 

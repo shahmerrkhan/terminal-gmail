@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use terminal_gmail::diagnose;
 use terminal_gmail::diagnose_changes;
+use terminal_gmail::diagnose_labels;
 use terminal_gmail::imap::ImapError;
 use terminal_gmail::imap::connect::{
     ByteCounter, GmailSession, GmailStream, Secure, connect_gmail, connect_gmail_counted, logout,
@@ -31,7 +32,7 @@ const HELP: &str = "\
 terminal-gmail - Gmail in your terminal
 
 Usage: terminal-gmail [OPTION]
-       terminal-gmail diagnose [--write | --changes [SECONDS]]
+       terminal-gmail diagnose [--write | --changes [SECONDS] | --labels]
        terminal-gmail import <mbox file> [--apply]
        terminal-gmail watch [SECONDS]
        terminal-gmail bench generate|startup|inbox|all [N]
@@ -39,6 +40,8 @@ Usage: terminal-gmail [OPTION]
 Commands:
   diagnose           Check what Gmail supports. Prints no mail content.
   diagnose --write   Also test label removal. Use a throwaway account only.
+  diagnose --labels  Count labels and try the category searches. Read-only, counts
+                     only.
   diagnose --changes [SECONDS]
                      Read-only look at how Gmail reports changes (CHANGEDSINCE and
                      IDLE). Waits while you change things from your phone (default
@@ -77,6 +80,7 @@ fn main() -> ExitCode {
         [] => run(Command::App),
         ["diagnose"] => run(Command::Diagnose { write: false }),
         ["diagnose", "--write"] => run(Command::Diagnose { write: true }),
+        ["diagnose", "--labels"] => run(Command::DiagnoseLabels),
         ["diagnose", "--changes"] => run(Command::DiagnoseChanges { seconds: None }),
         ["diagnose", "--changes", seconds] => match seconds.parse::<u64>() {
             Ok(n) if (30..=600).contains(&n) => run(Command::DiagnoseChanges { seconds: Some(n) }),
@@ -140,6 +144,7 @@ enum Command {
     App,
     Diagnose { write: bool },
     DiagnoseChanges { seconds: Option<u64> },
+    DiagnoseLabels,
     Import { path: PathBuf, apply: bool },
     Watch { seconds: Option<u64> },
 }
@@ -163,6 +168,7 @@ fn run(command: Command) -> ExitCode {
         Command::App => start(&dir),
         Command::Diagnose { write } => run_diagnose(&dir, write),
         Command::DiagnoseChanges { seconds } => run_diagnose_changes(&dir, seconds),
+        Command::DiagnoseLabels => run_diagnose_labels(&dir),
         Command::Import { path, apply } => run_import(&dir, &path, apply),
         Command::Watch { seconds } => run_watch(&dir, seconds),
     };
@@ -705,6 +711,29 @@ fn run_diagnose(dir: &Path, write: bool) -> Result<(), String> {
     })
 }
 
+/// `diagnose --labels`: step 10-0. Read-only, counts only. Uses the saved
+/// login.
+fn run_diagnose_labels(dir: &Path) -> Result<(), String> {
+    let (_store, _mode, saved) = open_account(dir)?;
+    let Some(SavedLogin {
+        address, password, ..
+    }) = saved
+    else {
+        return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
+    };
+    let runtime = new_runtime()?;
+    runtime.block_on(async {
+        println!("Logging in...");
+        let mut session = connect_gmail(&address, &password)
+            .await
+            .map_err(|e| e.to_string())?;
+        let result = diagnose_labels::run(&mut session).await;
+        logout(&mut session).await;
+        print!("{}", result.map_err(|e| e.to_string())?.render());
+        Ok(())
+    })
+}
+
 /// `diagnose --changes`: step 8-0. Read-only. Needs a terminal so you can
 /// press Enter when your phone is ready. Uses the saved login.
 fn run_diagnose_changes(dir: &Path, seconds: Option<u64>) -> Result<(), String> {
@@ -934,6 +963,7 @@ fn describe_pass(pass: &sync::PassSummary) -> String {
                 sync::FullReason::SixHours => "every 6 hours",
                 sync::FullReason::Reconnect => "after reconnect",
                 sync::FullReason::Expunge => "mail left All Mail",
+                sync::FullReason::LabelsChanged => "a label was renamed or deleted",
             };
             line.push_str(&format!(". Full check ({why})"));
             if pass.removals_skipped {

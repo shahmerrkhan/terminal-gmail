@@ -323,7 +323,8 @@ fn on_watch_event(ctx: &Ctx<'_>, event: &WatchEvent) {
     match event {
         WatchEvent::Idling => ctx.status(SyncStatus::UpToDate),
         WatchEvent::Pass { summary, .. } => {
-            if summary.saved + summary.updated + summary.revived + summary.marked_removed > 0 {
+            let mail = summary.saved + summary.updated + summary.revived + summary.marked_removed;
+            if mail + summary.categories_changed > 0 || summary.labels_changed {
                 ctx.send(SyncMsg::Changed);
             }
         }
