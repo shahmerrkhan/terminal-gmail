@@ -29,3 +29,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 webpki-roots = "1.0.12"
+encoding_rs = "0.8.44"
+html2text = { version = "0.17.4", features = ["css"] }
+open = "5.4.5"
+url = "2.5.9"

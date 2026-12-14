@@ -75,7 +75,10 @@ impl Drop for Screen {
 /// Threads that are not the screen's: a panic there must not wreck the
 /// screen, which the program tells about by the thread ending.
 fn is_background_thread(name: Option<&str>) -> bool {
-    matches!(name, Some("sync" | "input" | "forward" | "signals"))
+    matches!(
+        name,
+        Some("sync" | "input" | "forward" | "signals" | "render")
+    )
 }
 
 pub fn install_panic_hook() {
