@@ -6,6 +6,7 @@
 //! not. Attachment names are never read, so they cannot become paths.
 
 use async_imap::imap_proto::{BodyStructure, ContentEncoding};
+use encoding_rs::{Encoding, REPLACEMENT, UTF_8};
 
 use crate::store::messages::{clean_body, clean_line};
 
@@ -120,21 +121,32 @@ fn decode_word(text: &str) -> Option<(String, usize)> {
     Some((decode_charset(&bytes, charset).0, used))
 }
 
-/// Turns bytes into text. UTF-8, ASCII and the Latin-1 family are understood;
-/// anything else is read as UTF-8 with replacement characters. The flag says
-/// whether anything had to be replaced.
-pub fn decode_charset(bytes: &[u8], charset: &str) -> (String, bool) {
-    let name = charset.trim().trim_matches('"').to_ascii_lowercase();
+/// The encoding a character set name stands for, or `None` if it is not
+/// known. Plain ASCII (and no name at all) is read as UTF-8, which contains it.
+/// The Latin-1 names are read as windows-1252, as mail programs do, so curly
+/// quotes and dashes survive.
+pub fn charset_encoding(charset: &str) -> Option<&'static Encoding> {
+    let name = charset.trim().trim_matches('"');
+    // RFC 2231 allows a language after a `*`.
+    let name = name
+        .split('*')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     match name.as_str() {
-        "iso-8859-1" | "latin1" | "iso8859-1" | "windows-1252" | "cp1252" | "iso-8859-15" => {
-            (bytes.iter().map(|&b| char::from(b)).collect(), false)
-        }
-        _ => {
-            let text = String::from_utf8_lossy(bytes);
-            let lossy = text.contains('\u{fffd}');
-            (text.into_owned(), lossy)
-        }
+        "" | "us-ascii" | "ascii" => Some(UTF_8),
+        // `replacement` stands for sets nothing should decode: it would turn
+        // the whole text into one mark.
+        _ => Encoding::for_label(name.as_bytes()).filter(|e| *e != REPLACEMENT),
     }
+}
+
+/// Turns bytes into text. An unknown character set is read as UTF-8. The flag
+/// says whether anything had to be replaced.
+pub fn decode_charset(bytes: &[u8], charset: &str) -> (String, bool) {
+    let encoding = charset_encoding(charset).unwrap_or(UTF_8);
+    let (text, _, broken) = encoding.decode(bytes);
+    (text.into_owned(), broken)
 }
 
 /// Decodes base64, skipping anything that is not part of the alphabet. A
@@ -516,6 +528,103 @@ mod tests {
             decode_header_value("=?UTF-8?X?abc?= and =?broken"),
             "=?UTF-8?X?abc?= and =?broken"
         );
+    }
+
+    fn part(charset: &str, transfer: Transfer) -> TextPart {
+        TextPart {
+            section: "1".into(),
+            html: false,
+            transfer,
+            charset: charset.into(),
+            octets: 0,
+        }
+    }
+
+    #[test]
+    fn mime_curly_quotes_and_dashes_survive() {
+        // windows-1252 bytes, also under the Latin-1 name that mail often
+        // gives them.
+        for name in ["windows-1252", "Windows-1252", "cp1252", "iso-8859-1"] {
+            let raw = b"don\x92t \x93stop\x94 \x96 now\x97\x85";
+            let (text, broken) = decode_part(&part(name, Transfer::Plain), raw);
+            assert_eq!(
+                text,
+                "don\u{2019}t \u{201c}stop\u{201d} \u{2013} now\u{2014}\u{2026}"
+            );
+            assert!(!broken, "{name}");
+        }
+        assert_eq!(
+            decode_header_value("=?windows-1252?Q?It=92s_here?="),
+            "It\u{2019}s here"
+        );
+    }
+
+    #[test]
+    fn mime_older_arabic_and_japanese_encodings() {
+        for (name, raw, want) in [
+            ("windows-1256", &b"\xe3\xd1\xcd\xc8\xc7"[..], "مرحبا"),
+            ("iso-8859-6", &b"\xe5\xd1\xcd\xc8\xc7"[..], "مرحبا"),
+            ("shift_jis", &b"\x93\xfa\x96\x7b\x8c\xea"[..], "日本語"),
+            ("euc-jp", &b"\xc6\xfc\xcb\xdc\xb8\xec"[..], "日本語"),
+            ("iso-2022-jp", &b"\x1b$BF|K\\8l\x1b(B"[..], "日本語"),
+        ] {
+            let (text, broken) = decode_part(&part(name, Transfer::Plain), raw);
+            assert_eq!(text, want, "{name}");
+            assert!(!broken, "{name}");
+        }
+        assert_eq!(
+            decode_header_value("=?ISO-2022-JP?B?GyRCRnxLXDhsGyhC?="),
+            "日本語"
+        );
+    }
+
+    #[test]
+    fn mime_bad_bytes_and_unknown_character_sets_never_crash() {
+        let every: Vec<u8> = (0..=255u8).chain((0..=255u8).rev()).collect();
+        for name in [
+            "utf-8",
+            "utf-16",
+            "utf-16be",
+            "shift_jis",
+            "euc-jp",
+            "iso-2022-jp",
+            "gbk",
+            "big5",
+            "euc-kr",
+            "windows-1256",
+            "koi8-r",
+            "iso-2022-kr",
+            "klingon",
+            "",
+            "*",
+        ] {
+            for transfer in [Transfer::Plain, Transfer::Base64, Transfer::QuotedPrintable] {
+                let (text, _) = decode_part(&part(name, transfer), &every);
+                assert!(
+                    !text
+                        .chars()
+                        .any(|c| c.is_control() && c != '\n' && c != '\t'),
+                    "{name}"
+                );
+            }
+        }
+        // Half a character, and a set nobody knows: the rest is still read.
+        assert!(decode_part(&part("shift_jis", Transfer::Plain), b"ok \x93").1);
+        let (text, broken) = decode_part(&part("klingon", Transfer::Plain), b"ok \xff");
+        assert_eq!((text.as_str(), broken), ("ok \u{fffd}", true));
+        assert_eq!(
+            decode_part(&part("iso-2022-kr", Transfer::Plain), b"hello").0,
+            "hello"
+        );
+    }
+
+    #[test]
+    fn mime_decoded_mail_has_no_terminal_control_codes() {
+        let raw = b"a\x1b[2J\x1b]0;x\x07b\x9bc\x00d";
+        for name in ["utf-8", "windows-1252", "shift_jis", "iso-8859-6"] {
+            let (text, _) = decode_part(&part(name, Transfer::Plain), raw);
+            assert!(!text.chars().any(char::is_control), "{name}: {text:?}");
+        }
     }
 
     #[test]

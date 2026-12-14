@@ -32,6 +32,20 @@ and run the old build.
 
 ## Risky
 
+### Step 11, reading an email (guesses about Gmail)
+
+Mail saved before step 11 keeps its old text: nothing is downloaded again. It can still show deleted curly quotes and dashes (“don’t” as “dont”), or `�` marks for older encodings. Only mail saved by the step 11 build or later is read correctly, so use mail that arrives after it to check this.
+
+- [ ] (step 11, G4) **This one changes mail.** Press `w` on an unread conversation: Gmail web probably marks it read. The app should follow within about a minute. Pressing `w` is the only change; opening the conversation in the app must leave it unread.
+- [ ] (step 11, G1) `w` opens that exact conversation in Gmail (the link is `https://mail.google.com/mail/?authuser=ADDRESS#all/THREAD-ID-IN-HEX`). Try a one-message conversation, a long one and an archived one, with `w` and with the button.
+- [ ] (step 11, G2) With two accounts signed in to the browser, the throwaway one second, `w` opens the right account. (The address is then in the browser history.)
+- [ ] (step 11, G3) Save a reply draft on the web. It shows in the conversation in the app, marked `Draft`.
+- [ ] (step 11, G5) An open conversation holds the same messages in the same order as the web. Try one with a trashed reply: it is left out.
+- [ ] (step 11, G6) Real mail reads well: a newsletter, a receipt, a long reply chain, an Outlook mail, an Urdu mail. Compare with the web, and try `v` and `z`.
+- [ ] (step 11, G7) Three links, one of them a tracking link: the address shown before opening is the one the web would open.
+
+### Earlier steps
+
 - [ ] (step 10) **Label removal.** With the app open, take a custom label off a mail on the web. It leaves that label's view within about a minute. Only adding a label has been confirmed.
 - [ ] (step 10) **`\Sent` in All Mail.** `diagnose --labels` should show `Messages with \Sent` above 0 after you send a mail, and the Sent view should match the web.
 - [ ] (step 10) **Label names match.** `diagnose --labels` should show `with no LIST name: 0`. Anything else means some labels open empty.
@@ -52,6 +66,13 @@ and run the old build.
 - [ ] (step 8a) Delete a mail for good: it leaves the app.
 
 ## Other
+
+### Step 11, reading an email (terminal and desktop)
+
+- [ ] Picking a link (click, or its number and Enter) shows the address first. Enter opens the browser, Esc cancels, and nothing is printed over the screen.
+- [ ] A `mailto:` link opens the mail program after the same question.
+- [ ] Shift-drag selects and copies text.
+- [ ] Mail from an old Arabic or Japanese system reads correctly.
 
 ### Step 10, tabs and sidebar
 

@@ -9,6 +9,7 @@ pub mod import;
 pub mod lock;
 pub mod logging;
 pub mod mime;
+pub mod render;
 pub mod secrets;
 pub mod store;
 pub mod sync;
