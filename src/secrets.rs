@@ -242,6 +242,7 @@ impl fmt::Debug for DbKey {
 
 /// The Gmail app password. It has no `Display`, and `Debug` hides it, so it
 /// cannot end up in a log or an error message by accident.
+#[derive(Clone)]
 pub struct AppPassword(String);
 
 impl AppPassword {

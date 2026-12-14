@@ -458,6 +458,26 @@ const MIGRATIONS: &[&str] = &[
         " WHERE account_id = NEW.account_id AND gm_thrid = NEW.gm_thrid;
          END;"
     ),
+    // 9: step 12, attachments. What each one is (from `BODYSTRUCTURE`) and,
+    // once it has been opened, its bytes. The name is the sender's: it is
+    // shown and never used as a path. A table of its own, so big files do not
+    // sit in the message rows.
+    "CREATE TABLE attachments (
+         account_id INTEGER NOT NULL,
+         gm_msgid   INTEGER NOT NULL,
+         section    TEXT NOT NULL,
+         position   INTEGER NOT NULL,
+         name       TEXT NOT NULL,
+         mime       TEXT NOT NULL,
+         transfer   INTEGER NOT NULL,
+         octets     INTEGER NOT NULL,
+         inline     INTEGER NOT NULL,
+         size       INTEGER,
+         data       BLOB,
+         PRIMARY KEY (account_id, gm_msgid, section),
+         FOREIGN KEY (account_id, gm_msgid)
+             REFERENCES messages (account_id, gm_msgid) ON DELETE CASCADE
+     );",
 ];
 
 pub fn latest_version() -> u32 {
@@ -619,6 +639,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn attachments_upgrade_from_version_8_keeps_the_mail() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..8]).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO accounts (email) VALUES ('a@example.test');
+               INSERT INTO messages (account_id, gm_msgid, gm_thrid, subject, attachment_count)
+               VALUES (1, 1, 10, 'kept', 2);"#,
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 9);
+        let kept: (String, i64, i64) = conn
+            .query_row(
+                "SELECT subject, attachment_count, (SELECT count(*) FROM attachments)
+                   FROM messages",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("kept".to_string(), 2, 0));
+    }
+
     /// The database of the step 9 build, with mail in it, gets its views.
     #[test]
     fn labels_upgrade_from_version_7_fills_the_views_and_keeps_the_rows() {
@@ -633,7 +676,7 @@ mod tests {
         )
         .unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 8);
+        assert_eq!(current_version(&conn).unwrap(), latest_version());
         let rows = |sql: &str| -> Vec<String> {
             let mut stmt = conn.prepare(sql).unwrap();
             stmt.query_map([], |r| r.get(0))

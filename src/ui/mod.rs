@@ -15,12 +15,16 @@ pub mod tabs;
 pub mod terminal;
 pub mod text;
 
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
 
+use crate::attachments::{TempCopies, content_matches, safe_ending};
 use crate::store::Store;
+use crate::sync::attachments::{Event as FileEvent, Request};
 use crate::sync::runner::{Control, SyncMsg, SyncStatus};
 use app::{Action, App, Input, StoreSource};
 
@@ -28,6 +32,8 @@ use app::{Action, App, Input, StoreSource};
 pub enum Msg {
     Input(Event),
     Sync(SyncMsg),
+    /// News from the attachment downloads.
+    Attachment(FileEvent),
     /// The program was asked to end (SIGTERM, SIGHUP).
     Quit,
 }
@@ -91,7 +97,9 @@ pub fn terminal_hung_up(fd: std::os::fd::RawFd) -> bool {
 }
 
 /// Turns everything that would end or stop the program into a quit, so the
-/// terminal is given back and the lock is freed: SIGTERM, SIGHUP (the window
+/// terminal is given back, the lock is freed and the copies of attachments
+/// are removed: SIGTERM, SIGINT and SIGQUIT (from outside: the keys do not
+/// send them on this screen), SIGHUP (the window
 /// was closed), SIGTSTP and SIGTTIN (suspend: a stopped program would keep the
 /// lock), and a terminal that hung up without a signal (the keyboard library
 /// would spin on it for ever). SIGTTOU is ignored, so giving the terminal
@@ -110,6 +118,8 @@ pub fn spawn_signals(control: Control, to: Sender<Msg>) -> std::io::Result<()> {
             SignalKind::hangup(),
             SignalKind::from_raw(libc::SIGTSTP),
             SignalKind::from_raw(libc::SIGTTIN),
+            SignalKind::interrupt(),
+            SignalKind::quit(),
         ]
         .into_iter()
         .map(signal)
@@ -121,7 +131,7 @@ pub fn spawn_signals(control: Control, to: Sender<Msg>) -> std::io::Result<()> {
         .name("signals".into())
         .spawn(move || {
             runtime.block_on(async {
-                let [term, hup, tstp, ttin] = &mut signals[..] else {
+                let [term, hup, tstp, ttin, int, quit] = &mut signals[..] else {
                     return;
                 };
                 let hung_up = async {
@@ -134,6 +144,8 @@ pub fn spawn_signals(control: Control, to: Sender<Msg>) -> std::io::Result<()> {
                     _ = hup.recv() => {}
                     _ = tstp.recv() => {}
                     _ = ttin.recv() => {}
+                    _ = int.recv() => {}
+                    _ = quit.recv() => {}
                     () = hung_up => {}
                 }
             });
@@ -154,6 +166,132 @@ pub struct ScreenArgs {
     /// Shown at the start (for example why nothing syncs).
     pub status: SyncStatus,
     pub started: Instant,
+    /// Where the download thread takes its requests.
+    pub downloads: Sender<Request>,
+    /// The plain copies of this run: removed when the screen ends.
+    pub copies: TempCopies,
+}
+
+/// Why a saved attachment was not opened.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenError {
+    /// Not saved (or no longer in the list).
+    Missing,
+    /// A risky type: never written to disk.
+    Risky,
+    /// The bytes do not fit the name: never written to disk.
+    NotAsNamed(String),
+    /// The copy could not be written.
+    Copy,
+    /// The system viewer could not be started.
+    Viewer,
+}
+
+/// Writes the plain copy of a saved attachment and hands it to `launch`.
+/// Gives back where the copy is.
+pub fn open_attachment(
+    store: &Store,
+    account_id: i64,
+    copies: &mut TempCopies,
+    message: u64,
+    section: &str,
+    launch: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<PathBuf, OpenError> {
+    let read = |error: crate::store::StoreError| {
+        log::error!("ui: could not read an attachment: {error}");
+        OpenError::Missing
+    };
+    let list = store.attachments(account_id, message).map_err(read)?;
+    let file = list
+        .into_iter()
+        .find(|a| a.file.section == section)
+        .ok_or(OpenError::Missing)?
+        .file;
+    let ending = safe_ending(&file.name, &file.mime).ok_or(OpenError::Risky)?;
+    let data = store
+        .attachment_data(account_id, message, section)
+        .map_err(read)?
+        .ok_or(OpenError::Missing)?;
+    if !content_matches(ending, &data) {
+        return Err(OpenError::NotAsNamed(file.name));
+    }
+    let path = copies
+        .write(message, section, ending, &data)
+        .map_err(|error| {
+            log::warn!("ui: could not write a copy: {:?}", error.kind());
+            OpenError::Copy
+        })?;
+    launch(&path).map_err(|error| {
+        log::warn!("ui: could not start the viewer: {:?}", error.kind());
+        OpenError::Viewer
+    })?;
+    Ok(path)
+}
+
+/// What the loop needs to carry out what the screen asks for.
+struct Carry<'a> {
+    src: StoreSource<'a>,
+    control: Control,
+    downloads: Sender<Request>,
+    copies: TempCopies,
+}
+
+impl Carry<'_> {
+    /// `false`: quit.
+    fn act(&mut self, app: &mut App, action: Action) -> bool {
+        match action {
+            Action::Quit => return false,
+            Action::Retry => {
+                self.control.retry_now();
+                app.show_retry_hint();
+            }
+            Action::Open(url) => open_in_browser(app, &url),
+            Action::Download {
+                message,
+                section,
+                cancel,
+            } => self.send(
+                app,
+                Request::Fetch {
+                    message,
+                    section,
+                    cancel,
+                },
+            ),
+            Action::OpenFile { message, section } => self.open(app, message, &section),
+            Action::None => {}
+        }
+        true
+    }
+
+    fn send(&mut self, app: &mut App, request: Request) {
+        if self.downloads.send(request).is_err() {
+            app.hint = Some("Downloads stopped. Quit and start the app again.".into());
+        }
+    }
+
+    fn open(&mut self, app: &mut App, message: u64, section: &str) {
+        let done = open_attachment(
+            self.src.store,
+            self.src.account_id,
+            &mut self.copies,
+            message,
+            section,
+            |path| open::that_detached(path),
+        );
+        app.hint = Some(match done {
+            Ok(_) => "Opening...".into(),
+            Err(OpenError::NotAsNamed(name)) => {
+                app.hint = None;
+                app.refuse_file(&name, Instant::now());
+                return;
+            }
+            Err(OpenError::Missing) => "That attachment is not saved.".into(),
+            Err(OpenError::Risky) => "This type of file is not opened here.".into(),
+            Err(OpenError::Copy) => "Could not write a copy to open.".into(),
+            Err(OpenError::Viewer) => "Could not open the file viewer.".into(),
+        });
+    }
 }
 
 /// Shows the inbox until the user quits. Gives the terminal back before it
@@ -167,7 +305,20 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         control,
         status,
         started,
+        downloads,
+        copies,
     } = args;
+    // Dropped however this function ends, also by a panic: that removes the
+    // copies.
+    let mut carry = Carry {
+        src: StoreSource {
+            store: &reader,
+            account_id,
+        },
+        control: control.clone(),
+        downloads,
+        copies,
+    };
     let src = StoreSource {
         store: &reader,
         account_id,
@@ -227,24 +378,23 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
                     return Ok(());
                 }
                 Msg::Input(Event::Key(key)) => {
-                    match app.handle(Input::Key(key), Instant::now(), &src) {
-                        Action::Quit => {
-                            control.quit();
-                            return Ok(());
-                        }
-                        Action::Retry => {
-                            control.retry_now();
-                            app.show_retry_hint();
-                        }
-                        Action::Open(url) => open_in_browser(&mut app, &url),
-                        Action::None => {}
+                    let action = app.handle(Input::Key(key), Instant::now(), &src);
+                    if !carry.act(&mut app, action) {
+                        control.quit();
+                        return Ok(());
                     }
                 }
                 Msg::Input(Event::Mouse(mouse)) => {
-                    if let Action::Open(url) = app.handle(Input::Mouse(mouse), Instant::now(), &src)
-                    {
-                        open_in_browser(&mut app, &url);
+                    let action = app.handle(Input::Mouse(mouse), Instant::now(), &src);
+                    if !carry.act(&mut app, action) {
+                        control.quit();
+                        return Ok(());
                     }
+                }
+                Msg::Attachment(event) => {
+                    let now = chrono::Local::now().timestamp();
+                    let action = app.on_attachment(event, now, &src);
+                    carry.act(&mut app, action);
                 }
                 Msg::Input(_) => {}
                 Msg::Sync(SyncMsg::Status(status)) => app.set_status(status),
@@ -262,6 +412,9 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
             app.refresh(&src);
             pending = false;
             last_refresh = Instant::now();
+        }
+        for message in app.take_wanted_lists() {
+            carry.send(&mut app, Request::List { message });
         }
     }
     control.quit();

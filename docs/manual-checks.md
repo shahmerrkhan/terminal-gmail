@@ -30,7 +30,29 @@ and run the old build.
 - [ ] (step 10) Backup made and checked.
 - [ ] (step 10) The new build opens the upgraded database with no database error, and the inbox has the same conversations as before.
 
+## Before the first real run of the step 12 build
+
+### Back up the database (step 12, upgrade to version 9)
+
+This build upgrades the database again, and older builds then refuse it. Follow the step 10 commands above with `b="$d/backup-before-9"`, with every `terminal-gmail` window closed.
+
+- [ ] (step 12) Backup made and checked.
+- [ ] (step 12) The new build opens the upgraded database with no database error, and the inbox has the same conversations as before.
+
 ## Risky
+
+### Step 12, attachments (guesses about Gmail)
+
+Use mail you send to the throwaway account: a PDF, a photo, a `.docx`, a `.zip`, a file over 3 MB, a file with a long Urdu name, a mail with a picture pasted into the text, and a forwarded mail that has an attachment.
+
+- [ ] (step 12, A1) **Names and part numbers.** Each mail lists the same files, with the same names and about the same sizes, as the web. Try the Urdu name, the long name and the forwarded mail (one `.eml` entry, which is not opened).
+- [ ] (step 12, A2) **Same bytes.** Open the file over 3 MB and compare it with the web download: `sha256sum` of the web file and of the copy under `$XDG_RUNTIME_DIR/terminal-gmail/`, while the app is still open. This checks the piece-by-piece `BODY.PEEK[n]<from.count>` answer and that Gmail's part size is not larger than what it sends (if it were, the app would say the download was incomplete).
+- [ ] (step 12, A3) **Stays unread.** Download from an unread mail. It is still unread on the web.
+- [ ] (step 12, A4) **Mail saved earlier.** For a mail saved before this build, the names appear a moment after opening it (asked for by X-GM-MSGID).
+- [ ] (step 12, A5) The fake server's new answers (`BODY[n]<from>`, inline disposition, `Content-ID`) have the same shape as Gmail's. Shapes only, never content.
+- [ ] (step 12, A6) Pictures pasted into the text, and signature logos, are under "pictures in the text"; photos attached as files are not.
+
+### Before step 12
 
 ### Step 11, reading an email (guesses about Gmail)
 
@@ -66,6 +88,15 @@ Mail saved before step 11 keeps its old text: nothing is downloaded again. It ca
 - [ ] (step 8a) Delete a mail for good: it leaves the app.
 
 ## Other
+
+### Step 12, attachments (terminal and desktop)
+
+- [ ] PDF, photo and `.docx` open in the system viewer. A `.zip` and a `.sh` show the warning; Enter opens Gmail, and nothing is written under `$XDG_RUNTIME_DIR/terminal-gmail/`.
+- [ ] Open one, quit the app, open it again with Wi-Fi off: it opens. One never opened says it is not downloaded and you are offline.
+- [ ] Esc during the large download cancels it.
+- [ ] The folder `$XDG_RUNTIME_DIR/terminal-gmail/` is empty after `q`, after closing the window, and at the next start after `kill -9`.
+- [ ] Two windows: closing the second leaves the first one's open file in place.
+- [ ] See what the viewers keep: recent files, thumbnails. The app does not remove these.
 
 ### Step 11, reading an email (terminal and desktop)
 

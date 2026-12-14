@@ -16,8 +16,11 @@ use ratatui::style::{Color, Modifier, Style};
 use super::app::RowSource;
 use super::list::{Zone, format_date, full_date};
 use super::text::{clean_up_to, cut, display_clean, sender_name, squeeze, width};
+use crate::attachments::{safe_ending, shown_name};
+use crate::mime::Transfer;
 use crate::render::{self, Doc, Link, Para, Piece};
 use crate::store::StoreError;
+use crate::store::attachments::StoredAttachment;
 use crate::store::conversation::MessageHead;
 use crate::store::labels::unescape;
 use crate::store::messages::{body_state, flag};
@@ -47,6 +50,10 @@ pub enum Target {
     Link(usize),
     Message(usize),
     Quote(usize),
+    /// Index into the shown attachments.
+    File(usize),
+    /// The line that folds the pictures of a message.
+    Pictures(usize),
     Web,
 }
 
@@ -67,6 +74,68 @@ struct Line {
     date: Option<i64>,
     /// Drawn after the spans, in full.
     full_date: Option<i64>,
+}
+
+/// An attachment as the screen numbers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub message: u64,
+    pub entry: StoredAttachment,
+}
+
+/// What the box over the screen is about.
+#[derive(Debug, Clone)]
+enum Question {
+    /// Open this link?
+    Link(Link),
+    /// This attachment is not opened here. Gmail instead?
+    Refused { name: String, why: &'static str },
+}
+
+/// Why a risky type is not opened.
+const RISKY: &str = "This type of file could harm your computer, so it is not opened here.";
+/// Why a file whose bytes do not fit its name is not opened.
+const NOT_AS_NAMED: &str = "This file is not what its name says, so it is not opened.";
+
+/// What picking an attachment asks the program to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChoice {
+    /// Already saved: open it.
+    Open {
+        message: u64,
+        section: String,
+    },
+    Download {
+        message: u64,
+        section: String,
+    },
+    /// The warning is on screen.
+    Refused,
+    TooSmall,
+    Missing,
+}
+
+/// A size in words: `12 KB`, `1.2 MB`.
+fn size_words(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{} KB", bytes / 1_000),
+        _ => format!("{}.{} MB", bytes / 1_000_000, bytes % 1_000_000 / 100_000),
+    }
+}
+
+/// The exact size once saved, a guess from the encoded size before.
+fn size_of(entry: &StoredAttachment) -> String {
+    if let Some(size) = entry.size {
+        return size_words(size);
+    }
+    let octets = u64::from(entry.file.octets);
+    // Base64 lines hold 57 bytes in every 78 sent.
+    let guess = match entry.file.transfer {
+        Transfer::Base64 => octets * 57 / 78,
+        _ => octets,
+    };
+    format!("about {}", size_words(guess))
 }
 
 /// The web address of a conversation in Gmail. That this opens the right
@@ -94,9 +163,22 @@ pub struct Reader {
     scroll: usize,
     width: usize,
     height: usize,
-    /// The link number being typed.
+    /// The link or attachment number being typed.
     typed: String,
-    confirm: Option<(Link, Instant)>,
+    /// The number is of an attachment (`a` was pressed).
+    typing_file: bool,
+    confirm: Option<(Question, Instant)>,
+    files: Vec<Shown>,
+    /// Messages whose pictures in the text are listed.
+    pictures: HashSet<u64>,
+    /// Messages whose attachment names were asked for, and those to ask for.
+    asked: HashSet<u64>,
+    wanted: Vec<u64>,
+    no_names: HashSet<u64>,
+    /// Gmail was asked and has answered.
+    listed: HashSet<u64>,
+    /// The download under way: message, part, percent.
+    progress: Option<(u64, String, u64)>,
 }
 
 impl Reader {
@@ -129,7 +211,15 @@ impl Reader {
             width: size.0,
             height: size.1,
             typed: String::new(),
+            typing_file: false,
             confirm: None,
+            files: Vec::new(),
+            pictures: HashSet::new(),
+            asked: HashSet::new(),
+            wanted: Vec::new(),
+            no_names: HashSet::new(),
+            listed: HashSet::new(),
+            progress: None,
         };
         reader.lay_out(src)?;
         let header = reader.header_line(reader.current);
@@ -147,7 +237,7 @@ impl Reader {
             self.lay_out(src)?;
             self.go_back_to(anchor);
             // A question that no longer fits is withdrawn.
-            if self.confirm.as_ref().is_some_and(|(l, _)| !self.fits(l)) {
+            if self.confirm.as_ref().is_some_and(|(q, _)| !self.fits(q)) {
                 self.confirm = None;
             }
         }
@@ -241,6 +331,7 @@ impl Reader {
             "" => "(no subject)",
             s => s,
         };
+        let mut files = Vec::new();
         text_lines(&mut lines, subject, BOLD, cols, None, "");
         lines.push(Line {
             spans: vec![Span {
@@ -258,8 +349,18 @@ impl Reader {
                 continue;
             }
             let doc = self.document(i, src)?;
-            self.open_lines(i, &doc, cols, &mut lines, &mut links);
+            let (id, count) = (self.heads[i].gm_msgid, self.heads[i].attachments);
+            let list = if count > 0 {
+                src.attachments(id)?
+            } else {
+                Vec::new()
+            };
+            if count > 0 && list.is_empty() && self.asked.insert(id) {
+                self.wanted.push(id);
+            }
+            self.open_lines(i, &doc, &list, cols, &mut lines, &mut links, &mut files);
         }
+        self.files = files;
         self.lines = lines;
         if self.links != links {
             self.typed.clear();
@@ -301,13 +402,90 @@ impl Reader {
         }
     }
 
+    /// The attachments of one message: the files, then one folded line for
+    /// the pictures that belong inside its text.
+    fn file_lines(
+        &self,
+        i: usize,
+        list: &[StoredAttachment],
+        cols: usize,
+        lines: &mut Vec<Line>,
+        files: &mut Vec<Shown>,
+    ) {
+        let message = self.heads[i].gm_msgid;
+        let count = self.heads[i].attachments;
+        let noun = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        if list.is_empty() {
+            if count > 0 {
+                let why = if self.listed.contains(&message) {
+                    "see them in Gmail, w"
+                } else if self.no_names.contains(&message) {
+                    "names appear when online"
+                } else {
+                    "getting names..."
+                };
+                let text = format!("  {} ({why})", noun(count as usize, "attachment"));
+                text_lines(lines, &text, DIM, cols, None, "  ");
+            }
+            return;
+        }
+        let (inline, real): (Vec<_>, Vec<_>) = list.iter().partition(|e| e.file.inline);
+        let mut entry_line = |entry: &StoredAttachment, lines: &mut Vec<Line>| {
+            let number = files.len();
+            let label = format!("  [a{}] ", number + 1);
+            let mut note = size_of(entry);
+            if let Some((id, section, percent)) = &self.progress
+                && *id == message
+                && *section == entry.file.section
+            {
+                note = format!("downloading {percent}%");
+            }
+            let note = format!("  ({note})");
+            let room = cols.saturating_sub(width(&label) + width(&note)).max(8);
+            let text = format!("{label}{}{note}", shown_name(&entry.file.name, room));
+            text_lines(
+                lines,
+                &text,
+                LINK,
+                cols,
+                Some(Target::File(number)),
+                "       ",
+            );
+            files.push(Shown {
+                message,
+                entry: entry.clone(),
+            });
+        };
+        if !real.is_empty() {
+            let text = format!("  {}:", noun(real.len(), "attachment"));
+            text_lines(lines, &text, DIM, cols, None, "  ");
+            for entry in real {
+                entry_line(entry, lines);
+            }
+        }
+        if !inline.is_empty() {
+            let open = self.pictures.contains(&message);
+            let mark = if open { "▾" } else { "▸" };
+            let text = format!("  {mark} {} in the text (i)", noun(inline.len(), "picture"));
+            text_lines(lines, &text, DIM, cols, Some(Target::Pictures(i)), "  ");
+            if open {
+                for entry in inline {
+                    entry_line(entry, lines);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_lines(
         &self,
         i: usize,
         doc: &Doc,
+        list: &[StoredAttachment],
         cols: usize,
         lines: &mut Vec<Line>,
         links: &mut Vec<Link>,
+        files: &mut Vec<Shown>,
     ) {
         let head = &self.heads[i];
         let toggle = Some(Target::Message(i));
@@ -336,15 +514,7 @@ impl Reader {
         if is_draft(head) {
             text_lines(lines, "  Draft (not sent)", DIM, cols, None, "  ");
         }
-        if head.attachments > 0 {
-            let noun = if head.attachments == 1 {
-                "attachment"
-            } else {
-                "attachments"
-            };
-            let text = format!("  {} {noun}", head.attachments);
-            text_lines(lines, &text, DIM, cols, None, "  ");
-        }
+        self.file_lines(i, list, cols, lines, files);
         let notice = if head.body_state == body_state::NONE {
             Some("The text of this message is not saved.")
         } else if head.body_state == body_state::PARTLY {
@@ -453,7 +623,131 @@ impl Reader {
 
     /// The link being asked about.
     pub fn asking(&self) -> Option<&Link> {
-        self.confirm.as_ref().map(|(link, _)| link)
+        match &self.confirm {
+            Some((Question::Link(link), _)) => Some(link),
+            _ => None,
+        }
+    }
+
+    /// Is any question on screen?
+    pub fn is_asking(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    /// The name in the warning about an attachment that is not opened.
+    pub fn refused(&self) -> Option<&str> {
+        match &self.confirm {
+            Some((Question::Refused { name, .. }, _)) => Some(name),
+            _ => None,
+        }
+    }
+
+    pub fn files(&self) -> &[Shown] {
+        &self.files
+    }
+
+    pub fn typing_file(&self) -> bool {
+        self.typing_file
+    }
+
+    /// `a`: the number that follows is an attachment's.
+    pub fn start_file(&mut self) {
+        self.typed.clear();
+        self.typing_file = true;
+    }
+
+    /// The messages whose attachment names have to be asked for.
+    pub fn take_wanted(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.wanted)
+    }
+
+    /// Draws again after attachments were listed or saved.
+    pub fn files_changed(&mut self, src: &dyn RowSource) -> Result<(), StoreError> {
+        self.relay(self.current, src)
+    }
+
+    /// The answer to the question about names is saved (it may be empty).
+    pub fn names_listed(&mut self, message: u64, src: &dyn RowSource) -> Result<(), StoreError> {
+        self.listed.insert(message);
+        self.files_changed(src)
+    }
+
+    pub fn names_unavailable(
+        &mut self,
+        message: u64,
+        src: &dyn RowSource,
+    ) -> Result<(), StoreError> {
+        self.no_names.insert(message);
+        self.files_changed(src)
+    }
+
+    pub fn set_progress(
+        &mut self,
+        progress: Option<(u64, String, u64)>,
+        src: &dyn RowSource,
+    ) -> Result<(), StoreError> {
+        if progress == self.progress {
+            return Ok(());
+        }
+        self.progress = progress;
+        self.files_changed(src)
+    }
+
+    pub fn toggle_pictures(
+        &mut self,
+        message: usize,
+        src: &dyn RowSource,
+    ) -> Result<(), StoreError> {
+        let Some(id) = self.heads.get(message).map(|h| h.gm_msgid) else {
+            return Ok(());
+        };
+        if !self.pictures.remove(&id) {
+            self.pictures.insert(id);
+        }
+        self.current = message;
+        self.relay(message, src)
+    }
+
+    /// Picks attachment `number`. A risky type gets the warning and is never
+    /// downloaded.
+    pub fn pick_file(&mut self, number: usize, now: Instant) -> FileChoice {
+        self.typed.clear();
+        self.typing_file = false;
+        let Some(shown) = self.files.get(number) else {
+            return FileChoice::Missing;
+        };
+        let file = &shown.entry.file;
+        if safe_ending(&file.name, &file.mime).is_none() {
+            let name = file.name.clone();
+            return if self.warn(Question::Refused { name, why: RISKY }, now) {
+                FileChoice::Refused
+            } else {
+                FileChoice::TooSmall
+            };
+        }
+        let (message, section) = (shown.message, file.section.clone());
+        if shown.entry.size.is_some() {
+            FileChoice::Open { message, section }
+        } else {
+            FileChoice::Download { message, section }
+        }
+    }
+
+    /// The warning for a saved file whose bytes do not fit its name.
+    pub fn refuse_content(&mut self, name: &str, now: Instant) -> bool {
+        let question = Question::Refused {
+            name: name.to_string(),
+            why: NOT_AS_NAMED,
+        };
+        self.warn(question, now)
+    }
+
+    fn warn(&mut self, question: Question, now: Instant) -> bool {
+        let fits = self.fits(&question);
+        if fits {
+            self.confirm = Some((question, now));
+        }
+        fits
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
@@ -560,11 +854,13 @@ impl Reader {
     /// The typed link number, forgetting it.
     pub fn take_typed(&mut self) -> Option<usize> {
         let typed = std::mem::take(&mut self.typed);
+        self.typing_file = false;
         typed.parse().ok()
     }
 
-    /// The question's text: where the link goes, then the whole address.
-    fn question(link: &Link, cols: usize) -> (Vec<String>, Vec<String>) {
+    /// The question's text: what must be seen, then what may be cut (the
+    /// link's whole address).
+    fn question(question: &Question, cols: usize) -> (Vec<String>, Vec<String>) {
         let split = |text: &str| -> Vec<String> {
             let para = vec![Piece {
                 text: text.to_string(),
@@ -575,15 +871,25 @@ impl Reader {
                 .map(|l| l.into_iter().map(|p| p.text).collect())
                 .collect()
         };
-        let mut site = split("Open this link? It goes to:");
-        site.extend(split(&link.site));
-        (site, split(&link.url))
+        match question {
+            Question::Link(link) => {
+                let mut site = split("Open this link? It goes to:");
+                site.extend(split(&link.site));
+                (site, split(&link.url))
+            }
+            Question::Refused { name, why } => {
+                // The name is cut so the ending shows.
+                let mut text = split(&shown_name(name, cols.saturating_mul(2)));
+                text.extend(split(why));
+                (text, Vec::new())
+            }
+        }
     }
 
-    /// Is there room to show all of where a link goes?
-    fn fits(&self, link: &Link) -> bool {
+    /// Is there room to show all that must be seen?
+    fn fits(&self, question: &Question) -> bool {
         let cols = self.width.min(usize::from(BOX_WIDTH)).saturating_sub(4);
-        cols >= 16 && Self::question(link, cols).0.len() + 4 <= self.height
+        cols >= 16 && Self::question(question, cols).0.len() + 4 <= self.height
     }
 
     /// Asks before opening a link. `false`: the window is too small to show
@@ -593,11 +899,7 @@ impl Reader {
         let Some(link) = self.links.get(number).cloned() else {
             return false;
         };
-        if !self.fits(&link) {
-            return false;
-        }
-        self.confirm = Some((link, now));
-        true
+        self.warn(Question::Link(link), now)
     }
 
     /// Enter on the question: the address to open, unless it is too soon.
@@ -606,12 +908,16 @@ impl Reader {
         if now.saturating_duration_since(*asked) < CONFIRM_DELAY {
             return None;
         }
-        self.confirm.take().map(|(link, _)| link.url)
+        self.confirm.take().map(|(question, _)| match question {
+            Question::Link(link) => link.url,
+            Question::Refused { .. } => web_url(&self.own_address, self.gm_thrid),
+        })
     }
 
     pub fn cancel(&mut self) {
         self.confirm = None;
         self.typed.clear();
+        self.typing_file = false;
     }
 
     /// What is under a click, `column` and `row` counted from the corner.
@@ -676,13 +982,16 @@ impl Reader {
 
     /// The question about a link, over the screen.
     pub fn render_question(&self, area: Rect, buf: &mut Buffer) {
-        let Some((link, _)) = &self.confirm else {
+        let Some((question, _)) = &self.confirm else {
             return;
         };
         let w = area.width.min(BOX_WIDTH);
         let inner = usize::from(w.saturating_sub(4));
-        let (mut text, mut url) = Self::question(link, inner);
-        let answer = "Enter = open   Esc = cancel";
+        let (mut text, mut url) = Self::question(question, inner);
+        let answer = match question {
+            Question::Link(_) => "Enter = open   Esc = cancel",
+            Question::Refused { .. } => "Enter = open in Gmail   Esc = close",
+        };
         // Two blank lines, the answer line and two edges go with the text.
         let room = usize::from(area.height).saturating_sub(text.len() + 5);
         if url.len() > room {

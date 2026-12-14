@@ -340,7 +340,7 @@ const HELP: [&str; 17] = [
     "Press any key to close.",
 ];
 
-const READER_HELP: [&str; 19] = [
+const READER_HELP: [&str; 21] = [
     "Keys, reading",
     "  u, Esc        back to the list",
     "  j, k          older, newer conversation",
@@ -351,6 +351,8 @@ const READER_HELP: [&str; 19] = [
     "  Space, PgUp   next, previous screen",
     "  g, G          top, bottom",
     "  1-9, Enter    pick a link (asks first)",
+    "  a, number     open an attachment",
+    "  i             pictures in the text",
     "  z             show or hide quoted text",
     "  v             plain or formatted text",
     "  w             open in Gmail",
