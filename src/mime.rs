@@ -3,9 +3,14 @@
 //!
 //! Email is untrusted and often broken. Nothing here panics or fails because
 //! of what a message contains: it decodes what it can and says when it could
-//! not. Attachment names are never read, so they cannot become paths.
+//! not. Attachment names are read only to be shown: they are never used as,
+//! or as part of, a path.
 
-use async_imap::imap_proto::{BodyStructure, ContentEncoding};
+use std::borrow::Cow;
+
+use async_imap::imap_proto::{
+    BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentEncoding,
+};
 use encoding_rs::{Encoding, REPLACEMENT, UTF_8};
 
 use crate::store::messages::{clean_body, clean_line};
@@ -218,8 +223,9 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Transfer {
+    #[default]
     Plain,
     Base64,
     QuotedPrintable,
@@ -246,13 +252,32 @@ pub struct TextPart {
     pub octets: u32,
 }
 
-/// What the structure of a message says, without any attachment name.
+/// A part that is not the text of the mail.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Attachment {
+    /// The part number as IMAP writes it.
+    pub section: String,
+    /// The sender's name for it, decoded and without control characters.
+    /// Untrusted: for showing only. Empty if there is none.
+    pub name: String,
+    /// Such as `application/pdf`, in lower case.
+    pub mime: String,
+    pub transfer: Transfer,
+    /// Size as sent (still encoded).
+    pub octets: u32,
+    /// A picture that belongs inside the text.
+    pub inline: bool,
+}
+
+/// What the structure of a message says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     /// The first text/plain and the first text/html part that are not
     /// attachments and are not too big.
     pub wanted: Vec<TextPart>,
     pub attachments: u32,
+    /// One entry for each counted attachment.
+    pub files: Vec<Attachment>,
     /// A text part was left out because it is too big.
     pub left_out_too_big: bool,
     /// A short description such as `text/plain;text/html;application/pdf*`.
@@ -297,6 +322,7 @@ fn walk(
             ));
             if attachment {
                 plan.attachments += 1;
+                plan.files.push(attachment_of(common, other, section));
                 return;
             }
             let html = subtype == "html";
@@ -329,11 +355,14 @@ fn walk(
                 octets: other.octets,
             });
         }
-        BodyStructure::Basic { common, .. } | BodyStructure::Message { common, .. } => {
+        BodyStructure::Basic { common, other, .. }
+        | BodyStructure::Message { common, other, .. } => {
             let ty = common.ty.ty.to_ascii_lowercase();
             let subtype = common.ty.subtype.to_ascii_lowercase();
             kinds.push(format!("{ty}/{subtype}*"));
             plan.attachments += 1;
+            let section = section_name(path, top);
+            plan.files.push(attachment_of(common, other, section));
         }
     }
 }
@@ -346,6 +375,138 @@ fn section_name(path: &[u32], top: bool) -> String {
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(".")
+}
+
+/// The longest attachment name kept, in characters.
+const NAME_CHARS: usize = 500;
+
+type Params<'a> = Option<Vec<(Cow<'a, str>, Cow<'a, str>)>>;
+
+fn attachment_of(
+    common: &BodyContentCommon<'_>,
+    other: &BodyContentSinglePart<'_>,
+    section: String,
+) -> Attachment {
+    let ty = clean_line(&common.ty.ty.to_ascii_lowercase());
+    let subtype = clean_line(&common.ty.subtype.to_ascii_lowercase());
+    let disposition = common.disposition.as_ref();
+    let name = disposition
+        .and_then(|d| param_value(&d.params, "filename"))
+        .or_else(|| param_value(&common.ty.params, "name"))
+        .unwrap_or_default();
+    let how = disposition.map(|d| d.ty.to_ascii_lowercase());
+    let inline = ty == "image"
+        && match how.as_deref() {
+            Some("attachment") => false,
+            Some("inline") => true,
+            _ => other.id.is_some(),
+        };
+    Attachment {
+        section,
+        name: name.chars().take(NAME_CHARS).collect(),
+        mime: format!("{ty}/{subtype}"),
+        transfer: Transfer::from_structure(&other.transfer_encoding),
+        octets: other.octets,
+        inline,
+    }
+}
+
+/// A parameter such as `filename`, in any of the ways mail writes it: as it
+/// is, with encoded words (RFC 2047), or in numbered and percent-encoded
+/// pieces (RFC 2231).
+fn param_value(params: &Params<'_>, key: &str) -> Option<String> {
+    let params = params.as_ref()?;
+    let find = |wanted: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(wanted))
+            .map(|(_, v)| unquote(v))
+    };
+    // Pieces: `key*0`, `key*1*`, and so on. A `*` marks percent-encoding.
+    let mut pieces = Vec::new();
+    let mut encoded = false;
+    for n in 0..100 {
+        if let Some(value) = find(&format!("{key}*{n}*")) {
+            encoded = true;
+            pieces.push((value, true));
+        } else if let Some(value) = find(&format!("{key}*{n}")) {
+            pieces.push((value, false));
+        } else {
+            break;
+        }
+    }
+    if pieces.is_empty()
+        && let Some(value) = find(&format!("{key}*"))
+    {
+        encoded = true;
+        pieces.push((value, true));
+    }
+    if pieces.is_empty() {
+        return find(key)
+            .map(|v| decode_header_value(&v))
+            .filter(|v| !v.is_empty());
+    }
+    let mut charset = String::new();
+    let mut bytes = Vec::new();
+    for (index, (value, percent)) in pieces.iter().enumerate() {
+        let mut text = value.as_str();
+        // The first encoded piece starts with `charset'language'`.
+        if index == 0 && encoded {
+            let mut split = text.splitn(3, '\'');
+            if let (Some(set), Some(_), Some(rest)) = (split.next(), split.next(), split.next()) {
+                charset = set.to_string();
+                text = rest;
+            }
+        }
+        if *percent {
+            percent_decode(text.as_bytes(), &mut bytes);
+        } else {
+            bytes.extend_from_slice(text.as_bytes());
+        }
+    }
+    let name = clean_line(&decode_charset(&bytes, &charset).0);
+    (!name.is_empty()).then_some(name)
+}
+
+/// A quoted string still has its `\"` and `\\` escapes.
+fn unquote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < input.len() {
+        let pair = (input[i] == b'%')
+            .then(|| Some((hex(*input.get(i + 1)?)?, hex(*input.get(i + 2)?)?)))
+            .flatten();
+        match pair {
+            Some((h, l)) => {
+                out.push(h * 16 + l);
+                i += 3;
+            }
+            None => {
+                out.push(input[i]);
+                i += 1;
+            }
+        }
+    }
+}
+
+/// The bytes of a downloaded attachment, out of their transfer encoding.
+pub fn decode_attachment(transfer: Transfer, raw: Vec<u8>) -> Vec<u8> {
+    match transfer {
+        Transfer::Plain => raw,
+        Transfer::Base64 => base64_decode(&raw),
+        Transfer::QuotedPrintable => quoted_printable_decode(&raw, false),
+    }
 }
 
 /// Decodes the bytes of a downloaded part into clean text. The flag says that
@@ -368,10 +529,7 @@ pub fn decode_part(part: &TextPart, raw: &[u8]) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_imap::imap_proto::{
-        BodyContentCommon, BodyContentSinglePart, ContentDisposition, ContentType,
-    };
-    use std::borrow::Cow;
+    use async_imap::imap_proto::{ContentDisposition, ContentType};
 
     fn text_part<'a>(
         subtype: &'a str,
@@ -468,6 +626,50 @@ mod tests {
         assert_eq!(plan.attachments, 1);
         assert_eq!(plan.summary, "text/plain;text/html;application/pdf*");
         assert!(!plan.summary.contains("passwd"));
+    }
+
+    #[test]
+    fn mime_attachments_are_listed_with_part_number_name_and_size() {
+        let tree = multipart(vec![
+            multipart(vec![text_part("PLAIN", ContentEncoding::SevenBit, 1)]),
+            pdf(),
+        ]);
+        let files = plan_parts(&tree).files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].section, "2");
+        assert_eq!(files[0].name, "../../etc/passwd");
+        assert_eq!(files[0].mime, "application/pdf");
+        assert_eq!(files[0].octets, 99_999);
+        assert!(!files[0].inline);
+        assert_eq!(plan_parts(&pdf()).files[0].section, "1");
+    }
+
+    #[test]
+    fn mime_attachments_names_in_every_encoding_are_decoded() {
+        let name = |pairs: &[(&'static str, &'static str)]| {
+            let params = Some(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (Cow::Borrowed(*k), Cow::Borrowed(*v)))
+                    .collect(),
+            );
+            param_value(&params, "filename").unwrap_or_default()
+        };
+        assert_eq!(name(&[("FILENAME", "a \\\"b\\\".pdf")]), "a \"b\".pdf");
+        assert_eq!(name(&[("filename", "=?UTF-8?B?w7YucGRm?=")]), "ö.pdf");
+        assert_eq!(
+            name(&[("filename*", "UTF-8''%D8%AE%D8%B7.pdf")]),
+            "\u{62e}\u{637}.pdf"
+        );
+        assert_eq!(
+            name(&[
+                ("filename*0*", "utf-8''long%20"),
+                ("filename*1", "name%20"),
+                ("filename*2*", "%C3%B6.txt"),
+            ]),
+            "long name%20ö.txt"
+        );
+        assert_eq!(name(&[("filename*", "UTF-8''a%1b%0d%zz.sh")]), "a%zz.sh");
     }
 
     #[test]

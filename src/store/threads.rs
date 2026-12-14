@@ -278,7 +278,7 @@ mod tests {
     const UNDO_8: &str = "
         DROP TRIGGER threads_after_insert; DROP TRIGGER threads_after_update;
         DROP TRIGGER threads_after_move; DROP TRIGGER threads_after_delete;
-        DROP TRIGGER threads_after_category; DROP TABLE gmail_labels; DROP TABLE thread_labels;
+        DROP TABLE attachments; DROP TRIGGER threads_after_category; DROP TABLE gmail_labels; DROP TABLE thread_labels;
         DROP INDEX threads_tab_list; DROP INDEX threads_all_list;
         DROP INDEX threads_starred_list; DROP INDEX threads_sent_list;
         DROP INDEX messages_for_categories; DROP INDEX messages_for_threads;

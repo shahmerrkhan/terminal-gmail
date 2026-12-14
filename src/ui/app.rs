@@ -14,12 +14,15 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
-use super::reader::{Reader, Target, web_url};
+use super::reader::{FileChoice, Reader, Target, web_url};
 use super::{sidebar, tabs};
+use crate::store::attachments::StoredAttachment;
 use crate::store::conversation::{Body, MessageHead};
 use crate::store::labels::{Category, Label};
 use crate::store::threads::{ThreadRow, View};
 use crate::store::{Store, StoreError};
+use crate::sync::attachments::{Cancel, Event as FileEvent, Failure};
+use crate::sync::budget::format_clock;
 use crate::sync::runner::SyncStatus;
 
 /// Where the list comes from. The database in the program, a plain list in
@@ -44,6 +47,9 @@ pub trait RowSource {
     }
     fn body(&self, _gm_msgid: u64) -> Result<Body, StoreError> {
         Ok(Body::default())
+    }
+    fn attachments(&self, _gm_msgid: u64) -> Result<Vec<StoredAttachment>, StoreError> {
+        Ok(Vec::new())
     }
 }
 
@@ -86,6 +92,10 @@ impl RowSource for StoreSource<'_> {
     fn body(&self, gm_msgid: u64) -> Result<Body, StoreError> {
         self.store.message_body(self.account_id, gm_msgid)
     }
+
+    fn attachments(&self, gm_msgid: u64) -> Result<Vec<StoredAttachment>, StoreError> {
+        self.store.attachments(self.account_id, gm_msgid)
+    }
 }
 
 /// What the person did.
@@ -105,6 +115,17 @@ pub enum Action {
     /// Open this address in the browser. Only given when the person asked
     /// for Gmail, or said yes to a link's address.
     Open(String),
+    /// Download one attachment (the person picked it).
+    Download {
+        message: u64,
+        section: String,
+        cancel: Cancel,
+    },
+    /// Open a saved attachment (the person picked it).
+    OpenFile {
+        message: u64,
+        section: String,
+    },
 }
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -114,6 +135,7 @@ const NOT_SAVED: &str = "Nothing of this conversation is saved.";
 const NOT_READ: &str = "Could not read this conversation.";
 const GONE: &str = "This conversation is no longer here.";
 const TOO_SMALL: &str = "Make the window bigger to see where this link goes.";
+const SMALL_FOR_WARNING: &str = "Not opened: this type of file is risky. Use w for Gmail.";
 const START_VIEW: View = View::Inbox(Some(Category::Primary));
 
 pub struct App {
@@ -145,8 +167,10 @@ pub struct App {
     side_top: usize,
     /// The open conversation, drawn in place of the list.
     reader: Option<Reader>,
-    /// A click asked for Gmail.
-    open_web: Option<String>,
+    /// What a click asked for.
+    clicked: Option<Action>,
+    /// The download the person is waiting for: conversation, message, part.
+    downloading: Option<(u64, u64, String, Cancel)>,
 }
 
 impl App {
@@ -175,7 +199,8 @@ impl App {
             cursor: 0,
             side_top: 0,
             reader: None,
-            open_web: None,
+            clicked: None,
+            downloading: None,
         }
     }
 
@@ -380,6 +405,7 @@ impl App {
     fn open_view(&mut self, view: View, src: &dyn RowSource) {
         self.side_focus = false;
         self.reader = None;
+        self.stop_download();
         if view != self.view {
             self.set_view(view);
         }
@@ -484,6 +510,7 @@ impl App {
     /// the top so new mail shows.
     pub fn refresh(&mut self, src: &dyn RowSource) {
         self.reload_reader(src);
+        self.drop_stale_download();
         let total = match self
             .refresh_places(src)
             .and_then(|()| src.count(&self.view))
@@ -551,7 +578,7 @@ impl App {
                 Action::None
             };
         }
-        if self.reader.as_ref().is_some_and(|r| r.asking().is_some()) {
+        if self.reader.as_ref().is_some_and(|r| r.is_asking()) {
             // Only Enter opens and only Esc cancels; other keys wait.
             return match key.code {
                 KeyCode::Char('q') if !ctrl => Action::Quit,
@@ -562,7 +589,11 @@ impl App {
             KeyCode::Char('q') if !ctrl => return Action::Quit,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('r') if !ctrl => return Action::Retry,
-            _ if self.reader.is_some() => return self.on_reader_key(key.code, ctrl, now, src),
+            _ if self.reader.is_some() => {
+                let action = self.on_reader_key(key.code, ctrl, now, src);
+                self.drop_stale_download();
+                return action;
+            }
             KeyCode::Esc => self.open_view(START_VIEW, src),
             _ if self.side_focus => self.on_side_key(key.code, ctrl, src),
             _ => self.on_list_key(key.code, ctrl, src),
@@ -602,14 +633,37 @@ impl App {
         let page = to_isize(reader_page(self.height));
         let mut done = Ok(());
         match code {
-            KeyCode::Esc if !reader.typed().is_empty() => reader.cancel(),
+            KeyCode::Esc if !reader.typed().is_empty() || reader.typing_file() => reader.cancel(),
+            KeyCode::Esc if self.downloading.is_some() => {
+                self.stop_download();
+                if let Some(reader) = &mut self.reader
+                    && let Err(error) = reader.set_progress(None, src)
+                {
+                    self.fail_reader(&error);
+                }
+                self.hint = Some(failure_words(Failure::Cancelled, 0));
+            }
             KeyCode::Esc => self.reader = None,
             KeyCode::Char('u') if !ctrl => self.reader = None,
             KeyCode::Char(c) if c.is_ascii_digit() && !ctrl => {
                 reader.type_digit(c);
-                self.hint = Some(format!("Link {}: press Enter", reader.typed()));
+                let what = if reader.typing_file() {
+                    "Attachment"
+                } else {
+                    "Link"
+                };
+                self.hint = Some(format!("{what} {}: press Enter", reader.typed()));
             }
             KeyCode::Backspace => reader.erase_digit(),
+            KeyCode::Char('a') if !ctrl => {
+                reader.start_file();
+                self.hint = Some("Attachment: type its number, then Enter".into());
+            }
+            KeyCode::Char('i') if !ctrl => done = reader.toggle_pictures(reader.current(), src),
+            KeyCode::Enter if reader.typing_file() => {
+                let number = reader.take_typed().unwrap_or(0);
+                return self.pick_file(number.wrapping_sub(1), now);
+            }
             KeyCode::Enter if !reader.typed().is_empty() => {
                 let number = reader.take_typed().unwrap_or(0);
                 if number == 0 || number > reader.links().len() {
@@ -653,6 +707,135 @@ impl App {
             self.fail_reader(&error);
         }
         Action::None
+    }
+
+    fn pick_file(&mut self, number: usize, now: Instant) -> Action {
+        let Some(reader) = &mut self.reader else {
+            return Action::None;
+        };
+        let thread = reader.gm_thrid;
+        match reader.pick_file(number, now) {
+            FileChoice::Open { message, section } => {
+                self.hint = None;
+                return Action::OpenFile { message, section };
+            }
+            FileChoice::Download { message, section } => {
+                if self
+                    .downloading
+                    .as_ref()
+                    .is_some_and(|(_, m, s, _)| *m == message && *s == section)
+                {
+                    self.hint = Some("Already downloading. Esc cancels.".into());
+                    return Action::None;
+                }
+                self.stop_download();
+                let cancel = Cancel::default();
+                self.downloading = Some((thread, message, section.clone(), cancel.clone()));
+                self.hint = Some("Downloading... (Esc cancels)".into());
+                return Action::Download {
+                    message,
+                    section,
+                    cancel,
+                };
+            }
+            FileChoice::Refused => self.hint = None,
+            FileChoice::TooSmall => self.hint = Some(SMALL_FOR_WARNING.into()),
+            FileChoice::Missing => self.hint = Some("There is no such attachment.".into()),
+        }
+        Action::None
+    }
+
+    fn stop_download(&mut self) {
+        if let Some((_, _, _, cancel)) = self.downloading.take() {
+            cancel.cancel();
+        }
+    }
+
+    /// A download is only waited for while its conversation is open.
+    fn drop_stale_download(&mut self) {
+        let open = self.reader.as_ref().map(|r| r.gm_thrid);
+        if self
+            .downloading
+            .as_ref()
+            .is_some_and(|(thread, ..)| Some(*thread) != open)
+        {
+            self.stop_download();
+        }
+    }
+
+    /// The messages whose attachment names should be asked for now.
+    pub fn take_wanted_lists(&mut self) -> Vec<u64> {
+        self.reader
+            .as_mut()
+            .map_or_else(Vec::new, Reader::take_wanted)
+    }
+
+    /// A saved file turned out not to be what its name says.
+    pub fn refuse_file(&mut self, name: &str, now: Instant) {
+        if let Some(reader) = &mut self.reader
+            && !reader.refuse_content(name, now)
+        {
+            self.hint = Some(SMALL_FOR_WARNING.into());
+        }
+    }
+
+    /// News from the download thread. `now` is a unix time, for the words.
+    pub fn on_attachment(&mut self, event: FileEvent, now: i64, src: &dyn RowSource) -> Action {
+        self.drop_stale_download();
+        let waited = |downloading: &Option<(u64, u64, String, Cancel)>, m: u64, s: &str| {
+            downloading
+                .as_ref()
+                .is_some_and(|(_, message, section, _)| *message == m && section == s)
+        };
+        let Some(reader) = &mut self.reader else {
+            return Action::None;
+        };
+        let mut action = Action::None;
+        let done = match event {
+            FileEvent::Listed { message } => reader.names_listed(message, src),
+            FileEvent::ListFailed { message, .. } => reader.names_unavailable(message, src),
+            FileEvent::Progress {
+                message,
+                section,
+                received,
+                total,
+            } => {
+                if waited(&self.downloading, message, &section) {
+                    let percent = (received * 100 / total.max(1)).min(100);
+                    self.hint = Some(format!("Downloading {percent}% (Esc cancels)"));
+                    reader.set_progress(Some((message, section, percent)), src)
+                } else {
+                    Ok(())
+                }
+            }
+            FileEvent::Saved { message, section } => {
+                if waited(&self.downloading, message, &section) {
+                    self.downloading = None;
+                    self.hint = None;
+                    action = Action::OpenFile { message, section };
+                }
+                reader
+                    .set_progress(None, src)
+                    .and_then(|()| reader.files_changed(src))
+            }
+            FileEvent::Failed {
+                message,
+                section,
+                failure,
+            } => {
+                if failure != Failure::Cancelled && waited(&self.downloading, message, &section) {
+                    self.downloading = None;
+                    self.hint = Some(failure_words(failure, now));
+                    reader.set_progress(None, src)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        if let Err(error) = done {
+            self.fail_reader(&error);
+        }
+        action
     }
 
     /// The older (`true`) or newer conversation of the list.
@@ -768,7 +951,8 @@ impl App {
         let row = usize::from(mouse.row);
         if self.reader.is_some() && !in_sidebar {
             self.on_reader_mouse(mouse, mouse.column.saturating_sub(beside), now, src);
-            return self.open_web.take().map_or(Action::None, Action::Open);
+            self.drop_stale_download();
+            return self.clicked.take().unwrap_or(Action::None);
         }
         match mouse.kind {
             MouseEventKind::ScrollDown if in_sidebar => self.move_cursor(true),
@@ -802,7 +986,7 @@ impl App {
         let Some(reader) = &mut self.reader else {
             return;
         };
-        let asking = reader.asking().is_some();
+        let asking = reader.is_asking();
         let done = match mouse.kind {
             MouseEventKind::ScrollDown if !asking => {
                 reader.scroll_by(to_isize(WHEEL_ROWS));
@@ -826,9 +1010,15 @@ impl App {
                     }
                     Some(Target::Message(i)) => reader.toggle(i, src),
                     Some(Target::Quote(i)) => reader.toggle_quote(i, src),
+                    Some(Target::Pictures(i)) => reader.toggle_pictures(i, src),
+                    Some(Target::File(n)) => {
+                        let action = self.pick_file(n, now);
+                        self.clicked = Some(action);
+                        Ok(())
+                    }
                     Some(Target::Web) => {
                         // Handled by the caller, as `w` is.
-                        self.open_web = Some(web_url(&own, reader.gm_thrid));
+                        self.clicked = Some(Action::Open(web_url(&own, reader.gm_thrid)));
                         Ok(())
                     }
                     None => Ok(()),
@@ -915,6 +1105,28 @@ impl App {
 }
 
 /// One screen of the reader, less a line of overlap.
+fn failure_words(failure: Failure, now: i64) -> String {
+    match failure {
+        Failure::Offline => "Not downloaded yet, and you are offline.".into(),
+        Failure::SignIn => "Gmail refused the login, so nothing can be downloaded.".into(),
+        Failure::ConnectionLost => "The connection was lost. Nothing was saved.".into(),
+        Failure::Busy => "Another terminal-gmail run is using the mailbox. Try later.".into(),
+        Failure::Budget { until } => format!(
+            "Today's download limit is reached. Try again after {}.",
+            format_clock(until, now)
+        ),
+        Failure::Throttled { until } => format!(
+            "Gmail asks to slow down. Try again after {}.",
+            format_clock(until, now)
+        ),
+        Failure::TooBig => "This attachment is too big to download here.".into(),
+        Failure::Gone => "Gmail no longer has this attachment.".into(),
+        Failure::Incomplete => "The download was incomplete. Nothing was saved.".into(),
+        Failure::Cancelled => "Download cancelled.".into(),
+        Failure::Other => "Could not download the attachment.".into(),
+    }
+}
+
 fn reader_page(height: u16) -> usize {
     usize::from(height.saturating_sub(2)).max(1)
 }

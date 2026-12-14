@@ -235,6 +235,7 @@ pub fn build_message(raw: &[u8], header: &[u8], imap: &ImapMail) -> Option<NewMe
         body_html: found.html.unwrap_or_default(),
         body_state: body_state::COMPLETE,
         attachment_count: found.attachments,
+        files: Vec::new(),
     })
 }
 

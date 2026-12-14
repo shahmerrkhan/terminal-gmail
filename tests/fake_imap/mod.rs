@@ -238,6 +238,8 @@ pub struct FakePart {
     pub body: String,
     /// Set for an attachment. The fake never needs the name for a path.
     pub attachment_name: Option<String>,
+    /// A picture that belongs inside the text (`Content-ID`, inline).
+    pub inline: bool,
 }
 
 impl FakePart {
@@ -248,6 +250,7 @@ impl FakePart {
             encoding: "7BIT",
             body: body.to_string(),
             attachment_name: None,
+            inline: false,
         }
     }
 
@@ -258,6 +261,7 @@ impl FakePart {
             encoding: "BASE64",
             body: "QQ==".repeat(size / 4),
             attachment_name: Some(name.to_string()),
+            inline: false,
         }
     }
 }
@@ -975,6 +979,14 @@ fn body_sections(upper: &str) -> Vec<(bool, String)> {
     out
 }
 
+/// The `<from.count>` after `BODY.PEEK[section]`, if there is one.
+fn partial_range(upper: &str, section: &str) -> Option<(usize, usize)> {
+    let at = upper.find(&format!("[{section}]<"))? + section.len() + 3;
+    let (from, rest) = upper[at..].split_once('.')?;
+    let (count, _) = rest.split_once('>')?;
+    Some((from.parse().ok()?, count.parse().ok()?))
+}
+
 /// The bytes of one section: `HEADER`, `HEADER.FIELDS (...)`, or a part
 /// number such as `1` or `2`.
 fn section_data(m: &GmailMessage, section: &str) -> Option<String> {
@@ -1015,6 +1027,7 @@ fn bodystructure(m: &GmailMessage) -> String {
             "NIL".to_string()
         };
         let disposition = match &p.attachment_name {
+            Some(name) if p.inline => format!("(\"INLINE\" (\"FILENAME\" \"{name}\"))"),
             Some(name) => format!("(\"ATTACHMENT\" (\"FILENAME\" \"{name}\"))"),
             None => "NIL".to_string(),
         };
@@ -1026,8 +1039,9 @@ fn bodystructure(m: &GmailMessage) -> String {
                 p.encoding
             )
         } else {
+            let id = if p.inline { "\"<pic@x.test>\"" } else { "NIL" };
             format!(
-                "(\"{ty}\" \"{sub}\" {params} NIL NIL \"{}\" {size} NIL {disposition} NIL NIL)",
+                "(\"{ty}\" \"{sub}\" {params} {id} NIL \"{}\" {size} NIL {disposition} NIL NIL)",
                 p.encoding
             )
         }
@@ -1236,7 +1250,18 @@ fn gmail_reply(
             }
             for (_, section) in &sections {
                 asked.push((*uid, section.clone()));
+                // `<from.count>`: the answer names where it starts.
+                let range = partial_range(upper, section);
                 match section_data(m, section) {
+                    Some(data) if range.is_some() => {
+                        let (from, count) = range.unwrap_or_default();
+                        let from_end = data.len().min(from);
+                        let piece = &data[from_end..data.len().min(from.saturating_add(count))];
+                        items.push_str(&format!(
+                            " BODY[{section}]<{from}> {{{}}}\r\n{piece}",
+                            piece.len()
+                        ));
+                    }
                     Some(data) => {
                         items.push_str(&format!(" BODY[{section}] {{{}}}\r\n{data}", data.len()))
                     }

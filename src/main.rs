@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use terminal_gmail::attachments;
 use terminal_gmail::diagnose;
 use terminal_gmail::diagnose_changes;
 use terminal_gmail::diagnose_labels;
@@ -164,6 +165,13 @@ fn run(command: Command) -> ExitCode {
         say_error(&format!("Warning: no log file: {error}"));
     }
     log::info!("started, version {}", env!("CARGO_PKG_VERSION"));
+    // Plain copies of attachments an earlier run could not remove (killed,
+    // power cut). Before anything that can fail.
+    let (_, leftovers) = attachments::places(&dir);
+    let failed = attachments::clean_leftovers(&leftovers);
+    if failed > 0 {
+        log::warn!("attachments: {failed} old copies could not be removed");
+    }
     let result = match command {
         Command::App => start(&dir),
         Command::Diagnose { write } => run_diagnose(&dir, write),
@@ -377,7 +385,26 @@ fn open_screen(
     let thread_error = |e: std::io::Error| format!("Could not start: {e}");
     ui::spawn_forwarder(sync_rx, to_screen.clone()).map_err(thread_error)?;
     ui::spawn_input(to_screen.clone()).map_err(thread_error)?;
-    ui::spawn_signals(control.clone(), to_screen).map_err(thread_error)?;
+    ui::spawn_signals(control.clone(), to_screen.clone()).map_err(thread_error)?;
+    if writer.is_some() {
+        control.set_writer();
+    }
+    let downloads = sync::attachments::spawn(
+        sync::attachments::Spawn {
+            db_path: db_path.clone(),
+            key: key.clone(),
+            address: address.clone(),
+            password: password.clone(),
+            account_id,
+            limits: limits.clone(),
+            control: control.clone(),
+        },
+        move |event| {
+            let _ = to_screen.send(ui::Msg::Attachment(event));
+        },
+    )
+    .map_err(thread_error)?;
+    let copies = attachments::TempCopies::new(attachments::places(dir).0);
 
     let handle = sync::runner::spawn(
         sync::runner::Spawn {
@@ -404,6 +431,8 @@ fn open_screen(
             control: control.clone(),
             status: SyncStatus::Starting,
             started: started_at(),
+            downloads,
+            copies,
         },
         &from_threads,
     );
