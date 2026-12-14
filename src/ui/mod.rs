@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod list;
+pub mod reader;
 pub mod setup;
 pub mod sidebar;
 pub mod status;
@@ -235,11 +236,15 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
                             control.retry_now();
                             app.show_retry_hint();
                         }
+                        Action::Open(url) => open_in_browser(&mut app, &url),
                         Action::None => {}
                     }
                 }
                 Msg::Input(Event::Mouse(mouse)) => {
-                    app.handle(Input::Mouse(mouse), Instant::now(), &src);
+                    if let Action::Open(url) = app.handle(Input::Mouse(mouse), Instant::now(), &src)
+                    {
+                        open_in_browser(&mut app, &url);
+                    }
                 }
                 Msg::Input(_) => {}
                 Msg::Sync(SyncMsg::Status(status)) => app.set_status(status),
@@ -261,6 +266,18 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
     }
     control.quit();
     Ok(())
+}
+
+/// Hands an address to the system's browser (or mail program). The address
+/// is never logged: it can name a person or carry a private token.
+fn open_in_browser(app: &mut App, url: &str) {
+    app.hint = Some(match open::that_detached(url) {
+        Ok(()) => "Opening in your browser...".into(),
+        Err(error) => {
+            log::warn!("ui: could not open the browser: {:?}", error.kind());
+            "Could not open the browser.".into()
+        }
+    });
 }
 
 /// The channel the screen listens on.

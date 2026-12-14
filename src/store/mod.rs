@@ -5,6 +5,7 @@
 //! errors, counts and internal ID numbers.
 
 pub mod budget;
+pub mod conversation;
 pub mod labels;
 pub mod messages;
 pub mod preview;

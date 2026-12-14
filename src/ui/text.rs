@@ -57,10 +57,17 @@ fn flag_letter(c: char) -> Option<char> {
 }
 
 /// The text with everything unsafe or disturbing for the screen removed.
+/// Only the start of a very long text is looked at.
 pub fn display_clean(text: &str) -> String {
+    clean_up_to(text, LOOK_AT)
+}
+
+/// [`display_clean`] of the first `limit` characters, for the reader, whose
+/// lines can be longer than a list row.
+pub fn clean_up_to(text: &str, limit: usize) -> String {
     let mut out = String::with_capacity(text.len().min(LOOK_AT * 4));
     let mut marks = 0usize;
-    let mut chars = text.chars().take(LOOK_AT).peekable();
+    let mut chars = text.chars().take(limit).peekable();
     while let Some(c) = chars.next() {
         if c == '\u{200D}' {
             // A joiner between emoji: the symbol after it is left out. Between

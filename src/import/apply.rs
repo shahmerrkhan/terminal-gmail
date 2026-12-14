@@ -284,9 +284,10 @@ fn walk(
             let attachment = part
                 .content_disposition()
                 .is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"));
-            found
-                .kinds
-                .push(format!("text/{subtype}{}", if attachment { "*" } else { "" }));
+            found.kinds.push(format!(
+                "text/{subtype}{}",
+                if attachment { "*" } else { "" }
+            ));
             if attachment {
                 found.attachments += 1;
                 return Ok(());
@@ -352,22 +353,9 @@ fn walk(
     }
 }
 
-/// Whether the decoder reads these bytes in this character set without loss.
-/// `mime::decode_charset` knows UTF-8 and the Latin-1 family only, and reads
-/// windows-1252 as Latin-1, which would drop smart quotes. Anything else with
-/// a non-ASCII byte is left for the IMAP download (a parked item).
+/// Whether the decoder knows this character set. A set it does not know is
+/// left for the IMAP download; plain ASCII reads the same in any of them.
+/// Bytes that do not fit a known set are caught after decoding.
 fn charset_is_safe(charset: &str, bytes: &[u8]) -> bool {
-    let name = charset.trim().trim_matches('"').to_ascii_lowercase();
-    if name.starts_with("utf-16") || name.starts_with("utf-32") || name.starts_with("ucs") {
-        return false;
-    }
-    if bytes.is_ascii() {
-        return true;
-    }
-    match name.as_str() {
-        "" | "us-ascii" | "ascii" | "utf-8" | "utf8" => true,
-        "iso-8859-1" | "latin1" | "iso8859-1" | "iso-8859-15" => true,
-        "windows-1252" | "cp1252" => !bytes.iter().any(|b| (0x80..=0x9f).contains(b)),
-        _ => false,
-    }
+    mime::charset_encoding(charset).is_some() || bytes.is_ascii()
 }

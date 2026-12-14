@@ -79,7 +79,7 @@ pub fn preview_text(body: &str) -> String {
 /// Reads one character reference at the start of `text` (which starts with
 /// `&`): the character and how many bytes it took. `None` leaves the text as
 /// it is.
-fn reference(text: &str) -> Option<(char, usize)> {
+pub(crate) fn reference(text: &str) -> Option<(char, usize)> {
     let end = text
         .bytes()
         .take(LONGEST_NAME + 2)

@@ -1,7 +1,7 @@
 # terminal-gmail
 
 A full-screen Gmail app for the terminal, written in Rust. Early development:
-it does not read mail yet. See [PLAN.md](PLAN.md).
+it shows and reads mail, but cannot change or send it yet. See [PLAN.md](PLAN.md).
 
 Not made or endorsed by Google.
 

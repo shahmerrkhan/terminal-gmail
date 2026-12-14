@@ -14,7 +14,9 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
+use super::reader::{Reader, Target, web_url};
 use super::{sidebar, tabs};
+use crate::store::conversation::{Body, MessageHead};
 use crate::store::labels::{Category, Label};
 use crate::store::threads::{ThreadRow, View};
 use crate::store::{Store, StoreError};
@@ -35,6 +37,13 @@ pub trait RowSource {
     /// The user's labels.
     fn labels(&self) -> Result<Vec<Label>, StoreError> {
         Ok(Vec::new())
+    }
+    /// The messages of a conversation, oldest first.
+    fn conversation(&self, _gm_thrid: u64) -> Result<Vec<MessageHead>, StoreError> {
+        Ok(Vec::new())
+    }
+    fn body(&self, _gm_msgid: u64) -> Result<Body, StoreError> {
+        Ok(Body::default())
     }
 }
 
@@ -69,6 +78,14 @@ impl RowSource for StoreSource<'_> {
     fn labels(&self) -> Result<Vec<Label>, StoreError> {
         self.store.label_list(self.account_id)
     }
+
+    fn conversation(&self, gm_thrid: u64) -> Result<Vec<MessageHead>, StoreError> {
+        self.store.conversation(self.account_id, gm_thrid)
+    }
+
+    fn body(&self, gm_msgid: u64) -> Result<Body, StoreError> {
+        self.store.message_body(self.account_id, gm_msgid)
+    }
 }
 
 /// What the person did.
@@ -79,18 +96,24 @@ pub enum Input {
 }
 
 /// What the program should do about it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
     Quit,
     /// Connect to Gmail now.
     Retry,
+    /// Open this address in the browser. Only given when the person asked
+    /// for Gmail, or said yes to a link's address.
+    Open(String),
 }
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const WHEEL_ROWS: usize = 3;
 pub const CONNECTING: &str = "Trying to connect...";
-const NOT_YET: &str = "Reading mail is not built yet.";
+const NOT_SAVED: &str = "Nothing of this conversation is saved.";
+const NOT_READ: &str = "Could not read this conversation.";
+const GONE: &str = "This conversation is no longer here.";
+const TOO_SMALL: &str = "Make the window bigger to see where this link goes.";
 const START_VIEW: View = View::Inbox(Some(Category::Primary));
 
 pub struct App {
@@ -120,6 +143,10 @@ pub struct App {
     side_focus: bool,
     cursor: usize,
     side_top: usize,
+    /// The open conversation, drawn in place of the list.
+    reader: Option<Reader>,
+    /// A click asked for Gmail.
+    open_web: Option<String>,
 }
 
 impl App {
@@ -147,7 +174,19 @@ impl App {
             side_focus: false,
             cursor: 0,
             side_top: 0,
+            reader: None,
+            open_web: None,
         }
+    }
+
+    pub fn reader(&self) -> Option<&Reader> {
+        self.reader.as_ref()
+    }
+
+    fn reader_size(&self) -> (usize, usize) {
+        let width = self.width.saturating_sub(self.sidebar_width());
+        let height = self.height.saturating_sub(1);
+        (usize::from(width), usize::from(height))
     }
 
     pub fn view(&self) -> &View {
@@ -251,6 +290,32 @@ impl App {
         self.keep_in_range();
         self.scroll_side();
         self.load(src);
+        let size = self.reader_size();
+        if let Some(reader) = &mut self.reader
+            && let Err(error) = reader.resize(size, src)
+        {
+            self.fail_reader(&error);
+        }
+    }
+
+    fn fail_reader(&mut self, error: &StoreError) {
+        log::error!("ui: could not read a conversation: {error}");
+        self.reader = None;
+        self.hint = Some(NOT_READ.into());
+    }
+
+    fn reload_reader(&mut self, src: &dyn RowSource) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        match reader.reload(src) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.reader = None;
+                self.hint = Some(GONE.into());
+            }
+            Err(error) => self.fail_reader(&error),
+        }
     }
 
     /// Message for an empty list, when it is.
@@ -314,6 +379,7 @@ impl App {
 
     fn open_view(&mut self, view: View, src: &dyn RowSource) {
         self.side_focus = false;
+        self.reader = None;
         if view != self.view {
             self.set_view(view);
         }
@@ -417,6 +483,7 @@ impl App {
     /// What was selected stays selected; at the very top, the view stays at
     /// the top so new mail shows.
     pub fn refresh(&mut self, src: &dyn RowSource) {
+        self.reload_reader(src);
         let total = match self
             .refresh_places(src)
             .and_then(|()| src.count(&self.view))
@@ -460,14 +527,14 @@ impl App {
     pub fn handle(&mut self, input: Input, now: Instant, src: &dyn RowSource) -> Action {
         self.hint = None;
         let action = match input {
-            Input::Key(key) => self.on_key(key, src),
+            Input::Key(key) => self.on_key(key, now, src),
             Input::Mouse(mouse) => self.on_mouse(mouse, now, src),
         };
         self.load(src);
         action
     }
 
-    fn on_key(&mut self, key: KeyEvent, src: &dyn RowSource) -> Action {
+    fn on_key(&mut self, key: KeyEvent, now: Instant, src: &dyn RowSource) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
@@ -484,15 +551,128 @@ impl App {
                 Action::None
             };
         }
+        if self.reader.as_ref().is_some_and(|r| r.asking().is_some()) {
+            // Only Enter opens and only Esc cancels; other keys wait.
+            return match key.code {
+                KeyCode::Char('q') if !ctrl => Action::Quit,
+                _ => self.answer(key, now),
+            };
+        }
         match key.code {
             KeyCode::Char('q') if !ctrl => return Action::Quit,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('r') if !ctrl => return Action::Retry,
+            _ if self.reader.is_some() => return self.on_reader_key(key.code, ctrl, now, src),
             KeyCode::Esc => self.open_view(START_VIEW, src),
             _ if self.side_focus => self.on_side_key(key.code, ctrl, src),
             _ => self.on_list_key(key.code, ctrl, src),
         }
         Action::None
+    }
+
+    /// A key while a link's address is being asked about.
+    fn answer(&mut self, key: KeyEvent, now: Instant) -> Action {
+        let Some(reader) = &mut self.reader else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => reader.cancel(),
+            // A held key repeating is not an answer.
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                if let Some(url) = reader.confirmed(now) {
+                    return Action::Open(url);
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn on_reader_key(
+        &mut self,
+        code: KeyCode,
+        ctrl: bool,
+        now: Instant,
+        src: &dyn RowSource,
+    ) -> Action {
+        let own = self.own_address.clone();
+        let Some(reader) = &mut self.reader else {
+            return Action::None;
+        };
+        let page = to_isize(reader_page(self.height));
+        let mut done = Ok(());
+        match code {
+            KeyCode::Esc if !reader.typed().is_empty() => reader.cancel(),
+            KeyCode::Esc => self.reader = None,
+            KeyCode::Char('u') if !ctrl => self.reader = None,
+            KeyCode::Char(c) if c.is_ascii_digit() && !ctrl => {
+                reader.type_digit(c);
+                self.hint = Some(format!("Link {}: press Enter", reader.typed()));
+            }
+            KeyCode::Backspace => reader.erase_digit(),
+            KeyCode::Enter if !reader.typed().is_empty() => {
+                let number = reader.take_typed().unwrap_or(0);
+                if number == 0 || number > reader.links().len() {
+                    self.hint = Some(format!("There is no link {number}."));
+                } else if !reader.ask(number - 1, now) {
+                    self.hint = Some(TOO_SMALL.into());
+                }
+            }
+            KeyCode::Enter => done = reader.toggle(reader.current(), src),
+            KeyCode::Char('o') if !ctrl => done = reader.toggle(reader.current(), src),
+            KeyCode::Char('j') if !ctrl => self.open_neighbour(true, src),
+            KeyCode::Char('k') if !ctrl => self.open_neighbour(false, src),
+            KeyCode::Char('n') if !ctrl => reader.step(true),
+            KeyCode::Char('p') if !ctrl => reader.step(false),
+            KeyCode::Char(';') => match reader.open_all(true, src) {
+                Ok(true) => {}
+                Ok(false) => self.hint = Some("Opened the newest 100 messages.".into()),
+                Err(error) => done = Err(error),
+            },
+            KeyCode::Char(':') => done = reader.open_all(false, src).map(|_| ()),
+            KeyCode::Down => reader.scroll_by(1),
+            KeyCode::Up => reader.scroll_by(-1),
+            KeyCode::PageDown | KeyCode::Char(' ') => reader.scroll_by(page),
+            KeyCode::PageUp => reader.scroll_by(-page),
+            KeyCode::Char('d') if ctrl => reader.scroll_by((page / 2).max(1)),
+            KeyCode::Char('u') if ctrl => reader.scroll_by(-(page / 2).max(1)),
+            KeyCode::Home | KeyCode::Char('g') => reader.scroll_by(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => reader.scroll_by(isize::MAX),
+            KeyCode::Char('w') if !ctrl => {
+                return Action::Open(web_url(&own, reader.gm_thrid));
+            }
+            KeyCode::Char('v') if !ctrl => match reader.switch_version(src) {
+                Ok(true) => {}
+                Ok(false) => self.hint = Some("This message has only one version.".into()),
+                Err(error) => done = Err(error),
+            },
+            KeyCode::Char('z') if !ctrl => done = reader.toggle_quote(reader.current(), src),
+            _ => {}
+        }
+        if let Err(error) = done {
+            self.fail_reader(&error);
+        }
+        Action::None
+    }
+
+    /// The older (`true`) or newer conversation of the list.
+    fn open_neighbour(&mut self, older: bool, src: &dyn RowSource) {
+        let Some(open) = self.reader.as_ref().map(|r| r.gm_thrid) else {
+            return;
+        };
+        // If the open one has left the list, the selected row is already its
+        // neighbour.
+        let here = self.row(self.selected).is_some_and(|r| r.gm_thrid == open);
+        let before = self.selected;
+        if here || !older {
+            self.move_by(if older { 1 } else { -1 }, src);
+            if self.selected == before {
+                self.hint = Some("There are no more conversations.".into());
+                return;
+            }
+        }
+        self.load(src);
+        self.open_selected(src);
     }
 
     fn on_side_key(&mut self, code: KeyCode, ctrl: bool, src: &dyn RowSource) {
@@ -561,7 +741,7 @@ impl App {
             KeyCode::Char('u') if ctrl => self.move_by(-to_isize(page / 2).max(1), src),
             KeyCode::Home | KeyCode::Char('g') => self.select(0),
             KeyCode::End | KeyCode::Char('G') => self.select(self.total.saturating_sub(1)),
-            KeyCode::Enter => self.open_selected(),
+            KeyCode::Enter => self.open_selected(src),
             _ => {}
         }
     }
@@ -586,6 +766,10 @@ impl App {
             self.side_focus
         };
         let row = usize::from(mouse.row);
+        if self.reader.is_some() && !in_sidebar {
+            self.on_reader_mouse(mouse, mouse.column.saturating_sub(beside), now, src);
+            return self.open_web.take().map_or(Action::None, Action::Open);
+        }
         match mouse.kind {
             MouseEventKind::ScrollDown if in_sidebar => self.move_cursor(true),
             MouseEventKind::ScrollUp if in_sidebar => self.move_cursor(false),
@@ -603,6 +787,58 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// The wheel and clicks on an open conversation. No click opens a link:
+    /// it only asks.
+    fn on_reader_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        column: u16,
+        now: Instant,
+        src: &dyn RowSource,
+    ) {
+        let own = self.own_address.clone();
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        let asking = reader.asking().is_some();
+        let done = match mouse.kind {
+            MouseEventKind::ScrollDown if !asking => {
+                reader.scroll_by(to_isize(WHEEL_ROWS));
+                Ok(())
+            }
+            MouseEventKind::ScrollUp if !asking => {
+                reader.scroll_by(-to_isize(WHEEL_ROWS));
+                Ok(())
+            }
+            MouseEventKind::Down(MouseButton::Left) if asking => {
+                reader.cancel();
+                Ok(())
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                match reader.target_at(usize::from(column), usize::from(mouse.row)) {
+                    Some(Target::Link(n)) => {
+                        if !reader.ask(n, now) {
+                            self.hint = Some(TOO_SMALL.into());
+                        }
+                        Ok(())
+                    }
+                    Some(Target::Message(i)) => reader.toggle(i, src),
+                    Some(Target::Quote(i)) => reader.toggle_quote(i, src),
+                    Some(Target::Web) => {
+                        // Handled by the caller, as `w` is.
+                        self.open_web = Some(web_url(&own, reader.gm_thrid));
+                        Ok(())
+                    }
+                    None => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        };
+        if let Err(error) = done {
+            self.fail_reader(&error);
+        }
     }
 
     /// A click right of the sidebar, `column` counted from the list's edge.
@@ -630,14 +866,21 @@ impl App {
                 .is_some_and(|(at, when)| at == index && now.duration_since(when) < DOUBLE_CLICK);
             self.last_click = if double { None } else { Some((index, now)) };
             if double {
-                self.open_selected();
+                self.open_selected(src);
             }
         }
     }
 
-    fn open_selected(&mut self) {
-        if self.total > 0 {
-            self.hint = Some(NOT_YET.into());
+    fn open_selected(&mut self, src: &dyn RowSource) {
+        self.load(src);
+        let Some(row) = self.row(self.selected) else {
+            return;
+        };
+        let (id, subject) = (row.gm_thrid, row.subject.clone());
+        match Reader::open(id, &subject, &self.own_address, self.reader_size(), src) {
+            Ok(Some(reader)) => self.reader = Some(reader),
+            Ok(None) => self.hint = Some(NOT_SAVED.into()),
+            Err(error) => self.fail_reader(&error),
         }
     }
 
@@ -669,6 +912,11 @@ impl App {
         let last = (self.top + self.list_height.max(1) - 1).min(self.total - 1);
         self.selected = self.selected.clamp(self.top, last);
     }
+}
+
+/// One screen of the reader, less a line of overlap.
+fn reader_page(height: u16) -> usize {
+    usize::from(height.saturating_sub(2)).max(1)
 }
 
 fn to_isize(n: usize) -> isize {
@@ -990,7 +1238,7 @@ pub(crate) mod tests {
         press(&mut app, &src, key(KeyCode::Char('?')));
         assert_eq!(press(&mut app, &src, key(KeyCode::Char('q'))), Action::Quit);
         press(&mut app, &src, key(KeyCode::Enter));
-        assert_eq!(app.hint.as_deref(), Some(NOT_YET));
+        assert_eq!(app.hint.as_deref(), Some(NOT_SAVED));
         press(&mut app, &src, key(KeyCode::Char('j')));
         assert!(app.hint.is_none());
         // Key releases do nothing.
@@ -1019,7 +1267,7 @@ pub(crate) mod tests {
             t0 + Duration::from_millis(100),
             &src,
         );
-        assert_eq!(app.hint.as_deref(), Some(NOT_YET));
+        assert_eq!(app.hint.as_deref(), Some(NOT_SAVED));
         // Two slow clicks are not a double click.
         app.handle(mouse(MouseEventKind::Down(MouseButton::Left), 6), t0, &src);
         app.handle(

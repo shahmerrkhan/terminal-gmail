@@ -44,6 +44,16 @@ impl Zone {
     }
 }
 
+/// `2026-12-11 14:05`. Empty when the date is not known.
+pub fn full_date(unix: i64, zone: Zone) -> String {
+    match zone.parts(unix) {
+        Some((y, mo, d, h, mi)) if unix > 0 => {
+            format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+        }
+        _ => String::new(),
+    }
+}
+
 /// `14:05` today, `Dec 11` this year, `2024-03-02` before. `short` never
 /// shows a year. Empty when the date is not known.
 pub fn format_date(unix: i64, now: i64, short: bool, zone: Zone) -> String {
@@ -152,10 +162,21 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer, now: i64, zone: Zone) {
             );
         }
         let list = Rect::new(area.x + beside, area.y, area.width - beside, list_height);
-        draw_list(app, list, buf, now, zone);
+        match app.reader() {
+            Some(reader) => {
+                reader.render(list, buf, now, zone);
+                reader.render_question(list, buf);
+            }
+            None => draw_list(app, list, buf, now, zone),
+        }
     }
     if app.help {
-        draw_help(area, list_height, buf);
+        let help: &[&str] = if app.reader().is_some() {
+            &READER_HELP
+        } else {
+            &HELP
+        };
+        draw_help(help, area, list_height, buf);
     }
     draw_status(
         app,
@@ -306,7 +327,7 @@ const HELP: [&str; 17] = [
     "  PgDn, PgUp    next, previous page",
     "  g, Home       first conversation",
     "  G, End        last conversation",
-    "  Enter         open (not built yet)",
+    "  Enter         open the conversation",
     "  Tab, S-Tab    next, previous tab",
     "  h, l          to the sidebar and back",
     "  Esc           back to the Inbox",
@@ -319,9 +340,31 @@ const HELP: [&str; 17] = [
     "Press any key to close.",
 ];
 
-fn draw_help(area: Rect, list_height: u16, buf: &mut Buffer) {
+const READER_HELP: [&str; 19] = [
+    "Keys, reading",
+    "  u, Esc        back to the list",
+    "  j, k          older, newer conversation",
+    "  n, p          next, previous message",
+    "  o, Enter      open or close a message",
+    "  ;, :          open all, close all",
+    "  Up, Down      scroll",
+    "  Space, PgUp   next, previous screen",
+    "  g, G          top, bottom",
+    "  1-9, Enter    pick a link (asks first)",
+    "  z             show or hide quoted text",
+    "  v             plain or formatted text",
+    "  w             open in Gmail",
+    "  r, ?          connect now, this help",
+    "  q, Ctrl-C     quit",
+    "Mouse: the wheel scrolls, a click picks.",
+    "Hold Shift to select text with the mouse.",
+    "",
+    "Press any key to close.",
+];
+
+fn draw_help(help: &[&str], area: Rect, list_height: u16, buf: &mut Buffer) {
     let w = area.width.min(46);
-    let h = list_height.min(u16::try_from(HELP.len() + 2).unwrap_or(u16::MAX));
+    let h = list_height.min(u16::try_from(help.len() + 2).unwrap_or(u16::MAX));
     if w < 6 || h < 3 {
         return;
     }
@@ -344,7 +387,7 @@ fn draw_help(area: Rect, list_height: u16, buf: &mut Buffer) {
         let corner = if edge { "+" } else { "|" };
         buf.set_stringn(x, y + row, corner, 1, style);
         buf.set_stringn(x + w - 1, y + row, corner, 1, style);
-        if !edge && let Some(text) = HELP.get(usize::from(row) - 1) {
+        if !edge && let Some(text) = help.get(usize::from(row) - 1) {
             buf.set_stringn(x + 2, y + row, cut(text, inner), inner, style);
         }
     }
@@ -551,11 +594,8 @@ mod tests {
             " Could not read the mail list."
         );
         app.error = None;
-        app.hint = Some("Reading mail is not built yet.".into());
-        assert_eq!(
-            screen(&draw(&app, 80, 5))[4],
-            " Reading mail is not built yet."
-        );
+        app.hint = Some("Opening in your browser...".into());
+        assert_eq!(screen(&draw(&app, 80, 5))[4], " Opening in your browser...");
     }
 
     #[test]

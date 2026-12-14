@@ -699,7 +699,9 @@ mod apply_tests {
             for (name, value) in &self.headers {
                 out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
             }
-            out.extend_from_slice(format!("Content-Type: {}\r\n\r\n", self.content_type).as_bytes());
+            out.extend_from_slice(
+                format!("Content-Type: {}\r\n\r\n", self.content_type).as_bytes(),
+            );
             out.extend_from_slice(&self.body);
             out.extend_from_slice(b"\r\n");
             out
@@ -760,7 +762,8 @@ mod apply_tests {
             let dir = std::env::temp_dir().join(format!("tg-apply-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let store = Store::open(&dir.join("mail.db"), &key_from_passphrase("k").unwrap()).unwrap();
+            let store =
+                Store::open(&dir.join("mail.db"), &key_from_passphrase("k").unwrap()).unwrap();
             let account = store.ensure_account(ADDRESS).unwrap();
             Self {
                 dir,
@@ -781,14 +784,20 @@ mod apply_tests {
             let state = Arc::clone(&fake.state);
             let password = AppPassword::from_typed("zqxjvkwpmbtnrhgf").unwrap();
             let mut session = login(fake.stream, ADDRESS, &password).await.unwrap();
-            let (stored_ids, stored_headers) = import::stored_sets(&self.store, self.account).unwrap();
+            let (stored_ids, stored_headers) =
+                import::stored_sets(&self.store, self.account).unwrap();
             let side = fetch_imap_side(&mut session, &stored_ids).await.unwrap();
             let bytes = build(tmails(&state.lock().unwrap()));
             std::fs::write(self.mbox_path(), bytes).unwrap();
             let stamp = FileStamp::of(&self.mbox_path()).unwrap();
             let stored_skipped = side.stored_skipped;
-            let scan = import::scan_file(&self.mbox_path(), side.mails, side.unreadable, &stored_headers)
-                .unwrap();
+            let scan = import::scan_file(
+                &self.mbox_path(),
+                side.mails,
+                side.unreadable,
+                &stored_headers,
+            )
+            .unwrap();
             let header_fetches = state
                 .lock()
                 .unwrap()
@@ -964,10 +973,11 @@ mod apply_tests {
         let h = Harness::new("charset");
         let pass = h
             .pass1(|mut mails| {
-                mails[0].content_type = "text/plain; charset=koi8-r".into();
+                mails[0].content_type = "text/plain; charset=klingon".into();
                 mails[0].body = vec![0xC1, 0xC2, b'\r', b'\n'];
-                mails[1].content_type = "text/plain; charset=utf-16".into();
-                mails[1].body = b"h\0i\0\r\n".to_vec();
+                // Half a Japanese character: it cannot be read without loss.
+                mails[1].content_type = "text/plain; charset=shift_jis".into();
+                mails[1].body = vec![b'a', 0x93];
                 mails[2].content_type = "text/plain; charset=windows-1252".into();
                 mails[2].body = vec![b'a', 0x93, b'b', b'\r', b'\n'];
                 mails[3].content_type = "text/plain; charset=iso-8859-1".into();
@@ -977,11 +987,16 @@ mod apply_tests {
             .await;
         assert_eq!(pass.scan.report.matched, 4);
         let counts = h.apply(&pass).unwrap();
-        assert_eq!((counts.saved, counts.incomplete), (1, 3));
-        for id in &IDS[..3] {
+        assert_eq!((counts.saved, counts.incomplete), (2, 2));
+        for id in &IDS[..2] {
             assert!(h.row(*id).is_none());
         }
-        assert_eq!(h.row(IDS[3]).unwrap().body_text, "c\u{e9}\n", "Latin-1 is read");
+        assert_eq!(h.row(IDS[2]).unwrap().body_text, "a\u{201c}b\n");
+        assert_eq!(
+            h.row(IDS[3]).unwrap().body_text,
+            "c\u{e9}\n",
+            "Latin-1 is read"
+        );
     }
 
     // ---- 5: nesting ----
@@ -1000,7 +1015,10 @@ mod apply_tests {
         for level in (0..depth).rev() {
             body.push_str(&format!("--b{level}--\r\n"));
         }
-        ("multipart/mixed; boundary=\"b0\"".to_string(), body.into_bytes())
+        (
+            "multipart/mixed; boundary=\"b0\"".to_string(),
+            body.into_bytes(),
+        )
     }
 
     #[tokio::test]
@@ -1107,7 +1125,9 @@ mod apply_tests {
         let first = "From 1@xxx Sun Nov 01 10:00:00 +0000 2026";
         let second = "From 2@xxx Sun Nov 01 10:00:00 +0000 2026";
         // CRLF: the blank line before the next From line is a separator.
-        let crlf = format!("{first}\r\nSubject: a\r\n\r\nbody\r\n\r\n{second}\r\nSubject: b\r\n\r\nend\r\n\r\n");
+        let crlf = format!(
+            "{first}\r\nSubject: a\r\n\r\nbody\r\n\r\n{second}\r\nSubject: b\r\n\r\nend\r\n\r\n"
+        );
         let got = read(crlf.as_bytes());
         assert_eq!(got[0].raw, b"Subject: a\r\n\r\nbody\r\n");
         assert_eq!(got[1].raw, b"Subject: b\r\n\r\nend\r\n", "also at the end");
@@ -1118,8 +1138,13 @@ mod apply_tests {
         assert_eq!(got[0].raw, b"Subject: a\n\nbody\n");
         assert_eq!(got[1].raw, b"Subject: b\n\nend\n");
         // A body that ends in a blank line of its own keeps one of them.
-        let two = format!("{first}\r\nSubject: a\r\n\r\nbody\r\n\r\n\r\n{second}\r\nSubject: b\r\n\r\nx\r\n");
-        assert_eq!(read(two.as_bytes())[0].raw, b"Subject: a\r\n\r\nbody\r\n\r\n");
+        let two = format!(
+            "{first}\r\nSubject: a\r\n\r\nbody\r\n\r\n\r\n{second}\r\nSubject: b\r\n\r\nx\r\n"
+        );
+        assert_eq!(
+            read(two.as_bytes())[0].raw,
+            b"Subject: a\r\n\r\nbody\r\n\r\n"
+        );
         // A last message with no line end is still truncated, and untouched.
         let cut = format!("{first}\r\nSubject: a\r\n\r\nbo");
         let got = read(cut.as_bytes());
@@ -1202,7 +1227,10 @@ mod apply_tests {
         let before: Vec<_> = IDS.iter().map(|id| h.row(*id).unwrap()).collect();
 
         let second = h.pass1(plain).await;
-        assert_eq!(second.stored_skipped, 4, "stored mail is not asked for again");
+        assert_eq!(
+            second.stored_skipped, 4,
+            "stored mail is not asked for again"
+        );
         assert_eq!(second.header_fetches, 0, "no header fetch at all");
         let r = &second.scan.report;
         assert_eq!((r.already_stored, r.matched), (4, 0));
@@ -1341,7 +1369,11 @@ mod apply_tests {
             .await;
         // Bin, receipts (case ignored) and "Work, Home": three, as a number.
         assert_eq!(pass.scan.report.unfamiliar_labels, 3);
-        assert_eq!(h.apply(&pass).unwrap().saved, 4, "unknown labels do not stop a mail");
+        assert_eq!(
+            h.apply(&pass).unwrap().saved,
+            4,
+            "unknown labels do not stop a mail"
+        );
         for id in IDS {
             let labels = h.row(id).unwrap().labels;
             for text in ["Bin", "eceipts", "Work", "Home"] {
@@ -1359,5 +1391,4 @@ mod apply_tests {
         let labels = parse_headers(raw).unwrap().labels;
         assert_eq!(labels, vec!["Work, Home".to_string(), "Inbox".to_string()]);
     }
-
 }
