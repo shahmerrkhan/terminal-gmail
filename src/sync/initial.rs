@@ -757,6 +757,7 @@ async fn run_batch<S: Secure>(
             references: headers.references,
             structure: plan.summary.clone(),
             attachment_count: plan.attachments,
+            files: plan.files.clone(),
             ..NewMessage::default()
         };
         let mut partly = meta.headers.is_none() || meta.plan.is_none() || plan.left_out_too_big;

@@ -60,6 +60,7 @@ pub enum SyncMsg {
 pub struct Control {
     quit: Arc<AtomicBool>,
     retry: Arc<AtomicBool>,
+    writer: Arc<AtomicBool>,
 }
 
 impl Control {
@@ -73,6 +74,15 @@ impl Control {
 
     pub fn is_quit(&self) -> bool {
         self.quit.load(Ordering::SeqCst)
+    }
+
+    /// Says that this run holds the writer lock.
+    pub fn set_writer(&self) {
+        self.writer.store(true, Ordering::SeqCst);
+    }
+
+    pub fn has_writer(&self) -> bool {
+        self.writer.load(Ordering::SeqCst)
     }
 
     /// Asks for a new connection attempt now.
@@ -438,6 +448,7 @@ pub fn spawn(
                     }
                 },
             };
+            control.set_writer();
             let store = match Store::open(&db_path, &key) {
                 Ok(store) => store,
                 Err(error) => {

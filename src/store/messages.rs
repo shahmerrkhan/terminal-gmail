@@ -7,6 +7,7 @@
 //! text field here, whoever calls. Never log what is stored: only counts and
 //! internal ID numbers.
 
+use crate::mime::Attachment;
 use std::collections::HashMap;
 
 use rusqlite::params;
@@ -72,6 +73,9 @@ pub struct NewMessage {
     pub body_html: String,
     pub body_state: i64,
     pub attachment_count: u32,
+    /// What each attachment is. Empty when not known (a Takeout import): it
+    /// is then asked for when the message is opened.
+    pub files: Vec<Attachment>,
 }
 
 /// What one saved batch did. Counts only.
@@ -223,6 +227,7 @@ impl Store {
                     m.body_state,
                     i64::from(m.attachment_count),
                 ])?;
+                super::attachments::save_list(&tx, account_id, msgid, &m.files)?;
                 result.saved += 1;
             }
         }

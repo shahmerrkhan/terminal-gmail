@@ -77,7 +77,7 @@ impl Drop for Screen {
 fn is_background_thread(name: Option<&str>) -> bool {
     matches!(
         name,
-        Some("sync" | "input" | "forward" | "signals" | "render")
+        Some("sync" | "input" | "forward" | "signals" | "render" | "attachments")
     )
 }
 

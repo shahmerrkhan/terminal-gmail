@@ -1,6 +1,7 @@
 //! Keeping the local copy of the mailbox up to date. Step 6 is the first
 //! download, step 7a the daily budget; later steps add staying current.
 
+pub mod attachments;
 pub mod budget;
 pub mod categories;
 pub mod idle;

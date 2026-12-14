@@ -65,7 +65,12 @@ impl Store {
         after: i64,
         to: i64,
     ) -> Result<(), StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        // Takes the write lock before reading: the attachment downloader is a
+        // second writer.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let total: i64 = tx.query_row(
             "SELECT COALESCE(SUM(bytes), 0) FROM download_log WHERE account_id = ?1 AND at > ?2",
             params![account_id, after],
