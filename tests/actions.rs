@@ -1,5 +1,5 @@
-//! Step 13: read, star, archive, trash. Every test name starts with
-//! `actions_`, so `cargo test actions` runs them all. The server is the fake,
+//! Steps 13 and 14: read, star, archive, trash, spam, labels. Every test name
+//! starts with `actions_`, so `cargo test actions` runs them all. The server is the fake,
 //! the clock is moved by hand, and no real mailbox or database is used.
 
 mod fake_imap;
@@ -23,7 +23,9 @@ use terminal_gmail::imap::ImapError;
 use terminal_gmail::imap::connect::{ByteCounter, Counted, login};
 use terminal_gmail::secrets::{AppPassword, key_from_passphrase};
 use terminal_gmail::store::Store;
+use terminal_gmail::store::labels::Label;
 use terminal_gmail::store::messages::{NewMessage, ServerRow, body_state, flag};
+use terminal_gmail::store::threads::View;
 use terminal_gmail::sync::actions::Worker;
 use terminal_gmail::sync::budget::{Limits, ManualClock};
 use terminal_gmail::sync::runner::{Control, SyncStatus};
@@ -827,4 +829,335 @@ async fn actions_refused_password_brings_mail_back_and_stops_logging_in() {
         e.send(&mut sender).await;
     }
     assert_eq!(e.net.logins.load(Ordering::SeqCst), 1);
+}
+
+/// Names as `LIST` writes them, and as they are stored.
+const LABELS: [(&str, &str); 6] = [
+    ("Two words", "Two words"),
+    ("Say \\\"hi\\\"", "Say \"hi\""),
+    ("back\\\\slash", "back\\slash"),
+    ("Tom &- Jerry", "Tom &- Jerry"),
+    ("&BicGMQYvBkg-", "&BicGMQYvBkg-"),
+    ("Work/Old", "Work/Old"),
+];
+
+/// Puts the labels on the server and in the saved list.
+fn add_labels(e: &mut Env) {
+    e.state.lock().unwrap().labels = LABELS
+        .iter()
+        .map(|(listed, _)| ("\\HasNoChildren", *listed))
+        .collect();
+    let saved: Vec<Label> = LABELS
+        .iter()
+        .map(|(_, name)| Label {
+            name: (*name).into(),
+            delimiter: "/".into(),
+            selectable: true,
+        })
+        .collect();
+    let writer = open_store(&e.dir);
+    writer.save_label_list(e.account, &saved).unwrap();
+    drop(writer);
+    e.refresh();
+}
+
+/// Opens the picker, filters, ticks the first match and applies.
+fn tick(e: &mut Env, filter: &str) {
+    e.char('l');
+    filter.chars().for_each(|c| e.char(c));
+    e.char(' ');
+    e.key(KeyCode::Enter);
+}
+
+fn in_label(e: &Env, name: &str) -> usize {
+    e.screen
+        .view_count(e.account, &View::Label(name.into()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn actions_spam_moves_the_whole_conversation_and_z_takes_it_back() {
+    let mut e = env("spam");
+    let mut sender = e.sender();
+    e.char('!');
+    assert_eq!(e.listed(), [OLD]);
+    assert_eq!(e.app.hint.as_deref(), Some("Reported as spam. z to undo."));
+    e.char('z');
+    assert_eq!(e.listed(), [ASKED, OLD]);
+    e.wait_and_send(&mut sender).await;
+    assert!(e.changes().is_empty());
+
+    // From the reader: back to the list, on the next conversation.
+    e.key(KeyCode::Enter);
+    e.char('!');
+    assert!(e.app.reader().is_none());
+    assert_eq!(e.selected(), OLD);
+    e.wait_and_send(&mut sender).await;
+    let moves: Vec<String> = e
+        .changes()
+        .into_iter()
+        .filter(|c| c.starts_with("UID MOVE"))
+        .collect();
+    assert_eq!(
+        moves,
+        [
+            "UID MOVE 11 \"[Gmail]/Spam\"",
+            "UID MOVE 12 \"[Gmail]/Spam\""
+        ]
+    );
+    assert_eq!(e.waiting(), 0);
+    assert_eq!(e.listed(), [OLD]);
+}
+
+#[tokio::test]
+async fn actions_spam_lost_reply_no_folder_and_mail_gone() {
+    let mut e = env("spam-trouble");
+    let mut sender = e.sender();
+    e.state.lock().unwrap().hide_junk = true;
+    e.char('!');
+    for _ in 0..6 {
+        e.wait_and_send(&mut sender).await;
+        e.clock.advance(3_600);
+    }
+    assert!(e.changes().is_empty());
+    assert_eq!(e.listed(), [ASKED, OLD], "back, with the marker");
+    assert!(e.marked(ASKED));
+
+    e.state.lock().unwrap().hide_junk = false;
+    e.state.lock().unwrap().lose_replies = 1;
+    e.control.retry_now();
+    let mut sender = e.sender();
+    e.send(&mut sender).await;
+    e.clock.advance(120);
+    e.send(&mut sender).await;
+    assert_eq!(e.waiting(), 0);
+    assert_eq!(e.listed(), [OLD]);
+
+    // A refused move is kept and tried again.
+    e.state.lock().unwrap().refuse_changes = vec![OLD];
+    e.char('!');
+    e.wait_and_send(&mut sender).await;
+    assert_eq!(e.waiting(), 1);
+    e.state.lock().unwrap().refuse_changes.clear();
+    e.char('z');
+    assert_eq!(e.waiting(), 1, "too late to undo, not marked yet");
+
+    // Already gone from All Mail: nothing to send.
+    let sent = e.changes().len();
+    e.state.lock().unwrap().trash_message(OLD);
+    e.wait_and_send(&mut sender).await;
+    assert_eq!(e.changes().len(), sent);
+    assert_eq!(e.waiting(), 0);
+}
+
+#[tokio::test]
+async fn actions_labels_with_awkward_names_are_added_and_removed() {
+    let mut e = env("names");
+    add_labels(&mut e);
+    let mut sender = e.sender();
+    for (listed, name) in LABELS {
+        let filter: String = terminal_gmail::store::labels::display_name(name)
+            .chars()
+            .take_while(|c| *c != ' ')
+            .collect();
+        tick(&mut e, &filter);
+        assert_eq!(e.app.hint.as_deref(), Some("Label added. z to undo."));
+        assert_eq!(in_label(&e, name), 1, "shown before it is sent: {name}");
+        e.wait_and_send(&mut sender).await;
+        assert_eq!(e.waiting(), 0, "{name}");
+        let quoted = format!("\"{listed}\"");
+        assert_eq!(
+            e.changes().last().unwrap(),
+            &format!("UID STORE 12 +X-GM-LABELS ({quoted})")
+        );
+        assert_eq!(in_label(&e, name), 1, "{name}");
+
+        tick(&mut e, &filter);
+        assert_eq!(e.app.hint.as_deref(), Some("Label removed. z to undo."));
+        assert_eq!(in_label(&e, name), 0, "{name}");
+        e.wait_and_send(&mut sender).await;
+        assert_eq!(e.waiting(), 0, "{name}");
+        for msg in [ASKED, REPLY] {
+            let state = e.state.lock().unwrap();
+            assert!(!state.message(msg).extra_labels.contains(&quoted.as_str()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn actions_labels_undo_takes_one_step_and_keeps_other_labels() {
+    let mut e = env("undo-labels");
+    add_labels(&mut e);
+    let mut sender = e.sender();
+    // Two steps; the second is undone, the first stays.
+    tick(&mut e, "Two");
+    tick(&mut e, "Work");
+    e.char('z');
+    assert_eq!(
+        (in_label(&e, "Two words"), in_label(&e, "Work/Old")),
+        (1, 0)
+    );
+    e.wait_and_send(&mut sender).await;
+    assert_eq!(e.changes().len(), 2, "Two words, on two messages");
+
+    // Two labels ticked together are one step.
+    e.char('l');
+    "Work".chars().for_each(|c| e.char(c));
+    e.char(' ');
+    for _ in 0..4 {
+        e.key(KeyCode::Backspace);
+    }
+    "Tom".chars().for_each(|c| e.char(c));
+    e.char(' ');
+    e.key(KeyCode::Enter);
+    assert_eq!(e.app.hint.as_deref(), Some("Labels changed. z to undo."));
+    assert_eq!(e.waiting(), 4);
+    e.char('z');
+    assert_eq!(e.waiting(), 0);
+    assert_eq!(in_label(&e, "Two words"), 1);
+
+    // Esc and an unchanged tick send nothing.
+    e.char('l');
+    e.char(' ');
+    e.key(KeyCode::Esc);
+    e.char('l');
+    e.char(' ');
+    e.char(' ');
+    e.key(KeyCode::Enter);
+    assert_eq!(e.waiting(), 0);
+}
+
+#[tokio::test]
+async fn actions_labels_offline_and_restart_send_once() {
+    let mut e = env("labels-offline");
+    add_labels(&mut e);
+    let mut sender = e.sender();
+    e.net.offline.store(true, Ordering::SeqCst);
+    tick(&mut e, "Work");
+    e.wait_and_send(&mut sender).await;
+    assert_eq!(e.waiting(), 2);
+    e.start_screen();
+    assert_eq!(in_label(&e, "Work/Old"), 1);
+    e.net.offline.store(false, Ordering::SeqCst);
+    let mut again = e.sender();
+    e.send(&mut again).await;
+    e.send(&mut again).await;
+    assert_eq!(e.changes().len(), 2);
+    assert_eq!(e.waiting(), 0);
+}
+
+#[tokio::test]
+async fn actions_labels_deleted_or_renamed_show_an_error_and_send_nothing() {
+    let mut e = env("deleted");
+    add_labels(&mut e);
+    let mut sender = e.sender();
+    tick(&mut e, "Work");
+    e.state.lock().unwrap().labels = vec![("\\HasNoChildren", "Work/New")];
+    e.wait_and_send(&mut sender).await;
+    assert!(e.changes().is_empty());
+    assert_eq!(in_label(&e, "Work/Old"), 0);
+    assert!(!e.marked(ASKED));
+    let screen = e.draw();
+    assert!(screen.contains("Label error"), "{screen}");
+    assert!(screen.contains("Work/Old"), "{screen}");
+    assert!(screen.contains("1 conversation:"), "{screen}");
+
+    // It survives a restart, and takes the keys until dismissed.
+    e.start_screen();
+    assert!(e.draw().contains("Label error"));
+    e.char('e');
+    e.char('z');
+    assert_eq!(e.listed(), [ASKED, OLD]);
+    assert!(e.draw().contains("Label error"));
+    e.key(KeyCode::Enter);
+    assert!(!e.draw().contains("Label error"));
+    assert_eq!(e.waiting(), 0);
+
+    // Taking away a label that has been deleted says so too.
+    add_labels(&mut e);
+    tick(&mut e, "Work");
+    let mut sender = e.sender();
+    e.wait_and_send(&mut sender).await;
+    let sent = e.changes().len();
+    tick(&mut e, "Work");
+    e.state.lock().unwrap().labels.clear();
+    e.wait_and_send(&mut sender).await;
+    assert_eq!(e.changes().len(), sent);
+    assert!(e.draw().contains("Not removed from 1"), "{}", e.draw());
+    assert_eq!(in_label(&e, "Work/Old"), 1, "as Gmail had it");
+    let (x, y) = e.find("Press Enter or Esc.");
+    e.click(x, y);
+    assert!(e.app.failed().is_none());
+}
+
+#[tokio::test]
+async fn actions_labels_wait_when_the_list_is_refused() {
+    let mut e = env("list-refused");
+    add_labels(&mut e);
+    let mut sender = e.sender();
+    tick(&mut e, "Work");
+    e.state.lock().unwrap().refuse_list = true;
+    e.wait_and_send(&mut sender).await;
+    assert_eq!(e.waiting(), 2);
+    assert!(e.app.failed().is_none());
+    e.state.lock().unwrap().refuse_list = false;
+    e.clock.advance(120);
+    e.send(&mut sender).await;
+    assert_eq!(e.waiting(), 0);
+    assert_eq!(e.changes().len(), 2);
+}
+
+#[tokio::test]
+async fn actions_labels_picker_and_buttons_work_with_the_mouse() {
+    let mut e = env("mouse-labels");
+    add_labels(&mut e);
+    e.key(KeyCode::Enter);
+    let (x, y) = e.find("[ Labels (l) ]");
+    e.click(x + 2, y);
+    assert!(e.app.picker().is_some(), "{}", e.draw());
+    // Letters filter, `q` too.
+    e.char('q');
+    assert!(e.draw().contains("No label matches."), "{}", e.draw());
+    e.key(KeyCode::Backspace);
+    let (x, y) = e.find("[ ] Work/Old");
+    e.click(x + 1, y);
+    assert!(e.draw().contains("[x] Work/Old"), "{}", e.draw());
+    let (x, y) = e.find("[ Apply ]");
+    e.click(x + 2, y);
+    assert!(e.app.picker().is_none());
+    assert!(e.app.reader().is_some(), "labelling stays in the reader");
+    assert_eq!(in_label(&e, "Work/Old"), 1);
+
+    // Some messages with it: a dash, and a tick adds only to the others.
+    e.char('l');
+    assert!(e.draw().contains("[x] Work/Old"));
+    let (x, y) = e.find("[ Cancel ]");
+    e.click(x + 2, y);
+    assert!(e.app.picker().is_none());
+
+    // A small screen is cut, not crashed.
+    e.char('l');
+    for (width, height) in [(40, 10), (20, 5), (12, 3), (1, 1)] {
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        e.app.set_width(width);
+        list::render(&e.app, area, &mut buf, START, Zone::Local);
+    }
+    e.app.set_width(120);
+    e.key(KeyCode::Esc);
+
+    let (x, y) = e.find("[ Spam (!) ]");
+    e.click(x + 2, y);
+    assert_eq!(e.listed(), [OLD]);
+}
+
+#[tokio::test]
+async fn actions_labels_none_to_give() {
+    let mut e = env("no-labels");
+    e.char('l');
+    assert!(e.app.picker().is_none());
+    assert_eq!(
+        e.app.hint.as_deref(),
+        Some("No labels. Make them in Gmail on the web.")
+    );
 }

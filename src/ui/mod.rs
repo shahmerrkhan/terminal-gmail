@@ -7,6 +7,7 @@
 
 pub mod actions;
 pub mod app;
+pub mod labels;
 pub mod list;
 pub mod reader;
 pub mod setup;

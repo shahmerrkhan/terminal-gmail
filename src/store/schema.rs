@@ -437,6 +437,110 @@ macro_rules! restate {
     };
 }
 
+/// The label rows since migration 11: from the labels as shown.
+macro_rules! rebuild_labelled {
+    ($account:literal, $thread:literal) => {
+        concat!(
+            "DELETE FROM threads WHERE account_id = ",
+            $account,
+            " AND gm_thrid = ",
+            $thread,
+            ";",
+            shown_rows!(concat!(
+                "SELECT ",
+                $account,
+                " AS account_id, ",
+                $thread,
+                " AS gm_thrid"
+            )),
+            " DELETE FROM thread_labels WHERE account_id = ",
+            $account,
+            " AND gm_thrid = ",
+            $thread,
+            ";
+             INSERT INTO thread_labels (account_id, label, last_date, gm_thrid)
+             SELECT h.account_id, j.value, h.last_date, h.gm_thrid
+               FROM (SELECT DISTINCT account_id, gm_thrid,
+                            tg_shown_labels(labels, pending_label_add,
+                                            pending_label_remove) AS labels
+                       FROM messages INDEXED BY messages_for_threads
+                      WHERE removed_at IS NULL AND pending_trashed = 0
+                        AND (labels != '' OR pending_label_add != '')
+                        AND account_id = ",
+            $account,
+            " AND gm_thrid = ",
+            $thread,
+            ") n
+               JOIN threads h ON h.account_id = n.account_id AND h.gm_thrid = n.gm_thrid
+               JOIN json_each(tg_labels(n.labels)) j
+              GROUP BY h.account_id, j.value, h.gm_thrid;"
+        )
+    };
+}
+
+/// The labels whose newest waiting change for a message is to add (`1`) or
+/// remove (`0`) them, one per line. A failed change is not shown.
+macro_rules! waiting_labels {
+    ($account:literal, $msg:literal, $value:literal) => {
+        concat!(
+            "coalesce((SELECT group_concat(a.label, char(10)) FROM actions a
+               WHERE a.account_id = ",
+            $account,
+            " AND a.gm_msgid = ",
+            $msg,
+            " AND a.kind = 6 AND a.failed = 0 AND a.value = ",
+            $value,
+            " AND a.id = (SELECT max(b.id) FROM actions b
+                   WHERE b.account_id = a.account_id AND b.gm_msgid = a.gm_msgid
+                     AND b.kind = 6 AND b.label = a.label AND b.failed = 0)), '')"
+        )
+    };
+}
+
+/// [`restate`] since migration 11: spam (kind 5) hides like trash, labels
+/// (kind 6) are listed, and a failed change marks nothing.
+macro_rules! restate_labelled {
+    ($account:literal, $msg:literal) => {
+        concat!(
+            "UPDATE messages SET
+                 pending_set = ",
+            newest_change!("a.value = 1", $account, $msg, "1"),
+            " + 4 * ",
+            newest_change!("a.value = 1", $account, $msg, "2"),
+            ",
+                 pending_clear = ",
+            newest_change!("a.value = 0", $account, $msg, "1"),
+            " + 4 * ",
+            newest_change!("a.value = 0", $account, $msg, "2"),
+            ",
+                 pending_archived = ",
+            newest_change!("a.held = 0 AND a.refusals < 5", $account, $msg, "3"),
+            ",
+                 pending_trashed = max(",
+            newest_change!("a.held = 0 AND a.refusals < 5", $account, $msg, "4"),
+            ", ",
+            newest_change!("a.held = 0 AND a.refusals < 5", $account, $msg, "5"),
+            "),
+                 pending_label_add = ",
+            waiting_labels!($account, $msg, "1"),
+            ",
+                 pending_label_remove = ",
+            waiting_labels!($account, $msg, "0"),
+            ",
+                 pending_mark = EXISTS (SELECT 1 FROM actions a WHERE a.account_id = ",
+            $account,
+            " AND a.gm_msgid = ",
+            $msg,
+            " AND a.failed = 0 AND (a.held = 1 OR a.refusals >= 5))
+               WHERE account_id = ",
+            $account,
+            " AND gm_msgid = ",
+            $msg,
+            ";"
+        )
+    };
+}
+
 const MIGRATIONS: &[&str] = &[
     // 1: accounts, messages, and the slot for the app password.
     "CREATE TABLE accounts (
@@ -764,6 +868,57 @@ const MIGRATIONS: &[&str] = &[
         restate!("OLD.account_id", "OLD.gm_msgid"),
         " END;"
     ),
+    // 11: step 14, spam and labels. A label change names its label; `failed`
+    // is one whose label Gmail no longer has, kept until the person has seen
+    // the error. `labels` stays what Gmail said.
+    concat!(
+        "ALTER TABLE actions ADD COLUMN label TEXT NOT NULL DEFAULT '';
+         ALTER TABLE actions ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE messages ADD COLUMN pending_label_add TEXT NOT NULL DEFAULT '';
+         ALTER TABLE messages ADD COLUMN pending_label_remove TEXT NOT NULL DEFAULT '';
+         DROP INDEX actions_by_message;
+         CREATE INDEX actions_by_message
+             ON actions (account_id, gm_msgid, kind, label, id);
+         DROP INDEX messages_for_threads;
+         CREATE INDEX messages_for_threads ON messages
+             (account_id, gm_thrid, removed_at, internal_date, gm_msgid, flags, labels,
+              from_addr, subject, body_state, category, pending_set, pending_clear,
+              pending_archived, pending_trashed, pending_mark, pending_label_add,
+              pending_label_remove);
+         DROP TRIGGER threads_after_insert;
+         DROP TRIGGER threads_after_update;
+         DROP TRIGGER threads_after_move;
+         DROP TRIGGER threads_after_delete;
+         DROP TRIGGER actions_after_insert;
+         DROP TRIGGER actions_after_update;
+         DROP TRIGGER actions_after_delete;
+         CREATE TRIGGER threads_after_insert AFTER INSERT ON messages BEGIN ",
+        rebuild_labelled!("NEW.account_id", "NEW.gm_thrid"),
+        " END;
+         CREATE TRIGGER threads_after_update AFTER UPDATE OF gm_thrid, flags, labels, subject,
+             from_addr, internal_date, body_text, body_state, removed_at, pending_set,
+             pending_clear, pending_archived, pending_trashed, pending_mark,
+             pending_label_add, pending_label_remove ON messages BEGIN ",
+        rebuild_labelled!("NEW.account_id", "NEW.gm_thrid"),
+        " END;
+         CREATE TRIGGER threads_after_move AFTER UPDATE OF gm_thrid ON messages
+             WHEN OLD.gm_thrid IS NOT NEW.gm_thrid BEGIN ",
+        rebuild_labelled!("OLD.account_id", "OLD.gm_thrid"),
+        " END;
+         CREATE TRIGGER threads_after_delete AFTER DELETE ON messages BEGIN ",
+        rebuild_labelled!("OLD.account_id", "OLD.gm_thrid"),
+        " END;
+         CREATE TRIGGER actions_after_insert AFTER INSERT ON actions BEGIN ",
+        restate_labelled!("NEW.account_id", "NEW.gm_msgid"),
+        " END;
+         CREATE TRIGGER actions_after_update AFTER UPDATE OF refusals, held, failed
+             ON actions BEGIN ",
+        restate_labelled!("NEW.account_id", "NEW.gm_msgid"),
+        " END;
+         CREATE TRIGGER actions_after_delete AFTER DELETE ON actions BEGIN ",
+        restate_labelled!("OLD.account_id", "OLD.gm_msgid"),
+        " END;"
+    ),
 ];
 
 pub fn latest_version() -> u32 {
@@ -1015,7 +1170,7 @@ mod tests {
         };
         let before = summary(&conn);
         migrate(&mut conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 10);
+        assert_eq!(current_version(&conn).unwrap(), latest_version());
         assert_eq!(summary(&conn), before);
         // The new triggers work on the old mail.
         conn.execute(
@@ -1026,5 +1181,55 @@ mod tests {
         .unwrap();
         assert_eq!(summary(&conn), "kept 10111");
         assert_eq!(before, "kept 11111");
+    }
+
+    #[test]
+    fn labels_upgrade_from_version_10_keeps_mail_and_queued_changes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..10]).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO accounts (email) VALUES ('a@example.test');
+               INSERT INTO messages (account_id, gm_msgid, gm_thrid, subject, labels, flags)
+               VALUES (1, 1, 10, 'kept', '\\Inbox' || char(10) || 'Work', 0);
+               INSERT INTO actions (account_id, gm_msgid, grp, kind, value, ready_at)
+               VALUES (1, 1, 1, 1, 1, 0);"#,
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 11);
+        let row = |conn: &Connection| -> String {
+            conn.query_row(
+                "SELECT subject || ' ' || unread_count || ' '
+                   || (SELECT group_concat(label) FROM thread_labels) || ' '
+                   || (SELECT count(*) FROM actions) FROM threads",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(row(&conn), "kept 0 Work 1");
+        // The new triggers work on the old mail.
+        conn.execute(
+            "INSERT INTO actions (account_id, gm_msgid, grp, kind, value, ready_at, label)
+             VALUES (1, 1, 2, 6, 0, 0, 'Work'), (1, 1, 2, 6, 1, 0, 'New')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(row(&conn), "kept 0 New 3");
+        // A message with no labels at all can be given one.
+        conn.execute_batch(
+            "INSERT INTO messages (account_id, gm_msgid, gm_thrid) VALUES (1, 2, 20);
+             INSERT INTO actions (account_id, gm_msgid, grp, kind, value, ready_at, label)
+             VALUES (1, 2, 3, 6, 1, 0, 'Bare');",
+        )
+        .unwrap();
+        let bare: i64 = conn
+            .query_row(
+                "SELECT gm_thrid FROM thread_labels WHERE label = 'Bare'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bare, 20);
     }
 }

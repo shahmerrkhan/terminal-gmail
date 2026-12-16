@@ -193,8 +193,45 @@ fn user_labels_json(stored: &str) -> String {
     out
 }
 
-/// Registers `tg_labels`, which the triggers of migration 8 call.
+/// A stored label list with the waiting changes on top (step 14). `add` and
+/// `remove` hold raw names, one per line.
+pub(crate) fn shown_labels(stored: &str, add: &str, remove: &str) -> String {
+    if add.is_empty() && remove.is_empty() {
+        return stored.to_string();
+    }
+    let mut kept: Vec<String> = stored
+        .split('\n')
+        .filter(|line| !line.is_empty())
+        .filter(|line| !remove.split('\n').any(|name| name == unescape(line)))
+        .map(str::to_string)
+        .collect();
+    for name in add.split('\n').filter(|name| !name.is_empty()) {
+        if !kept.iter().any(|line| unescape(line) == name) {
+            // Escaped like Gmail's own, so `unescape` gives the name back.
+            kept.push(name.replace('\\', "\\\\").replace('"', "\\\""));
+        }
+    }
+    kept.join("\n")
+}
+
+/// Registers `tg_labels` and `tg_shown_labels`, which the triggers of
+/// migrations 8 and 11 call.
 pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "tg_shown_labels",
+        3,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| {
+            let text = |n| ctx.get_raw(n).as_str_or_null();
+            Ok(shown_labels(
+                text(0)?.unwrap_or_default(),
+                text(1)?.unwrap_or_default(),
+                text(2)?.unwrap_or_default(),
+            ))
+        },
+    )?;
     conn.create_scalar_function(
         "tg_labels",
         1,
