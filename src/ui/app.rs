@@ -16,12 +16,13 @@ use crossterm::event::{
 };
 
 use super::actions::{self, Command};
+use super::labels::{Hit, Picker};
 use super::reader::{FileChoice, Reader, Target, web_url};
 use super::{sidebar, tabs};
 use crate::store::attachments::StoredAttachment;
 use crate::store::conversation::{Body, MessageHead};
 use crate::store::labels::{Category, Label};
-use crate::store::queue::{Change, Undone};
+use crate::store::queue::{Change, Failed, Undone};
 use crate::store::threads::{ThreadRow, View};
 use crate::store::{Store, StoreError};
 use crate::sync::attachments::{Cancel, Event as FileEvent, Failure};
@@ -62,6 +63,25 @@ pub trait RowSource {
         _now: i64,
         _held: bool,
     ) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Puts several changes into the queue as one step of undo.
+    fn queue_all(
+        &self,
+        changes: &[(Change, Vec<u64>)],
+        now: i64,
+        held: bool,
+    ) -> Result<(), StoreError> {
+        for (change, msgids) in changes {
+            self.queue(msgids, change.clone(), now, held)?;
+        }
+        Ok(())
+    }
+    /// The label changes that could not be made.
+    fn failed_changes(&self) -> Result<Vec<Failed>, StoreError> {
+        Ok(Vec::new())
+    }
+    fn dismiss_failed(&self, _seen: &Failed) -> Result<(), StoreError> {
         Ok(())
     }
     /// Takes back the newest change still waiting its 5 seconds.
@@ -127,6 +147,24 @@ impl RowSource for StoreSource<'_> {
     ) -> Result<(), StoreError> {
         self.store
             .queue_change(self.account_id, msgids, change, now, held)
+    }
+
+    fn queue_all(
+        &self,
+        changes: &[(Change, Vec<u64>)],
+        now: i64,
+        held: bool,
+    ) -> Result<(), StoreError> {
+        self.store
+            .queue_changes(self.account_id, changes, now, held)
+    }
+
+    fn failed_changes(&self) -> Result<Vec<Failed>, StoreError> {
+        self.store.failed_changes(self.account_id)
+    }
+
+    fn dismiss_failed(&self, seen: &Failed) -> Result<(), StoreError> {
+        self.store.dismiss_failed(self.account_id, seen)
     }
 
     fn undo(&self, now: i64) -> Result<Option<Undone>, StoreError> {
@@ -219,6 +257,11 @@ pub struct App {
     can_send: bool,
     /// The change button a click hit.
     button: Option<Command>,
+    /// A click hit the labels button.
+    labels_button: bool,
+    picker: Option<Picker>,
+    /// The error on screen; it takes every key until dismissed.
+    failed: Option<Failed>,
 }
 
 impl App {
@@ -252,6 +295,9 @@ impl App {
             clock: Arc::new(SystemClock),
             can_send: true,
             button: None,
+            labels_button: false,
+            picker: None,
+            failed: None,
         }
     }
 
@@ -262,6 +308,14 @@ impl App {
     /// Says whether this run can send changes to Gmail now.
     pub fn set_can_send(&mut self, can_send: bool) {
         self.can_send = can_send;
+    }
+
+    pub fn picker(&self) -> Option<&Picker> {
+        self.picker.as_ref()
+    }
+
+    pub fn failed(&self) -> Option<&Failed> {
+        self.failed.as_ref()
     }
 
     pub fn reader(&self) -> Option<&Reader> {
@@ -569,6 +623,10 @@ impl App {
     /// What was selected stays selected; at the very top, the view stays at
     /// the top so new mail shows.
     pub fn refresh(&mut self, src: &dyn RowSource) {
+        match src.failed_changes() {
+            Ok(failed) => self.failed = failed.into_iter().next(),
+            Err(error) => log::error!("ui: could not read the errors: {error}"),
+        }
         self.reload_reader(src);
         self.drop_stale_download();
         let total = match self
@@ -629,6 +687,20 @@ impl App {
         if ctrl && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }
+        if self.failed.is_some() {
+            match key.code {
+                KeyCode::Char('q') if !ctrl => return Action::Quit,
+                KeyCode::Esc => self.dismiss(src),
+                // A held key repeating has not read it.
+                KeyCode::Enter if key.kind == KeyEventKind::Press => self.dismiss(src),
+                _ => {}
+            }
+            return Action::None;
+        }
+        if self.picker.is_some() {
+            self.on_picker_key(key, ctrl, src);
+            return Action::None;
+        }
         if self.help {
             // Any key closes the help; q still quits.
             self.help = false;
@@ -652,16 +724,17 @@ impl App {
             KeyCode::Char(c) if !ctrl && (c == 'z' || Command::for_key(c).is_some()) => {
                 // A held key repeating is one press; the sidebar and a number
                 // being typed take no changes.
-                let typing = self
-                    .reader
-                    .as_ref()
-                    .is_some_and(|r| !r.typed().is_empty() || r.typing_file());
-                let busy = typing || (self.reader.is_none() && self.side_focus);
+                let busy = self.typing() || (self.reader.is_none() && self.side_focus);
                 if key.kind == KeyEventKind::Press && !busy {
                     match Command::for_key(c) {
                         Some(command) => self.change(command, src),
                         None => self.undo(src),
                     }
+                }
+            }
+            KeyCode::Char('l') if !ctrl && (self.reader.is_some() || !self.side_focus) => {
+                if key.kind == KeyEventKind::Press && !self.typing() {
+                    self.open_picker(src);
                 }
             }
             _ if self.reader.is_some() => {
@@ -674,6 +747,89 @@ impl App {
             _ => self.on_list_key(key.code, ctrl, src),
         }
         Action::None
+    }
+
+    /// A link or attachment number is being typed.
+    fn typing(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(|r| !r.typed().is_empty() || r.typing_file())
+    }
+
+    fn dismiss(&mut self, src: &dyn RowSource) {
+        let Some(seen) = self.failed.take() else {
+            return;
+        };
+        if let Err(error) = src.dismiss_failed(&seen) {
+            log::error!("ui: could not dismiss an error: {error}");
+        }
+        // Shows the next one, if any.
+        self.refresh(src);
+    }
+
+    fn open_picker(&mut self, src: &dyn RowSource) {
+        let Some(thread) = self.target_thread() else {
+            return;
+        };
+        match src
+            .conversation(thread)
+            .and_then(|heads| Ok((heads, src.labels()?)))
+        {
+            Ok((heads, _)) if heads.is_empty() => {}
+            Ok((heads, labels)) => {
+                self.picker = Picker::new(thread, heads, &labels);
+                if self.picker.is_none() {
+                    self.hint = Some(actions::NO_LABELS.into());
+                }
+            }
+            Err(error) => {
+                log::error!("ui: could not open the labels: {error}");
+                self.hint = Some(NOT_READ.into());
+            }
+        }
+    }
+
+    fn on_picker_key(&mut self, key: KeyEvent, ctrl: bool, src: &dyn RowSource) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let pressed = key.kind == KeyEventKind::Press;
+        match key.code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Enter if pressed => self.apply_labels(src),
+            KeyCode::Char(' ') if pressed => picker.toggle(),
+            KeyCode::Char(' ') => {}
+            KeyCode::Char(c) if !ctrl => picker.type_char(c),
+            KeyCode::Backspace => picker.erase(),
+            KeyCode::Down => picker.step(true),
+            KeyCode::Up => picker.step(false),
+            _ => {}
+        }
+    }
+
+    fn apply_labels(&mut self, src: &dyn RowSource) {
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        let changes = picker.changes();
+        let Some((first, _)) = changes.first() else {
+            return;
+        };
+        let words = match (self.can_send, changes.len()) {
+            (false, _) => actions::SAVED_FOR_LATER,
+            (true, 1) => actions::done_words(first),
+            (true, _) => actions::LABELS_CHANGED,
+        };
+        match src.queue_all(&changes, self.clock.now(), !self.can_send) {
+            Ok(()) => {
+                self.hint = Some(words.into());
+                self.refresh(src);
+            }
+            Err(error) => {
+                log::error!("ui: could not queue a change: {error}");
+                self.hint = Some(actions::NOT_QUEUED.into());
+            }
+        }
     }
 
     /// A key while a link's address is being asked about.
@@ -799,13 +955,13 @@ impl App {
             if messages.is_empty() {
                 return Ok(None);
             }
-            src.queue(&messages, change, self.clock.now(), !self.can_send)?;
+            src.queue(&messages, change.clone(), self.clock.now(), !self.can_send)?;
             Ok(Some(change))
         });
         match result {
             Ok(Some(change)) => {
                 self.hint = Some(if self.can_send {
-                    actions::done_words(change).into()
+                    actions::done_words(&change).into()
                 } else {
                     actions::SAVED_FOR_LATER.into()
                 });
@@ -834,7 +990,10 @@ impl App {
         }
         // Back to the list, on the next conversation.
         let leaves = self.reader.is_some()
-            && matches!(command, Command::Archive | Command::Trash | Command::Unread);
+            && matches!(
+                command,
+                Command::Archive | Command::Trash | Command::Unread | Command::Spam
+            );
         if leaves {
             self.reader = None;
             self.stop_download();
@@ -1113,6 +1272,27 @@ impl App {
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent, now: Instant, src: &dyn RowSource) -> Action {
+        let left = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+        if self.failed.is_some() {
+            if left {
+                self.dismiss(src);
+            }
+            return Action::None;
+        }
+        if let Some(picker) = &mut self.picker {
+            let height = self.height.saturating_sub(1);
+            match mouse.kind {
+                MouseEventKind::ScrollDown => picker.step(true),
+                MouseEventKind::ScrollUp => picker.step(false),
+                _ if left => match picker.click(mouse.column, mouse.row, self.width, height) {
+                    Hit::Apply => self.apply_labels(src),
+                    Hit::Cancel => self.picker = None,
+                    Hit::Nothing => {}
+                },
+                _ => {}
+            }
+            return Action::None;
+        }
         if self.help {
             if matches!(mouse.kind, MouseEventKind::Down(_)) {
                 self.help = false;
@@ -1130,6 +1310,9 @@ impl App {
             self.on_reader_mouse(mouse, mouse.column.saturating_sub(beside), now, src);
             if let Some(command) = self.button.take() {
                 self.change(command, src);
+            }
+            if std::mem::take(&mut self.labels_button) {
+                self.open_picker(src);
             }
             self.drop_stale_download();
             return self.clicked.take().unwrap_or(Action::None);
@@ -1199,6 +1382,11 @@ impl App {
                     Some(Target::Change(command)) => {
                         // Handled by the caller.
                         self.button = Some(command);
+                        Ok(())
+                    }
+                    Some(Target::Labels) => {
+                        // Handled by the caller.
+                        self.labels_button = true;
                         Ok(())
                     }
                     Some(Target::Web) => {

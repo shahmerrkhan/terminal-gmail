@@ -2,6 +2,32 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## Before the first real run of the step 14 build
+
+Use the throwaway account. The step 13 checks below still apply; do its backup and these together.
+
+### Back up the database (step 14, upgrade to version 11)
+
+This build upgrades the database again, and older builds then refuse it. Follow the step 10 commands below with `b="$d/backup-before-11"`, with every `terminal-gmail` window closed.
+
+- [ ] (step 14) Backup made and checked.
+- [ ] (step 14) The new build opens the upgraded database with no database error, and the inbox and labels are as before.
+
+### Spam and labels (step 14, risky: these change mail on Gmail)
+
+Do each in the app, wait 10 seconds, then look at the web.
+
+- [ ] (step 14, D1) Add and remove labels named with a space, a quote, `&`, Urdu letters and a nested name. Each matches the web, and no new label appears.
+- [ ] (step 14, D2) The fake server's answers to a label `STORE`, `LIST` and `UID MOVE` to Spam have the same shape as Gmail's. Shapes only, never content. Until this passes, the fake is not trusted for step 14.
+- [ ] (step 14, D3) Wi-Fi off, add a label, delete that label on the web, Wi-Fi on: the error box names it, and the label stays deleted.
+- [ ] (step 14, D4) Report spam on a conversation that holds your own reply. Compare which messages the app and the web move. Gmail deletes spam after 30 days.
+- [ ] (step 14, D5) `!` in your terminal, `z` within 5 seconds, then `!` again and wait: it is in Spam on the web.
+
+Other (step 14):
+
+- [ ] (step 14) The label picker with keys and mouse in your terminal, also in a narrow window.
+- [ ] (step 14) `bench inbox` timing is about the same as before the upgrade.
+
 ## Before the first real run of the step 13 build
 
 **This is the first build that changes mail.** Use the throwaway account.

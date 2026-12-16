@@ -1,4 +1,4 @@
-//! Sending the person's changes to Gmail (step 13), on a thread and a
+//! Sending the person's changes to Gmail (steps 13 and 14), on a thread and a
 //! connection of its own.
 //!
 //! Only the run that holds the writer lock sends. It looks at the queue every
@@ -13,6 +13,10 @@
 //! changed) is counted and tried again later; being offline, a lost connection
 //! or a limit is not. Nothing is ever dropped unless Gmail answers that the
 //! message is gone. Only counts, kinds and internal row numbers are logged.
+//!
+//! A label change is sent only if a fresh, complete `LIST` names the label:
+//! storing an unknown name would likely make it again. Otherwise the change is
+//! kept as failed for the screen to show.
 
 use std::future::Future;
 use std::pin::pin;
@@ -25,12 +29,13 @@ use futures_util::StreamExt;
 use tokio::time::timeout;
 
 use super::budget::{Budget, Clock, Limits, SystemClock};
-use super::initial::{flags_of, labels_of, list_folders};
+use super::initial::{Folders, flags_of, labels_of, list_folders};
 use super::runner::Control;
 use crate::imap::ImapError;
 use crate::imap::connect::{ByteCounter, Secure, connect_gmail_counted};
 use crate::secrets::{AppPassword, DbKey};
 use crate::store::conversation::is_inbox;
+use crate::store::labels::unescape;
 use crate::store::messages::flag;
 use crate::store::queue::{Change, Done, Queued};
 use crate::store::{Store, StoreError};
@@ -57,10 +62,11 @@ impl From<StoreError> for Trouble {
     }
 }
 
-/// The selected All Mail folder, and the Trash folder's name.
+/// The selected All Mail folder, and the Trash and Spam folders' names.
 struct Live<S: Secure> {
     session: Session<S>,
     trash: Option<String>,
+    spam: Option<String>,
 }
 
 /// Sends one account's changes over one connection, kept between them.
@@ -219,12 +225,16 @@ where
                 .select(&folders.all_mail)
                 .await
                 .map_err(|_| Trouble::Later)?;
-            Ok::<_, Trouble>(folders.trash)
+            Ok::<_, Trouble>(folders)
         };
-        let trash = timeout(IO_TIMEOUT, selected)
+        let Folders { trash, spam, .. } = timeout(IO_TIMEOUT, selected)
             .await
             .map_err(|_| Trouble::Later)??;
-        Ok(Live { session, trash })
+        Ok(Live {
+            session,
+            trash,
+            spam,
+        })
     }
 
     async fn send(&mut self, queued: &Queued) -> Result<Done, Trouble> {
@@ -244,12 +254,28 @@ where
         if !matches!(result, Err(Trouble::Later)) {
             self.live = Some(live);
         }
-        // A message to be trashed that has left All Mail is where it should be.
+        // A message to be moved that has left All Mail is where it should be.
         match result {
-            Ok(Done::Gone) if queued.change == Change::Trash => Ok(Done::Trashed),
+            Ok(Done::Gone) if moves(&queued.change) => Ok(Done::Trashed),
             other => other,
         }
     }
+}
+
+/// Does the change take the message out of All Mail?
+fn moves(change: &Change) -> bool {
+    matches!(change, Change::Trash | Change::Spam)
+}
+
+/// A name as an IMAP quoted string. Control characters are refused.
+fn quoted(name: &str) -> Result<String, Trouble> {
+    if name.chars().any(char::is_control) {
+        return Err(Trouble::Refused);
+    }
+    Ok(format!(
+        "\"{}\"",
+        name.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
 }
 
 /// Finds the message, sends the change and reads the message back.
@@ -258,24 +284,42 @@ async fn apply<S: Secure>(live: &mut Live<S>, queued: &Queued) -> Result<Done, T
     let Some(uid) = find(session, queued).await? else {
         return Ok(Done::Gone);
     };
-    let text = match queued.change {
+    if let Change::Label { name, .. } = &queued.change {
+        // A refused or cut short LIST says nothing about the label.
+        let folders = timeout(IO_TIMEOUT, list_folders(session))
+            .await
+            .map_err(|_| Trouble::Later)?
+            .map_err(|_| Trouble::Later)?;
+        if !folders
+            .labels
+            .iter()
+            .any(|l| l.selectable && l.name == *name)
+        {
+            return Ok(Done::NoLabel);
+        }
+    }
+    let text = match &queued.change {
         Change::Read(true) => format!("UID STORE {uid} +FLAGS (\\Seen)"),
         Change::Read(false) => format!("UID STORE {uid} -FLAGS (\\Seen)"),
         Change::Star(true) => format!("UID STORE {uid} +FLAGS (\\Flagged)"),
         Change::Star(false) => format!("UID STORE {uid} -FLAGS (\\Flagged)"),
         Change::Archive => format!("UID STORE {uid} -X-GM-LABELS (\\Inbox)"),
-        Change::Trash => {
-            // No Trash folder over IMAP (a Gmail setting): it cannot be done.
-            let name = live.trash.as_deref().ok_or(Trouble::Refused)?;
-            if name.chars().any(char::is_control) {
-                return Err(Trouble::Refused);
-            }
-            let name = name.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("UID MOVE {uid} \"{name}\"")
+        Change::Label { name, on } => {
+            let sign = if *on { '+' } else { '-' };
+            format!("UID STORE {uid} {sign}X-GM-LABELS ({})", quoted(name)?)
+        }
+        Change::Trash | Change::Spam => {
+            let folder = match queued.change {
+                Change::Spam => &live.spam,
+                _ => &live.trash,
+            };
+            // No such folder over IMAP (a Gmail setting): it cannot be done.
+            let folder = folder.as_deref().ok_or(Trouble::Refused)?;
+            format!("UID MOVE {uid} {}", quoted(folder)?)
         }
     };
     command(session, &text, |_| {}).await?;
-    if queued.change == Change::Trash {
+    if moves(&queued.change) {
         return match search(session, queued.msgid).await? {
             None => Ok(Done::Trashed),
             Some(_) => Err(Trouble::Refused),
@@ -302,11 +346,12 @@ async fn apply<S: Secure>(live: &mut Live<S>, queued: &Queued) -> Result<Done, T
     }
     // No answer about it: it may have just left. The next try finds out.
     let (flags, labels) = seen.ok_or(Trouble::Later)?;
-    let changed = match queued.change {
-        Change::Read(on) => (flags & flag::SEEN != 0) == on,
-        Change::Star(on) => (flags & flag::FLAGGED != 0) == on,
+    let changed = match &queued.change {
+        Change::Read(on) => (flags & flag::SEEN != 0) == *on,
+        Change::Star(on) => (flags & flag::FLAGGED != 0) == *on,
         Change::Archive => !labels.lines().any(is_inbox),
-        Change::Trash => false,
+        Change::Label { name, on } => labels.lines().any(|l| unescape(l) == *name) == *on,
+        Change::Trash | Change::Spam => false,
     };
     if changed {
         Ok(Done::Accepted { flags, labels, uid })

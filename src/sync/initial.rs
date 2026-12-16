@@ -349,6 +349,8 @@ pub(crate) struct Folders {
     pub all_mail: String,
     /// The folder marked `\Trash`, if Gmail shows it over IMAP.
     pub trash: Option<String>,
+    /// The folder marked `\Junk` (Spam), if Gmail shows it over IMAP.
+    pub spam: Option<String>,
     pub labels: Vec<Label>,
 }
 
@@ -364,6 +366,7 @@ pub(crate) async fn list_folders<S: Secure>(
     };
     let id = session.run_command("LIST \"\" \"*\"").await.map_err(lost)?;
     let (mut all_mail, mut trash, mut labels) = (None, None, Vec::new());
+    let mut spam = None;
     loop {
         let Ok(Some(response)) = session.read_response().await else {
             return Err(SyncError::Connection);
@@ -382,6 +385,8 @@ pub(crate) async fn list_folders<S: Secure>(
                     all_mail = Some(data.name.to_string());
                 } else if marked(&NameAttribute::Trash) {
                     trash = Some(unescape(&data.name));
+                } else if marked(&NameAttribute::Junk) {
+                    spam = Some(unescape(&data.name));
                 } else if let Some(label) = user_label(data) {
                     labels.push(label);
                 }
@@ -392,6 +397,7 @@ pub(crate) async fn list_folders<S: Secure>(
     Ok(Folders {
         all_mail: all_mail.ok_or(SyncError::NoAllMail)?,
         trash,
+        spam,
         labels,
     })
 }

@@ -18,6 +18,7 @@ pub enum Command {
     Star,
     Read,
     Unread,
+    Spam,
 }
 
 pub const NOTHING_TO_UNDO: &str = "Nothing to undo.";
@@ -26,6 +27,8 @@ pub const SAVED_FOR_LATER: &str = "Can't send right now, saved for later.";
 pub const UNDONE: &str = "Undone.";
 pub const CANCELLED: &str = "Change cancelled.";
 pub const NOT_QUEUED: &str = "Could not save the change.";
+pub const NO_LABELS: &str = "No labels. Make them in Gmail on the web.";
+pub const LABELS_CHANGED: &str = "Labels changed. z to undo.";
 
 impl Command {
     pub fn for_key(key: char) -> Option<Self> {
@@ -35,6 +38,7 @@ impl Command {
             's' => Some(Self::Star),
             'I' => Some(Self::Read),
             'U' => Some(Self::Unread),
+            '!' => Some(Self::Spam),
             _ => None,
         }
     }
@@ -56,6 +60,7 @@ pub fn targets(command: Command, heads: &[MessageHead]) -> (Change, Vec<u64>) {
         Command::Read => (Change::Read(true), pick(&|h| !seen(h) && !is_draft(h))),
         Command::Unread => (Change::Read(false), pick(&|h| seen(h) && !is_draft(h))),
         Command::Trash => (Change::Trash, pick(&|_| true)),
+        Command::Spam => (Change::Spam, pick(&|_| true)),
         Command::Archive => (Change::Archive, pick(&|h| h.labels.lines().any(is_inbox))),
         Command::Star if heads.iter().any(starred) => (Change::Star(false), pick(&starred)),
         Command::Star => (
@@ -66,7 +71,7 @@ pub fn targets(command: Command, heads: &[MessageHead]) -> (Change, Vec<u64>) {
 }
 
 /// What the status line says after a change.
-pub fn done_words(change: Change) -> &'static str {
+pub fn done_words(change: &Change) -> &'static str {
     match change {
         Change::Archive => "Archived. z to undo.",
         Change::Trash => "Moved to Trash. z to undo.",
@@ -74,5 +79,8 @@ pub fn done_words(change: Change) -> &'static str {
         Change::Star(false) => "Star removed. z to undo.",
         Change::Read(true) => "Marked read. z to undo.",
         Change::Read(false) => "Marked unread. z to undo.",
+        Change::Spam => "Reported as spam. z to undo.",
+        Change::Label { on: true, .. } => "Label added. z to undo.",
+        Change::Label { on: false, .. } => "Label removed. z to undo.",
     }
 }

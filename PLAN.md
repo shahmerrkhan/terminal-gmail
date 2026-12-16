@@ -202,10 +202,12 @@ Status: **done** (real-Gmail checks are still to run, see `docs/manual-checks.md
 
 ### Step 14. Spam and labels
 
+Status: **done** (real-Gmail checks are still to run, see `docs/manual-checks.md`).
+
 - **Files:** `src/ui/labels.rs`, `src/sync/actions.rs`.
 - **Change:** report spam (move to Spam, remove locally); label picker to add or remove existing labels. Same queue and undo.
 - **Could break:** label names with spaces, quotes or non-English characters; a label deleted on the web while queued.
-- **Check:** `cargo test spam labels`. Manual: confirm on Gmail web.
+- **Check:** `cargo test -- spam labels`. Manual: confirm on Gmail web.
 
 ### Step 14b. Trash view
 
