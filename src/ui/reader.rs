@@ -57,6 +57,8 @@ pub enum Target {
     Pictures(usize),
     /// A button that changes the conversation.
     Change(Command),
+    /// The button that opens the label picker.
+    Labels,
     Web,
 }
 
@@ -1051,6 +1053,8 @@ fn button_lines(lines: &mut Vec<Line>, cols: usize) {
         ("[ Archive (e) ]", Target::Change(Command::Archive)),
         ("[ Trash (#) ]", Target::Change(Command::Trash)),
         ("[ Unread (Shift+U) ]", Target::Change(Command::Unread)),
+        ("[ Spam (!) ]", Target::Change(Command::Spam)),
+        ("[ Labels (l) ]", Target::Labels),
     ];
     let mut line = Line::default();
     let mut used = 0;

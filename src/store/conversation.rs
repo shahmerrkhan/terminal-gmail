@@ -3,6 +3,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
+use super::labels::shown_labels;
 use super::messages::{gmail_id_from_i64, gmail_id_to_i64};
 use super::preview::preview_text;
 use super::{Store, StoreError};
@@ -57,7 +58,8 @@ impl Store {
             "SELECT gm_msgid, from_addr, to_addr, cc_addr, coalesce(internal_date, 0),
                     (flags | pending_set) & ~pending_clear,
                     labels, attachment_count, body_state, in_reply_to != '',
-                    substr(body_text, 1, 2000), pending_archived, pending_mark
+                    substr(body_text, 1, 2000), pending_archived, pending_mark,
+                    pending_label_add, pending_label_remove
                FROM messages
               WHERE account_id = ?1 AND gm_thrid = ?2 AND removed_at IS NULL
                 AND pending_trashed = 0
@@ -72,7 +74,11 @@ impl Store {
                 date: row.get(4)?,
                 flags: row.get(5)?,
                 labels: {
-                    let labels: String = row.get(6)?;
+                    let labels = shown_labels(
+                        &row.get::<_, String>(6)?,
+                        &row.get::<_, String>(13)?,
+                        &row.get::<_, String>(14)?,
+                    );
                     if row.get(11)? {
                         without_inbox(&labels)
                     } else {

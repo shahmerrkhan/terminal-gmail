@@ -178,6 +178,12 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer, now: i64, zone: Zone) {
         };
         draw_help(help, area, list_height, buf);
     }
+    if let Some(picker) = app.picker() {
+        picker.render(area, list_height, buf);
+    }
+    if let Some(failed) = app.failed() {
+        super::labels::render_failed(failed, area, list_height, buf);
+    }
     draw_status(
         app,
         Rect::new(area.x, area.y + list_height, area.width, 1),
@@ -330,7 +336,7 @@ const HELP: [&str; 17] = [
     "  PgDn, PgUp    next, previous page",
     "  g, G          first, last conversation",
     "  Enter         open the conversation",
-    "  e, #, s       archive, trash, star",
+    "  e # ! s l  archive trash spam star label",
     "  I, U (Shift)  read, unread",
     "  z             undo",
     "  Tab, S-Tab    next, previous tab",
@@ -350,7 +356,7 @@ const READER_HELP: [&str; 21] = [
     "  n, p          next, previous message",
     "  o, Enter      open or close a message",
     "  ;, :          open all, close all",
-    "  e, #, s       archive, trash, star",
+    "  e # ! s l  archive trash spam star label",
     "  I, U, z       read, unread (Shift), undo",
     "  Up, Down      scroll",
     "  Space, PgUp   next, previous screen",

@@ -299,6 +299,8 @@ mod tests {
         ALTER TABLE messages DROP COLUMN pending_archived;
         ALTER TABLE messages DROP COLUMN pending_trashed;
         ALTER TABLE messages DROP COLUMN pending_mark;
+        ALTER TABLE messages DROP COLUMN pending_label_add;
+        ALTER TABLE messages DROP COLUMN pending_label_remove;
         ALTER TABLE threads DROP COLUMN marker;";
 
     fn rows(store: &Store, account: i64) -> Vec<ThreadRow> {

@@ -317,6 +317,8 @@ pub struct GmailState {
     pub labels: Vec<(&'static str, &'static str)>,
     /// `LIST` sends its lines and then answers NO.
     pub refuse_list: bool,
+    /// Step 14: `LIST` shows no `\Junk` folder.
+    pub hide_junk: bool,
     /// The search for this category is answered with NO.
     pub refuse_category: Option<&'static str>,
     /// Every command line the client sent, tag removed.
@@ -639,6 +641,7 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
         modseq: 200,
         labels: vec![("\\HasNoChildren", "Secret Project")],
         refuse_list: false,
+        hide_junk: false,
         refuse_category: None,
         commands: Vec::new(),
         stores: Vec::new(),
@@ -1126,7 +1129,11 @@ fn change_reply(
     }
     let ok = format!("{tag} OK Success\r\n");
     if upper.starts_with("UID MOVE ") {
-        if parse_quoted(rest).first().map(String::as_str) != Some("[Gmail]/Bin") {
+        let folder_name = parse_quoted(rest);
+        if !matches!(
+            folder_name.first().map(String::as_str),
+            Some("[Gmail]/Bin" | "[Gmail]/Spam")
+        ) {
             return Some(format!("{tag} NO [TRYCREATE] No folder\r\n"));
         }
         let Some((i, id)) = found else {
@@ -1134,6 +1141,23 @@ fn change_reply(
         };
         st.trash_message(id);
         return Some(format!("* {} EXPUNGE\r\n{ok}", i + 1));
+    }
+    // Step 14: a user label, always sent as a quoted string. GUESS, like the
+    // rest: the name is kept as it was written.
+    let word = words.get(3).map(|w| w.to_ascii_uppercase());
+    if let Some(sign @ ("+X-GM-LABELS" | "-X-GM-LABELS")) = word.as_deref()
+        && let (Some(from), Some(to)) = (rest.find("(\""), rest.rfind("\")"))
+        && !rest.contains("\\Inbox")
+    {
+        let label = &rest[from + 1..=to];
+        if let Some((_, id)) = found {
+            let labels = &mut st.touch(id).extra_labels;
+            labels.retain(|l| *l != label);
+            if sign.starts_with('+') {
+                labels.push(Box::leak(label.to_string().into_boxed_str()));
+            }
+        }
+        return Some(ok);
     }
     let add = match words.get(3).map(|w| w.to_ascii_uppercase()).as_deref() {
         Some("+FLAGS") => true,
@@ -1198,6 +1222,11 @@ fn gmail_reply(
             .map(|(marks, name)| format!("* LIST ({marks}) \"/\" \"{name}\"\r\n"))
             .collect();
         let end = if st.refuse_list { "NO" } else { "OK" };
+        let junk = if st.hide_junk {
+            ""
+        } else {
+            "* LIST (\\HasNoChildren \\Junk) \"/\" \"[Gmail]/Spam\"\r\n"
+        };
         format!(
             "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
              * LIST (\\Noselect \\HasChildren) \"/\" \"[Gmail]\"\r\n\
@@ -1205,7 +1234,7 @@ fn gmail_reply(
              * LIST (\\Drafts \\HasNoChildren) \"/\" \"[Gmail]/Drafts\"\r\n\
              * LIST (\\HasNoChildren \\Important) \"/\" \"[Gmail]/Important\"\r\n\
              * LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Sent Mail\"\r\n\
-             * LIST (\\HasNoChildren \\Junk) \"/\" \"[Gmail]/Spam\"\r\n\
+             {junk}\
              * LIST (\\Flagged \\HasNoChildren) \"/\" \"[Gmail]/Starred\"\r\n\
              * LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Bin\"\r\n\
              {user}{tag} {end} Success\r\n",

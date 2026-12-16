@@ -18,7 +18,7 @@ pub const HOLD_SECS: i64 = 5;
 pub const MARK_AFTER: u32 = 5;
 
 /// What the person asked for, for one message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     /// Read (`true`) or unread.
     Read(bool),
@@ -26,31 +26,45 @@ pub enum Change {
     Star(bool),
     Archive,
     Trash,
+    Spam,
+    /// A label (its raw name) added (`on`) or removed.
+    Label {
+        name: String,
+        on: bool,
+    },
 }
 
 impl Change {
-    fn columns(self) -> (i64, bool) {
+    /// Kind, value and label, as stored.
+    fn columns(&self) -> (i64, bool, &str) {
         match self {
-            Self::Read(on) => (1, on),
-            Self::Star(on) => (2, on),
-            Self::Archive => (3, true),
-            Self::Trash => (4, true),
+            Self::Read(on) => (1, *on, ""),
+            Self::Star(on) => (2, *on, ""),
+            Self::Archive => (3, true, ""),
+            Self::Trash => (4, true, ""),
+            Self::Spam => (5, true, ""),
+            Self::Label { name, on } => (6, *on, name),
         }
     }
 
-    fn from_columns(kind: i64, value: bool) -> Option<Self> {
+    fn from_columns(kind: i64, value: bool, label: String) -> Option<Self> {
         match kind {
             1 => Some(Self::Read(value)),
             2 => Some(Self::Star(value)),
             3 => Some(Self::Archive),
             4 => Some(Self::Trash),
+            5 => Some(Self::Spam),
+            6 => Some(Self::Label {
+                name: label,
+                on: value,
+            }),
             _ => None,
         }
     }
 }
 
 /// One change that is due to be sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queued {
     pub id: i64,
     pub msgid: u64,
@@ -68,17 +82,30 @@ pub enum Done {
         labels: String,
         uid: u32,
     },
-    /// The message is in the Trash (it has left All Mail).
+    /// The message is in the Trash or Spam (it has left All Mail).
     Trashed,
+    /// Gmail has no label of that name: not sent, and the person is told.
+    NoLabel,
     /// Gmail no longer has the message.
     Gone,
 }
 
 /// What an undo took back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Undone {
     pub gm_thrid: u64,
     pub change: Change,
+}
+
+/// Label changes of one kind that could not be made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    /// The raw label name.
+    pub label: String,
+    pub on: bool,
+    pub conversations: u32,
+    /// The newest row counted: what a dismissal covers.
+    pub upto: i64,
 }
 
 /// How long after the `refusals`th refusal the change is tried again.
@@ -115,7 +142,17 @@ impl Store {
         now: i64,
         held: bool,
     ) -> Result<(), StoreError> {
-        let (kind, value) = change.columns();
+        self.queue_changes(account_id, &[(change, msgids.to_vec())], now, held)
+    }
+
+    /// Several changes as one step of undo.
+    pub fn queue_changes(
+        &self,
+        account_id: i64,
+        changes: &[(Change, Vec<u64>)],
+        now: i64,
+        held: bool,
+    ) -> Result<(), StoreError> {
         let tx = self.writing()?;
         let group: i64 =
             tx.query_row("SELECT coalesce(max(grp), 0) + 1 FROM actions", [], |row| {
@@ -123,23 +160,28 @@ impl Store {
             })?;
         {
             let mut insert = tx.prepare(
-                "INSERT INTO actions (account_id, gm_msgid, grp, kind, value, ready_at, held)
-                 SELECT account_id, gm_msgid, ?3, ?4, ?5, ?6, ?7 FROM messages
+                "INSERT INTO actions
+                     (account_id, gm_msgid, grp, kind, value, ready_at, held, label)
+                 SELECT account_id, gm_msgid, ?3, ?4, ?5, ?6, ?7, ?8 FROM messages
                   WHERE account_id = ?1 AND gm_msgid = ?2",
             )?;
-            for id in msgids {
-                let Ok(id) = gmail_id_to_i64(*id) else {
-                    continue;
-                };
-                insert.execute(params![
-                    account_id,
-                    id,
-                    group,
-                    kind,
-                    value,
-                    now + HOLD_SECS,
-                    held
-                ])?;
+            for (change, msgids) in changes {
+                let (kind, value, label) = change.columns();
+                for id in msgids {
+                    let Ok(id) = gmail_id_to_i64(*id) else {
+                        continue;
+                    };
+                    insert.execute(params![
+                        account_id,
+                        id,
+                        group,
+                        kind,
+                        value,
+                        now + HOLD_SECS,
+                        held,
+                        label
+                    ])?;
+                }
             }
         }
         tx.commit()?;
@@ -151,9 +193,9 @@ impl Store {
         let tx = self.writing()?;
         let found = tx
             .query_row(
-                "SELECT a.grp, m.gm_thrid, a.kind, a.value FROM actions a
+                "SELECT a.grp, m.gm_thrid, a.kind, a.value, a.label FROM actions a
                    JOIN messages m ON m.account_id = a.account_id AND m.gm_msgid = a.gm_msgid
-                  WHERE a.account_id = ?1 AND a.ready_at >= ?2
+                  WHERE a.account_id = ?1 AND a.ready_at >= ?2 AND a.failed = 0
                   ORDER BY a.grp DESC LIMIT 1",
                 params![account_id, now],
                 |row| {
@@ -162,11 +204,12 @@ impl Store {
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, bool>(3)?,
+                        row.get::<_, String>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((group, thread, kind, value)) = found else {
+        let Some((group, thread, kind, value, label)) = found else {
             return Ok(None);
         };
         tx.execute(
@@ -175,7 +218,7 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(gmail_id_from_i64(thread)
-            .zip(Change::from_columns(kind, value))
+            .zip(Change::from_columns(kind, value, label))
             .map(|(gm_thrid, change)| Undone { gm_thrid, change }))
     }
 
@@ -187,11 +230,12 @@ impl Store {
         };
         let tx = self.writing()?;
         let dropped = tx.execute(
-            "DELETE FROM actions WHERE account_id = ?1 AND (gm_msgid, kind) IN
-                 (SELECT a.gm_msgid, a.kind FROM messages m
+            "DELETE FROM actions WHERE account_id = ?1 AND failed = 0
+                AND (gm_msgid, kind, label) IN
+                 (SELECT a.gm_msgid, a.kind, a.label FROM messages m
                     JOIN actions a ON a.account_id = m.account_id AND a.gm_msgid = m.gm_msgid
                    WHERE m.account_id = ?1 AND m.gm_thrid = ?2
-                     AND (a.held = 1 OR a.refusals >= ?3))",
+                     AND a.failed = 0 AND (a.held = 1 OR a.refusals >= ?3))",
             params![account_id, thread, MARK_AFTER],
         )?;
         tx.commit()?;
@@ -203,17 +247,19 @@ impl Store {
     pub fn next_change(&self, account_id: i64, now: i64) -> Result<Option<Queued>, StoreError> {
         let tx = self.writing()?;
         tx.execute(
-            "DELETE FROM actions WHERE account_id = ?1 AND EXISTS
+            "DELETE FROM actions WHERE account_id = ?1 AND failed = 0 AND EXISTS
                  (SELECT 1 FROM actions b
                    WHERE b.account_id = actions.account_id AND b.gm_msgid = actions.gm_msgid
-                     AND b.kind = actions.kind AND b.id > actions.id AND b.ready_at < ?2)",
+                     AND b.kind = actions.kind AND b.label = actions.label
+                     AND b.failed = 0 AND b.id > actions.id AND b.ready_at < ?2)",
             params![account_id, now],
         )?;
         let found = tx
             .query_row(
-                "SELECT a.id, a.gm_msgid, m.uid, a.kind, a.value FROM actions a
+                "SELECT a.id, a.gm_msgid, m.uid, a.kind, a.value, a.label FROM actions a
                    JOIN messages m ON m.account_id = a.account_id AND m.gm_msgid = a.gm_msgid
                   WHERE a.account_id = ?1 AND a.ready_at < ?2 AND a.retry_at <= ?2
+                    AND a.failed = 0
                   ORDER BY a.id LIMIT 1",
                 params![account_id, now],
                 |row| {
@@ -223,17 +269,18 @@ impl Store {
                         row.get::<_, Option<i64>>(2)?,
                         row.get::<_, i64>(3)?,
                         row.get::<_, bool>(4)?,
+                        row.get::<_, String>(5)?,
                     ))
                 },
             )
             .optional()?;
         tx.commit()?;
-        Ok(found.and_then(|(id, msgid, uid, kind, value)| {
+        Ok(found.and_then(|(id, msgid, uid, kind, value, label)| {
             Some(Queued {
                 id,
                 msgid: gmail_id_from_i64(msgid)?,
                 uid: uid.and_then(|u| u32::try_from(u).ok()),
-                change: Change::from_columns(kind, value)?,
+                change: Change::from_columns(kind, value, label)?,
             })
         }))
     }
@@ -291,13 +338,19 @@ impl Store {
                     params![account_id, msgid, now],
                 )?;
             }
-            Done::Gone => {}
+            Done::Gone | Done::NoLabel => {}
         }
         // Older ones of the same kind must not be sent after this one.
+        let (kind, _, label) = queued.change.columns();
+        // A failed one stays, to be shown.
+        let keep = matches!(done, Done::NoLabel);
+        if keep {
+            tx.execute("UPDATE actions SET failed = 1 WHERE id = ?1", [queued.id])?;
+        }
         tx.execute(
             "DELETE FROM actions WHERE account_id = ?1 AND gm_msgid = ?2 AND kind = ?3
-                AND id <= ?4",
-            params![account_id, msgid, queued.change.columns().0, queued.id],
+                AND label = ?4 AND failed = 0 AND id <= ?5",
+            params![account_id, msgid, kind, label, queued.id],
         )?;
         tx.commit()?;
         Ok(())
@@ -307,7 +360,7 @@ impl Store {
     /// marked before.
     pub fn hold_changes(&self, account_id: i64) -> Result<bool, StoreError> {
         let changed = self.conn.execute(
-            "UPDATE actions SET held = 1 WHERE account_id = ?1 AND held = 0",
+            "UPDATE actions SET held = 1 WHERE account_id = ?1 AND held = 0 AND failed = 0",
             [account_id],
         )?;
         Ok(changed > 0)
@@ -329,6 +382,35 @@ impl Store {
             [account_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
+    }
+
+    /// The changes that could not be made and have not been seen.
+    pub fn failed_changes(&self, account_id: i64) -> Result<Vec<Failed>, StoreError> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT a.label, a.value, count(DISTINCT m.gm_thrid), max(a.id) FROM actions a
+               JOIN messages m ON m.account_id = a.account_id AND m.gm_msgid = a.gm_msgid
+              WHERE a.account_id = ?1 AND a.failed = 1
+              GROUP BY a.label, a.value ORDER BY min(a.id)",
+        )?;
+        let rows = query.query_map([account_id], |row| {
+            Ok(Failed {
+                label: row.get(0)?,
+                on: row.get(1)?,
+                conversations: row.get(2)?,
+                upto: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The person has seen this error.
+    pub fn dismiss_failed(&self, account_id: i64, seen: &Failed) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM actions WHERE account_id = ?1 AND failed = 1 AND label = ?2
+                AND value = ?3 AND id <= ?4",
+            params![account_id, seen.label, seen.on, seen.upto],
+        )?;
+        Ok(())
     }
 
     /// A number that changes when another connection writes the database.
