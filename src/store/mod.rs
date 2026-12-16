@@ -10,6 +10,7 @@ pub mod conversation;
 pub mod labels;
 pub mod messages;
 pub mod preview;
+pub mod queue;
 pub mod schema;
 pub mod threads;
 
@@ -125,6 +126,20 @@ impl Store {
             });
         }
         Ok(Self { conn })
+    }
+
+    /// The screen's connection: it reads, and it writes the person's changes
+    /// to the queue, durably. Like [`Store::open_reader`] it never makes or
+    /// upgrades the file.
+    pub fn open_screen(path: &Path, key: &DbKey) -> Result<Self, StoreError> {
+        let store = Self::open_reader(path, key)?;
+        // The triggers that a queue write sets off call these.
+        preview::register(&store.conn)?;
+        labels::register(&store.conn)?;
+        store.conn.execute_batch(
+            "PRAGMA query_only = OFF; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;",
+        )?;
+        Ok(store)
     }
 
     pub fn schema_version(&self) -> Result<u32, StoreError> {

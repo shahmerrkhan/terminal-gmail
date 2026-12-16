@@ -61,6 +61,10 @@ pub struct Control {
     quit: Arc<AtomicBool>,
     retry: Arc<AtomicBool>,
     writer: Arc<AtomicBool>,
+    /// Gmail refused the login.
+    refused: Arc<AtomicBool>,
+    /// `r` for the thread that sends changes.
+    actions_retry: Arc<AtomicBool>,
 }
 
 impl Control {
@@ -88,6 +92,20 @@ impl Control {
     /// Asks for a new connection attempt now.
     pub fn retry_now(&self) {
         self.retry.store(true, Ordering::SeqCst);
+        self.actions_retry.store(true, Ordering::SeqCst);
+    }
+
+    /// Says whether Gmail refused the login, so nothing can be sent.
+    pub fn set_refused(&self, refused: bool) {
+        self.refused.store(refused, Ordering::SeqCst);
+    }
+
+    pub fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn take_actions_retry(&self) -> bool {
+        self.actions_retry.swap(false, Ordering::SeqCst)
     }
 
     fn take_retry(&self) -> bool {
@@ -183,11 +201,13 @@ where
         };
         let session = match attempt {
             Ok(session) => {
+                ctx.control.set_refused(false);
                 failures = 0;
                 session
             }
             Err(error) if is_final(error) => {
                 log::warn!("ui sync: login refused");
+                ctx.control.set_refused(true);
                 ctx.status(SyncStatus::Error(error.to_string()));
                 if park(&ctx.control).await {
                     continue;
@@ -318,7 +338,10 @@ where
         Some(Err(error)) => {
             log::warn!("ui sync: watching stopped: {error}");
             let text = match error {
-                WatchError::Login(error) => error.to_string(),
+                WatchError::Login(error) => {
+                    ctx.control.set_refused(true);
+                    error.to_string()
+                }
                 WatchError::Sync(error) => {
                     format!("Watching stopped: {error} Press r to try again.")
                 }

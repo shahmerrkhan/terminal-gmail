@@ -2,9 +2,10 @@
 //!
 //! The inbox screen (step 9) runs on the main thread. Sync runs on its own
 //! thread (`sync::runner`) with its own database connection; this screen
-//! reads through a second, read-only one. Keyboard, mouse and sync messages
+//! reads through a second one, which only writes the queue of changes. Keyboard, mouse and sync messages
 //! all arrive on one channel, so the screen sleeps until something happens.
 
+pub mod actions;
 pub mod app;
 pub mod list;
 pub mod reader;
@@ -41,6 +42,8 @@ pub enum Msg {
 /// Sync messages are read at most this often, so a fast first download does
 /// not redraw on every batch.
 const REFRESH_EVERY: Duration = Duration::from_millis(100);
+/// How often the database is looked at while changes wait to be sent.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// The screen wakes up once a minute anyway, so dates stay right.
 const IDLE_WAKE: Duration = Duration::from_secs(60);
 
@@ -335,6 +338,9 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
     let mut pending = false;
     let mut last_refresh = Instant::now();
     let mut first_frame = true;
+    let version = |store: &Store| store.data_version().unwrap_or_default();
+    let mut seen_version = version(&reader);
+    let mut was_waiting = false;
     loop {
         let now_size = screen.size().map_err(|e| e.to_string())?;
         if now_size != size {
@@ -357,8 +363,15 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
                 started.elapsed().as_millis()
             );
         }
+        // While changes wait, another window may send them: look every
+        // second.
+        let waiting = reader
+            .waiting_changes(account_id)
+            .is_ok_and(|(count, _)| count > 0);
         let wait = if pending {
             REFRESH_EVERY.saturating_sub(last_refresh.elapsed())
+        } else if waiting {
+            LOOK_EVERY
         } else {
             IDLE_WAKE
         };
@@ -367,6 +380,13 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        if waiting || was_waiting {
+            let now = version(&reader);
+            pending |= now != seen_version;
+            seen_version = now;
+        }
+        was_waiting = waiting;
+        app.set_can_send(control.has_writer() && !control.is_refused());
         // Everything that is already waiting is handled before the next draw.
         for msg in first
             .into_iter()

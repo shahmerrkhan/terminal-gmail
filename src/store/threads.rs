@@ -28,6 +28,8 @@ pub struct ThreadRow {
     pub preview: String,
     /// Some message is not fully stored yet.
     pub partial: bool,
+    /// A change in it has not reached Gmail and will not by itself soon.
+    pub marker: bool,
 }
 
 impl ThreadRow {
@@ -38,7 +40,8 @@ impl ThreadRow {
 }
 
 const COLUMNS: &str = "t.gm_thrid, t.last_date, t.msg_count, t.unread_count, t.starred,
-                       t.subject, t.senders, t.preview, t.partial";
+                       t.subject, t.senders, t.preview, t.partial,
+                       t.marker";
 
 fn count(value: i64) -> u32 {
     u32::try_from(value).unwrap_or(0)
@@ -63,6 +66,7 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<Option<ThreadRow>> {
             .collect(),
         preview: row.get(7)?,
         partial: row.get::<_, i64>(8)? != 0,
+        marker: row.get::<_, i64>(9)? != 0,
     }))
 }
 
@@ -288,7 +292,14 @@ mod tests {
         CREATE TRIGGER threads_after_insert AFTER INSERT ON messages BEGIN SELECT 1; END;
         CREATE TRIGGER threads_after_update AFTER UPDATE ON messages BEGIN SELECT 1; END;
         CREATE TRIGGER threads_after_move AFTER UPDATE ON messages BEGIN SELECT 1; END;
-        CREATE TRIGGER threads_after_delete AFTER DELETE ON messages BEGIN SELECT 1; END;";
+        CREATE TRIGGER threads_after_delete AFTER DELETE ON messages BEGIN SELECT 1; END;
+        DROP TABLE actions;
+        ALTER TABLE messages DROP COLUMN pending_set;
+        ALTER TABLE messages DROP COLUMN pending_clear;
+        ALTER TABLE messages DROP COLUMN pending_archived;
+        ALTER TABLE messages DROP COLUMN pending_trashed;
+        ALTER TABLE messages DROP COLUMN pending_mark;
+        ALTER TABLE threads DROP COLUMN marker;";
 
     fn rows(store: &Store, account: i64) -> Vec<ThreadRow> {
         store.inbox_page(account, 0, 1000).unwrap()

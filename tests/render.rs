@@ -471,7 +471,7 @@ fn render_opening_and_reading_changes_nothing() {
     let mut e = env("unchanged", &[unread, html(2, "<p>two</p>")]);
     let before = e.database(&[1, 2]);
     e.open();
-    for code in [';', 'z', 'v', 'n', 'p', ':', 'o', 'G', 'g'] {
+    for code in [';', 't', 'v', 'n', 'p', ':', 'o', 'G', 'g'] {
         e.char(code);
     }
     e.char('w');
@@ -482,7 +482,7 @@ fn render_opening_and_reading_changes_nothing() {
         e.writer.inbox_page(e.account, 0, 1).unwrap()[0].unread_count,
         2
     );
-    assert_eq!(terminal_gmail::store::schema::latest_version(), 9);
+    assert_eq!(terminal_gmail::store::schema::latest_version(), 10);
 }
 
 #[test]
@@ -547,7 +547,7 @@ fn render_quoted_history_folds_and_unfolds() {
     assert!(shown.contains("▸ quoted text (3 lines)"), "{shown}");
     assert!(!shown.contains("old words"), "{shown}");
     assert!(!shown.contains("Sig Name"), "{shown}");
-    e.char('z');
+    e.char('t');
     assert!(e.screen().contains("> the old words"), "{}", e.screen());
     let (column, row) = e.find("▾ hide quoted text");
     e.click(column, row);
