@@ -375,9 +375,10 @@ fn open_screen(
         .is_some_and(|p| p.complete);
     let db_path = dir.join("mail.db");
     // The writer connection has done its work (the upgrade); the screen
-    // reads through its own, the sync thread writes through its own.
+    // reads and queues changes through its own, the sync thread writes
+    // through its own.
     drop(store);
-    let reader = Store::open_reader(&db_path, &key).map_err(|e| e.to_string())?;
+    let reader = Store::open_screen(&db_path, &key).map_err(|e| e.to_string())?;
 
     let control = Control::new();
     let (to_screen, from_threads) = ui::channel();
@@ -405,6 +406,22 @@ fn open_screen(
     )
     .map_err(thread_error)?;
     let copies = attachments::TempCopies::new(attachments::places(dir).0);
+    let sent = sync_tx.clone();
+    sync::actions::spawn(
+        sync::actions::Spawn {
+            db_path: db_path.clone(),
+            key: key.clone(),
+            address: address.clone(),
+            password: password.clone(),
+            account_id,
+            limits: limits.clone(),
+            control: control.clone(),
+        },
+        move || {
+            let _ = sent.send(sync::runner::SyncMsg::Changed);
+        },
+    )
+    .map_err(thread_error)?;
 
     let handle = sync::runner::spawn(
         sync::runner::Spawn {

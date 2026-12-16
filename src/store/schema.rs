@@ -217,6 +217,226 @@ macro_rules! rebuild_views {
     };
 }
 
+/// The flags the screen shows: Gmail's, with the changes still waiting to be
+/// sent on top (migration 10).
+macro_rules! shown_flags {
+    ($alias:literal) => {
+        concat!(
+            "((",
+            $alias,
+            ".flags | ",
+            $alias,
+            ".pending_set) & ~",
+            $alias,
+            ".pending_clear)"
+        )
+    };
+}
+
+/// Is the message shown at all? Not removed, and no trash waiting (migration
+/// 10).
+macro_rules! shown {
+    ($alias:literal) => {
+        concat!(
+            $alias,
+            ".removed_at IS NULL AND ",
+            $alias,
+            ".pending_trashed = 0"
+        )
+    };
+}
+
+/// Is the message shown in the inbox (migration 10)?
+macro_rules! shown_inbox {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            ".pending_archived = 0 AND ",
+            has_label!($alias, "Inbox"),
+            ")"
+        )
+    };
+}
+
+/// [`newest_category`] of what is shown (migration 10).
+macro_rules! shown_category {
+    ($account:literal, $thread:literal) => {
+        concat!(
+            "coalesce((SELECT n.category FROM messages n INDEXED BY messages_for_threads
+                  WHERE n.account_id = ",
+            $account,
+            " AND n.gm_thrid = ",
+            $thread,
+            " AND ",
+            shown!("n"),
+            " AND ",
+            shown_inbox!("n"),
+            "
+                  ORDER BY n.internal_date DESC, n.gm_msgid DESC LIMIT 1), 0)"
+        )
+    };
+}
+
+/// The summary rows since migration 10: built from Gmail's state and the
+/// waiting changes together. A new definition, because what the older
+/// migrations build never changes.
+macro_rules! shown_rows {
+    ($driver:expr) => {
+        concat!(
+            "INSERT INTO threads (account_id, gm_thrid, last_date, last_msgid, msg_count,
+                 unread_count, starred, in_inbox, subject, senders, preview, partial,
+                 sent, category, marker)
+             SELECT t.account_id, t.gm_thrid,
+                 max(coalesce(m.internal_date, 0)),
+                 (SELECT n.gm_msgid FROM messages n
+                   WHERE n.account_id = t.account_id AND n.gm_thrid = t.gm_thrid AND ",
+            shown!("n"),
+            "
+                   ORDER BY n.internal_date DESC, n.gm_msgid DESC LIMIT 1),
+                 count(*),
+                 sum(CASE WHEN ",
+            shown_flags!("m"),
+            " & 9 = 0 THEN 1 ELSE 0 END),
+                 max(CASE WHEN ",
+            shown_flags!("m"),
+            " & 4 != 0 THEN 1 ELSE 0 END),
+                 max(CASE WHEN ",
+            shown_inbox!("m"),
+            " THEN 1 ELSE 0 END),
+                 coalesce((SELECT substr(n.subject, 1, 300) FROM messages n
+                   WHERE n.account_id = t.account_id AND n.gm_thrid = t.gm_thrid AND ",
+            shown!("n"),
+            "
+                   ORDER BY n.internal_date, n.gm_msgid LIMIT 1), ''),
+                 coalesce((SELECT substr(group_concat(f, char(10)), 1, 600) FROM
+                    (SELECT n.from_addr AS f FROM messages n
+                      WHERE n.account_id = t.account_id AND n.gm_thrid = t.gm_thrid AND ",
+            shown!("n"),
+            " AND n.from_addr != ''
+                      GROUP BY n.from_addr
+                      ORDER BY min(n.internal_date), min(n.gm_msgid) LIMIT 5)), ''),
+                 coalesce((SELECT ",
+            clean_preview!(),
+            "
+                   FROM messages n
+                   WHERE n.account_id = t.account_id AND n.gm_thrid = t.gm_thrid AND ",
+            shown!("n"),
+            "
+                   ORDER BY n.internal_date DESC, n.gm_msgid DESC LIMIT 1), ''),
+                 max(CASE WHEN m.body_state != 1 THEN 1 ELSE 0 END),
+                 max(CASE WHEN instr(m.labels, 'Sent') = 0 THEN 0 WHEN ",
+            has_label!("m", "Sent"),
+            " THEN 1 ELSE 0 END),
+                 CASE WHEN max(m.category) = 0 THEN 0 ELSE ",
+            shown_category!("t.account_id", "t.gm_thrid"),
+            " END,
+                 max(m.pending_mark)
+             FROM (",
+            $driver,
+            ") t
+             JOIN messages m ON m.account_id = t.account_id AND m.gm_thrid = t.gm_thrid
+                            AND ",
+            shown!("m"),
+            "
+             GROUP BY t.account_id, t.gm_thrid;"
+        )
+    };
+}
+
+/// [`rebuild_views`] since migration 10.
+macro_rules! rebuild_shown {
+    ($account:literal, $thread:literal) => {
+        concat!(
+            "DELETE FROM threads WHERE account_id = ",
+            $account,
+            " AND gm_thrid = ",
+            $thread,
+            ";",
+            shown_rows!(concat!(
+                "SELECT ",
+                $account,
+                " AS account_id, ",
+                $thread,
+                " AS gm_thrid"
+            )),
+            " DELETE FROM thread_labels WHERE account_id = ",
+            $account,
+            " AND gm_thrid = ",
+            $thread,
+            ";
+             INSERT INTO thread_labels (account_id, label, last_date, gm_thrid)
+             SELECT h.account_id, j.value, h.last_date, h.gm_thrid
+               FROM (SELECT DISTINCT account_id, gm_thrid, labels
+                       FROM messages INDEXED BY messages_for_threads
+                      WHERE removed_at IS NULL AND pending_trashed = 0 AND labels != ''
+                        AND account_id = ",
+            $account,
+            " AND gm_thrid = ",
+            $thread,
+            ") n
+               JOIN threads h ON h.account_id = n.account_id AND h.gm_thrid = n.gm_thrid
+               JOIN json_each(tg_labels(n.labels)) j
+              GROUP BY h.account_id, j.value, h.gm_thrid;"
+        )
+    };
+}
+
+/// The newest waiting change of one kind for a message: what the screen shows.
+macro_rules! newest_change {
+    ($what:literal, $account:literal, $msg:literal, $kind:literal) => {
+        concat!(
+            "coalesce((SELECT ",
+            $what,
+            " FROM actions a WHERE a.account_id = ",
+            $account,
+            " AND a.gm_msgid = ",
+            $msg,
+            " AND a.kind = ",
+            $kind,
+            " ORDER BY a.id DESC LIMIT 1), 0)"
+        )
+    };
+}
+
+/// Fills a message's `pending_*` columns from its rows in `actions`. A change
+/// is marked when it is held or was refused 5 times (`queue::MARK_AFTER`); a
+/// marked archive or trash no longer hides the mail. Kinds: 1 read, 2 star,
+/// 3 archive, 4 trash.
+macro_rules! restate {
+    ($account:literal, $msg:literal) => {
+        concat!(
+            "UPDATE messages SET
+                 pending_set = ",
+            newest_change!("a.value = 1", $account, $msg, "1"),
+            " + 4 * ",
+            newest_change!("a.value = 1", $account, $msg, "2"),
+            ",
+                 pending_clear = ",
+            newest_change!("a.value = 0", $account, $msg, "1"),
+            " + 4 * ",
+            newest_change!("a.value = 0", $account, $msg, "2"),
+            ",
+                 pending_archived = ",
+            newest_change!("a.held = 0 AND a.refusals < 5", $account, $msg, "3"),
+            ",
+                 pending_trashed = ",
+            newest_change!("a.held = 0 AND a.refusals < 5", $account, $msg, "4"),
+            ",
+                 pending_mark = EXISTS (SELECT 1 FROM actions a WHERE a.account_id = ",
+            $account,
+            " AND a.gm_msgid = ",
+            $msg,
+            " AND (a.held = 1 OR a.refusals >= 5))
+               WHERE account_id = ",
+            $account,
+            " AND gm_msgid = ",
+            $msg,
+            ";"
+        )
+    };
+}
+
 const MIGRATIONS: &[&str] = &[
     // 1: accounts, messages, and the slot for the app password.
     "CREATE TABLE accounts (
@@ -478,6 +698,72 @@ const MIGRATIONS: &[&str] = &[
          FOREIGN KEY (account_id, gm_msgid)
              REFERENCES messages (account_id, gm_msgid) ON DELETE CASCADE
      );",
+    // 10: step 13, the queue of the person's changes. `actions` holds one row
+    // per message and change until Gmail has accepted it. `flags`, `labels`
+    // and `removed_at` stay what Gmail said; the `pending_*` columns, filled
+    // from the queue by triggers, are laid over them for the screen.
+    concat!(
+        "CREATE TABLE actions (
+             id         INTEGER PRIMARY KEY AUTOINCREMENT,
+             account_id INTEGER NOT NULL,
+             gm_msgid   INTEGER NOT NULL,
+             grp        INTEGER NOT NULL,
+             kind       INTEGER NOT NULL,
+             value      INTEGER NOT NULL,
+             ready_at   INTEGER NOT NULL,
+             retry_at   INTEGER NOT NULL DEFAULT 0,
+             refusals   INTEGER NOT NULL DEFAULT 0,
+             held       INTEGER NOT NULL DEFAULT 0,
+             FOREIGN KEY (account_id, gm_msgid)
+                 REFERENCES messages (account_id, gm_msgid) ON DELETE CASCADE
+         );
+         CREATE INDEX actions_by_message ON actions (account_id, gm_msgid, kind, id);
+         ALTER TABLE messages ADD COLUMN pending_set INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE messages ADD COLUMN pending_clear INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE messages ADD COLUMN pending_archived INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE messages ADD COLUMN pending_trashed INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE messages ADD COLUMN pending_mark INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE threads ADD COLUMN marker INTEGER NOT NULL DEFAULT 0;
+         DROP INDEX messages_for_threads;
+         CREATE INDEX messages_for_threads ON messages
+             (account_id, gm_thrid, removed_at, internal_date, gm_msgid, flags, labels,
+              from_addr, subject, body_state, category, pending_set, pending_clear,
+              pending_archived, pending_trashed, pending_mark);
+         DROP TRIGGER threads_after_insert;
+         DROP TRIGGER threads_after_update;
+         DROP TRIGGER threads_after_move;
+         DROP TRIGGER threads_after_delete;
+         DROP TRIGGER threads_after_category;
+         CREATE TRIGGER threads_after_insert AFTER INSERT ON messages BEGIN ",
+        rebuild_shown!("NEW.account_id", "NEW.gm_thrid"),
+        " END;
+         CREATE TRIGGER threads_after_update AFTER UPDATE OF gm_thrid, flags, labels, subject,
+             from_addr, internal_date, body_text, body_state, removed_at, pending_set,
+             pending_clear, pending_archived, pending_trashed, pending_mark ON messages BEGIN ",
+        rebuild_shown!("NEW.account_id", "NEW.gm_thrid"),
+        " END;
+         CREATE TRIGGER threads_after_move AFTER UPDATE OF gm_thrid ON messages
+             WHEN OLD.gm_thrid IS NOT NEW.gm_thrid BEGIN ",
+        rebuild_shown!("OLD.account_id", "OLD.gm_thrid"),
+        " END;
+         CREATE TRIGGER threads_after_delete AFTER DELETE ON messages BEGIN ",
+        rebuild_shown!("OLD.account_id", "OLD.gm_thrid"),
+        " END;
+         CREATE TRIGGER threads_after_category AFTER UPDATE OF category ON messages BEGIN
+             UPDATE threads SET category = ",
+        shown_category!("NEW.account_id", "NEW.gm_thrid"),
+        " WHERE account_id = NEW.account_id AND gm_thrid = NEW.gm_thrid;
+         END;
+         CREATE TRIGGER actions_after_insert AFTER INSERT ON actions BEGIN ",
+        restate!("NEW.account_id", "NEW.gm_msgid"),
+        " END;
+         CREATE TRIGGER actions_after_update AFTER UPDATE OF refusals, held ON actions BEGIN ",
+        restate!("NEW.account_id", "NEW.gm_msgid"),
+        " END;
+         CREATE TRIGGER actions_after_delete AFTER DELETE ON actions BEGIN ",
+        restate!("OLD.account_id", "OLD.gm_msgid"),
+        " END;"
+    ),
 ];
 
 pub fn latest_version() -> u32 {
@@ -650,7 +936,7 @@ mod tests {
         )
         .unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 9);
+        assert_eq!(current_version(&conn).unwrap(), latest_version());
         let kept: (String, i64, i64) = conn
             .query_row(
                 "SELECT subject, attachment_count, (SELECT count(*) FROM attachments)
@@ -702,5 +988,43 @@ mod tests {
             rows("SELECT subject FROM messages WHERE gm_msgid = 1"),
             ["kept"]
         );
+    }
+
+    #[test]
+    fn actions_upgrade_from_version_9_keeps_mail_and_attachments() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..9]).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO accounts (email) VALUES ('a@example.test');
+               INSERT INTO messages (account_id, gm_msgid, gm_thrid, subject, labels, flags)
+               VALUES (1, 1, 10, 'kept', '\\Inbox' || char(10) || 'Work', 0);
+               INSERT INTO attachments (account_id, gm_msgid, section, position, name, mime,
+                   transfer, octets, inline, size, data)
+               VALUES (1, 1, '2', 0, 'a.pdf', 'application/pdf', 1, 4, 0, 3, x'010203');"#,
+        )
+        .unwrap();
+        let summary = |conn: &Connection| -> String {
+            conn.query_row(
+                "SELECT subject || ' ' || msg_count || unread_count || in_inbox
+                   || (SELECT count(*) FROM thread_labels) || (SELECT count(*) FROM attachments)
+                   FROM threads",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let before = summary(&conn);
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 10);
+        assert_eq!(summary(&conn), before);
+        // The new triggers work on the old mail.
+        conn.execute(
+            "INSERT INTO actions (account_id, gm_msgid, grp, kind, value, ready_at)
+             VALUES (1, 1, 1, 1, 1, 0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(summary(&conn), "kept 10111");
+        assert_eq!(before, "kept 11111");
     }
 }

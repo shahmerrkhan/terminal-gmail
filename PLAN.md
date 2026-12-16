@@ -85,7 +85,7 @@ Versions checked on 2026-12-11; recheck when adding them.
 - **IDs.** A message is `(account, X-GM-MSGID)`, a conversation `(account, X-GM-THRID)`. IMAP UIDs are only a lookup, because they can be reset.
 - **Server state and your changes are kept apart.** Sync writes what Gmail says. Your actions go into a queue. The screen shows both combined, so a sync never overwrites a pending change.
 - **Conversation summary table.** One ready-made row per thread, updated on every write, so the list never has to compute anything over 20,000 emails.
-- **Three connections:** waiting for new mail (IDLE), background download, and your actions and attachments.
+- **Connections:** waiting for new mail (IDLE) and background download share one; attachments have one; your actions have their own (3 in all).
 - **Nothing waits for the network.** The screen is drawn from the database first. The Trash view is the exception: it needs internet.
 - **Ready for later:** the queue can hold outgoing mail (durable writes, never dropped without telling you); full headers (`Message-ID`, `References`, `Reply-To`) are saved for replies; body text is saved as plain text for full-text search; sender, labels and headers are columns for focus rules.
 
@@ -192,6 +192,8 @@ Each step ends with all earlier tests still passing. Commands are what you run y
 - **Check:** `cargo test attachments`: name with `../`, second open needs no download, temp folder empty after exit.
 
 ### Step 13. Changes: read, star, archive, trash
+
+Status: **done** (real-Gmail checks are still to run, see `docs/manual-checks.md`).
 
 - **Files:** `src/store/queue.rs`, `src/sync/actions.rs`, `src/ui/actions.rs`.
 - **Change:** each action shows at once and goes into the saved queue, held 5 seconds for undo (`z`). Then sent in order. Read and star change flags; archive removes the Inbox label; trash moves to the Trash folder. Items already gone from Gmail are dropped.

@@ -8,21 +8,24 @@
 //! The selection is remembered by conversation, not by row number, so new
 //! mail arriving above does not move it.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
+use super::actions::{self, Command};
 use super::reader::{FileChoice, Reader, Target, web_url};
 use super::{sidebar, tabs};
 use crate::store::attachments::StoredAttachment;
 use crate::store::conversation::{Body, MessageHead};
 use crate::store::labels::{Category, Label};
+use crate::store::queue::{Change, Undone};
 use crate::store::threads::{ThreadRow, View};
 use crate::store::{Store, StoreError};
 use crate::sync::attachments::{Cancel, Event as FileEvent, Failure};
-use crate::sync::budget::format_clock;
+use crate::sync::budget::{Clock, SystemClock, format_clock};
 use crate::sync::runner::SyncStatus;
 
 /// Where the list comes from. The database in the program, a plain list in
@@ -51,9 +54,27 @@ pub trait RowSource {
     fn attachments(&self, _gm_msgid: u64) -> Result<Vec<StoredAttachment>, StoreError> {
         Ok(Vec::new())
     }
+    /// Puts a change into the queue. `held`: this run cannot send now.
+    fn queue(
+        &self,
+        _msgids: &[u64],
+        _change: Change,
+        _now: i64,
+        _held: bool,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Takes back the newest change still waiting its 5 seconds.
+    fn undo(&self, _now: i64) -> Result<Option<Undone>, StoreError> {
+        Ok(None)
+    }
+    /// Gives up on the marked changes of a conversation.
+    fn cancel_stuck(&self, _gm_thrid: u64) -> Result<bool, StoreError> {
+        Ok(false)
+    }
 }
 
-/// One account in a (read-only) database connection.
+/// One account in the screen's database connection.
 pub struct StoreSource<'a> {
     pub store: &'a Store,
     pub account_id: i64,
@@ -96,6 +117,25 @@ impl RowSource for StoreSource<'_> {
     fn attachments(&self, gm_msgid: u64) -> Result<Vec<StoredAttachment>, StoreError> {
         self.store.attachments(self.account_id, gm_msgid)
     }
+
+    fn queue(
+        &self,
+        msgids: &[u64],
+        change: Change,
+        now: i64,
+        held: bool,
+    ) -> Result<(), StoreError> {
+        self.store
+            .queue_change(self.account_id, msgids, change, now, held)
+    }
+
+    fn undo(&self, now: i64) -> Result<Option<Undone>, StoreError> {
+        self.store.undo_newest(self.account_id, now)
+    }
+
+    fn cancel_stuck(&self, gm_thrid: u64) -> Result<bool, StoreError> {
+        self.store.cancel_stuck(self.account_id, gm_thrid)
+    }
 }
 
 /// What the person did.
@@ -130,6 +170,8 @@ pub enum Action {
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const WHEEL_ROWS: usize = 3;
+/// The columns at the left of a row where a click stars it.
+const STAR_COLUMNS: u16 = 2;
 pub const CONNECTING: &str = "Trying to connect...";
 const NOT_SAVED: &str = "Nothing of this conversation is saved.";
 const NOT_READ: &str = "Could not read this conversation.";
@@ -171,6 +213,12 @@ pub struct App {
     clicked: Option<Action>,
     /// The download the person is waiting for: conversation, message, part.
     downloading: Option<(u64, u64, String, Cancel)>,
+    /// For the time a change is queued at.
+    clock: Arc<dyn Clock>,
+    /// This run sends changes; `false` marks them from the start.
+    can_send: bool,
+    /// The change button a click hit.
+    button: Option<Command>,
 }
 
 impl App {
@@ -201,7 +249,19 @@ impl App {
             reader: None,
             clicked: None,
             downloading: None,
+            clock: Arc::new(SystemClock),
+            can_send: true,
+            button: None,
         }
+    }
+
+    pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.clock = clock;
+    }
+
+    /// Says whether this run can send changes to Gmail now.
+    pub fn set_can_send(&mut self, can_send: bool) {
+        self.can_send = can_send;
     }
 
     pub fn reader(&self) -> Option<&Reader> {
@@ -589,6 +649,21 @@ impl App {
             KeyCode::Char('q') if !ctrl => return Action::Quit,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('r') if !ctrl => return Action::Retry,
+            KeyCode::Char(c) if !ctrl && (c == 'z' || Command::for_key(c).is_some()) => {
+                // A held key repeating is one press; the sidebar and a number
+                // being typed take no changes.
+                let typing = self
+                    .reader
+                    .as_ref()
+                    .is_some_and(|r| !r.typed().is_empty() || r.typing_file());
+                let busy = typing || (self.reader.is_none() && self.side_focus);
+                if key.kind == KeyEventKind::Press && !busy {
+                    match Command::for_key(c) {
+                        Some(command) => self.change(command, src),
+                        None => self.undo(src),
+                    }
+                }
+            }
             _ if self.reader.is_some() => {
                 let action = self.on_reader_key(key.code, ctrl, now, src);
                 self.drop_stale_download();
@@ -700,13 +775,115 @@ impl App {
                 Ok(false) => self.hint = Some("This message has only one version.".into()),
                 Err(error) => done = Err(error),
             },
-            KeyCode::Char('z') if !ctrl => done = reader.toggle_quote(reader.current(), src),
+            KeyCode::Char('t') if !ctrl => done = reader.toggle_quote(reader.current(), src),
             _ => {}
         }
         if let Err(error) = done {
             self.fail_reader(&error);
         }
         Action::None
+    }
+
+    /// The open conversation, or the selected one.
+    fn target_thread(&self) -> Option<u64> {
+        match &self.reader {
+            Some(reader) => Some(reader.gm_thrid),
+            None => self.row(self.selected).map(|r| r.gm_thrid),
+        }
+    }
+
+    /// Queues what a key or button asks for. `false`: nothing to change.
+    fn queue_change(&mut self, thread: u64, command: Command, src: &dyn RowSource) -> bool {
+        let result = src.conversation(thread).and_then(|heads| {
+            let (change, messages) = actions::targets(command, &heads);
+            if messages.is_empty() {
+                return Ok(None);
+            }
+            src.queue(&messages, change, self.clock.now(), !self.can_send)?;
+            Ok(Some(change))
+        });
+        match result {
+            Ok(Some(change)) => {
+                self.hint = Some(if self.can_send {
+                    actions::done_words(change).into()
+                } else {
+                    actions::SAVED_FOR_LATER.into()
+                });
+                true
+            }
+            Ok(None) => {
+                if command == Command::Archive {
+                    self.hint = Some(actions::NOT_IN_INBOX.into());
+                }
+                false
+            }
+            Err(error) => {
+                log::error!("ui: could not queue a change: {error}");
+                self.hint = Some(actions::NOT_QUEUED.into());
+                false
+            }
+        }
+    }
+
+    fn change(&mut self, command: Command, src: &dyn RowSource) {
+        let Some(thread) = self.target_thread() else {
+            return;
+        };
+        if !self.queue_change(thread, command, src) {
+            return;
+        }
+        // Back to the list, on the next conversation.
+        let leaves = self.reader.is_some()
+            && matches!(command, Command::Archive | Command::Trash | Command::Unread);
+        if leaves {
+            self.reader = None;
+            self.stop_download();
+        }
+        self.refresh(src);
+        if leaves
+            && self
+                .row(self.selected)
+                .is_some_and(|r| r.gm_thrid == thread)
+        {
+            self.move_by(1, src);
+        }
+    }
+
+    /// `z`: the newest change still waiting; if none, the marked change of
+    /// this conversation.
+    fn undo(&mut self, src: &dyn RowSource) {
+        let result = src.undo(self.clock.now()).and_then(|undone| match undone {
+            Some(undone) => Ok((Some(undone.gm_thrid), actions::UNDONE)),
+            None => Ok(match self.target_thread() {
+                Some(thread) if src.cancel_stuck(thread)? => (None, actions::CANCELLED),
+                _ => (None, actions::NOTHING_TO_UNDO),
+            }),
+        });
+        match result {
+            Ok((restored, words)) => {
+                self.hint = Some(words.into());
+                self.refresh(src);
+                // An open conversation keeps its place in the list.
+                if let Some(thread) = restored
+                    && self.reader.as_ref().is_none_or(|r| r.gm_thrid == thread)
+                {
+                    self.select_thread(thread, src);
+                }
+            }
+            Err(error) => {
+                log::error!("ui: could not undo: {error}");
+                self.hint = Some(actions::NOT_QUEUED.into());
+            }
+        }
+    }
+
+    fn select_thread(&mut self, thread: u64, src: &dyn RowSource) {
+        if let Ok(Some(row)) = src.thread(&self.view, thread)
+            && let Ok(position) = src.position(&self.view, row.key())
+        {
+            self.select(position);
+            self.load(src);
+        }
     }
 
     fn pick_file(&mut self, number: usize, now: Instant) -> Action {
@@ -951,6 +1128,9 @@ impl App {
         let row = usize::from(mouse.row);
         if self.reader.is_some() && !in_sidebar {
             self.on_reader_mouse(mouse, mouse.column.saturating_sub(beside), now, src);
+            if let Some(command) = self.button.take() {
+                self.change(command, src);
+            }
             self.drop_stale_download();
             return self.clicked.take().unwrap_or(Action::None);
         }
@@ -1016,6 +1196,11 @@ impl App {
                         self.clicked = Some(action);
                         Ok(())
                     }
+                    Some(Target::Change(command)) => {
+                        // Handled by the caller.
+                        self.button = Some(command);
+                        Ok(())
+                    }
                     Some(Target::Web) => {
                         // Handled by the caller, as `w` is.
                         self.clicked = Some(Action::Open(web_url(&own, reader.gm_thrid)));
@@ -1051,6 +1236,13 @@ impl App {
         let index = self.top + row;
         if row < self.list_height && index < self.total {
             self.select(index);
+            // The star column.
+            if column < STAR_COLUMNS {
+                self.last_click = None;
+                self.load(src);
+                self.change(Command::Star, src);
+                return;
+            }
             let double = self
                 .last_click
                 .is_some_and(|(at, when)| at == index && now.duration_since(when) < DOUBLE_CLICK);
@@ -1068,7 +1260,13 @@ impl App {
         };
         let (id, subject) = (row.gm_thrid, row.subject.clone());
         match Reader::open(id, &subject, &self.own_address, self.reader_size(), src) {
-            Ok(Some(reader)) => self.reader = Some(reader),
+            Ok(Some(reader)) => {
+                self.reader = Some(reader);
+                // Opening marks the whole conversation read.
+                if self.queue_change(id, Command::Read, src) {
+                    self.refresh(src);
+                }
+            }
             Ok(None) => self.hint = Some(NOT_SAVED.into()),
             Err(error) => self.fail_reader(&error),
         }
@@ -1151,6 +1349,7 @@ pub(crate) mod tests {
             senders: vec![format!("Person {id} <p{id}@example.test>")],
             preview: String::new(),
             partial: false,
+            marker: false,
         }
     }
 

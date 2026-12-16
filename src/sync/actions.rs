@@ -1,0 +1,479 @@
+//! Sending the person's changes to Gmail (step 13), on a thread and a
+//! connection of its own.
+//!
+//! Only the run that holds the writer lock sends. It looks at the queue every
+//! second (so it also finds another window's changes) and connects only when
+//! something is due. All Mail is found by `\All` and Trash by `\Trash`. A
+//! message is found by X-GM-MSGID: the saved UID is only a hint and every
+//! answer is checked.
+//!
+//! The library hides a refused STORE, so the tagged reply is read here and the
+//! message is then read back. Every command is safe to repeat: a lost reply or
+//! a crash just sends it again. A refusal (Gmail said no, or OK but nothing
+//! changed) is counted and tried again later; being offline, a lost connection
+//! or a limit is not. Nothing is ever dropped unless Gmail answers that the
+//! message is gone. Only counts, kinds and internal row numbers are logged.
+
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_imap::Session;
+use async_imap::imap_proto::{MailboxDatum, Response, Status};
+use futures_util::StreamExt;
+use tokio::time::timeout;
+
+use super::budget::{Budget, Clock, Limits, SystemClock};
+use super::initial::{flags_of, labels_of, list_folders};
+use super::runner::Control;
+use crate::imap::ImapError;
+use crate::imap::connect::{ByteCounter, Secure, connect_gmail_counted};
+use crate::secrets::{AppPassword, DbKey};
+use crate::store::conversation::is_inbox;
+use crate::store::messages::flag;
+use crate::store::queue::{Change, Done, Queued};
+use crate::store::{Store, StoreError};
+
+/// How long one command may take to answer.
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pauses (seconds) after a failed connection, then the last one.
+const PAUSES: [i64; 4] = [5, 15, 30, 60];
+
+/// Why a change could not be sent this time.
+enum Trouble {
+    /// Gmail answered no, or nothing changed.
+    Refused,
+    /// No connection, a lost one, or a limit. Not counted.
+    Later,
+    /// Gmail refused the login.
+    SignIn,
+    Store(StoreError),
+}
+
+impl From<StoreError> for Trouble {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// The selected All Mail folder, and the Trash folder's name.
+struct Live<S: Secure> {
+    session: Session<S>,
+    trash: Option<String>,
+}
+
+/// Sends one account's changes over one connection, kept between them.
+pub struct Worker<S: Secure, C> {
+    store: Store,
+    account_id: i64,
+    limits: Limits,
+    clock: Arc<dyn Clock>,
+    counter: ByteCounter,
+    control: Control,
+    connect: C,
+    live: Option<Live<S>>,
+    /// Gmail refused the login: no more tries until the person asks.
+    refused: bool,
+    failures: usize,
+    paused_until: i64,
+    /// The queue as last seen: how many, and the newest number.
+    seen: (u32, i64),
+}
+
+impl<S, C, F> Worker<S, C>
+where
+    S: Secure,
+    C: Fn() -> F,
+    F: Future<Output = Result<Session<S>, ImapError>>,
+{
+    /// `store` must be able to write, and `connect` must give a session that
+    /// counts its bytes into `counter`.
+    pub fn new(
+        store: Store,
+        account_id: i64,
+        limits: Limits,
+        clock: Arc<dyn Clock>,
+        counter: ByteCounter,
+        control: Control,
+        connect: C,
+    ) -> Self {
+        Self {
+            store,
+            account_id,
+            limits,
+            clock,
+            counter,
+            control,
+            connect,
+            live: None,
+            refused: false,
+            failures: 0,
+            paused_until: 0,
+            seen: (0, 0),
+        }
+    }
+
+    /// Sends what is due. `true`: the screen should read the database again.
+    pub async fn tick(&mut self) -> bool {
+        match self.run_queue().await {
+            Ok(changed) => changed,
+            Err(error) => {
+                log::error!("actions: database: {error}");
+                false
+            }
+        }
+    }
+
+    async fn run_queue(&mut self) -> Result<bool, StoreError> {
+        if !self.control.has_writer() {
+            return Ok(false);
+        }
+        if self.control.take_actions_retry() {
+            self.refused = false;
+            self.control.set_refused(false);
+            self.failures = 0;
+            self.paused_until = 0;
+            self.store.retry_changes(self.account_id)?;
+        }
+        let waiting = self.store.waiting_changes(self.account_id)?;
+        let mut changed = waiting != self.seen;
+        self.seen = waiting;
+        if waiting.0 == 0 {
+            return Ok(changed);
+        }
+        if self.refused || self.control.is_refused() {
+            return Ok(self.store.hold_changes(self.account_id)? || changed);
+        }
+        while !self.control.is_quit() && self.clock.now() >= self.paused_until {
+            let Some(queued) = self.store.next_change(self.account_id, self.clock.now())? else {
+                break;
+            };
+            let result = self.send(&queued).await;
+            self.record();
+            match result {
+                Ok(done) => {
+                    self.failures = 0;
+                    self.store
+                        .finish_change(self.account_id, &queued, &done, self.clock.now())?;
+                }
+                Err(Trouble::Refused) => {
+                    log::warn!("actions: change {} was refused", queued.id);
+                    self.failures = 0;
+                    self.store.refuse_change(queued.id, self.clock.now())?;
+                }
+                Err(Trouble::Later) => {
+                    self.live = None;
+                    let pause = PAUSES[self.failures.min(PAUSES.len() - 1)];
+                    self.failures += 1;
+                    self.paused_until = self.clock.now() + pause;
+                    log::info!("actions: could not send, trying again in {pause} s");
+                    break;
+                }
+                Err(Trouble::SignIn) => {
+                    log::warn!("actions: login refused");
+                    self.live = None;
+                    self.refused = true;
+                    // So the screen marks what is pressed from now on.
+                    self.control.set_refused(true);
+                    self.store.hold_changes(self.account_id)?;
+                    changed = true;
+                    break;
+                }
+                Err(Trouble::Store(error)) => return Err(error),
+            }
+            changed = true;
+        }
+        self.seen = self.store.waiting_changes(self.account_id)?;
+        Ok(changed)
+    }
+
+    /// Counts what was read. Changes are sent even when the day's download
+    /// budget is used up.
+    fn record(&self) {
+        let budget = Budget::new(
+            &self.store,
+            self.account_id,
+            self.limits.clone(),
+            self.clock.clone(),
+        );
+        if budget.record(self.counter.take()).is_err() {
+            log::warn!("actions: could not count the download");
+        }
+    }
+
+    async fn open(&mut self) -> Result<Live<S>, Trouble> {
+        let mut session = match timeout(IO_TIMEOUT, (self.connect)()).await {
+            Ok(Ok(session)) => session,
+            Ok(Err(ImapError::WrongPassword | ImapError::ImapBlocked)) => {
+                return Err(Trouble::SignIn);
+            }
+            _ => return Err(Trouble::Later),
+        };
+        let selected = async {
+            let folders = list_folders(&mut session)
+                .await
+                .map_err(|_| Trouble::Later)?;
+            // SELECT, not EXAMINE: this connection is here to change things.
+            session
+                .select(&folders.all_mail)
+                .await
+                .map_err(|_| Trouble::Later)?;
+            Ok::<_, Trouble>(folders.trash)
+        };
+        let trash = timeout(IO_TIMEOUT, selected)
+            .await
+            .map_err(|_| Trouble::Later)??;
+        Ok(Live { session, trash })
+    }
+
+    async fn send(&mut self, queued: &Queued) -> Result<Done, Trouble> {
+        // A connection that sat unused may be dead, or not know of new mail:
+        // "gone" and a failure are believed only from a fresh one.
+        if let Some(mut live) = self.live.take() {
+            match apply(&mut live, queued).await {
+                Ok(Done::Gone) | Err(Trouble::Later) => {}
+                other => {
+                    self.live = Some(live);
+                    return other;
+                }
+            }
+        }
+        let mut live = self.open().await?;
+        let result = apply(&mut live, queued).await;
+        if !matches!(result, Err(Trouble::Later)) {
+            self.live = Some(live);
+        }
+        // A message to be trashed that has left All Mail is where it should be.
+        match result {
+            Ok(Done::Gone) if queued.change == Change::Trash => Ok(Done::Trashed),
+            other => other,
+        }
+    }
+}
+
+/// Finds the message, sends the change and reads the message back.
+async fn apply<S: Secure>(live: &mut Live<S>, queued: &Queued) -> Result<Done, Trouble> {
+    let session = &mut live.session;
+    let Some(uid) = find(session, queued).await? else {
+        return Ok(Done::Gone);
+    };
+    let text = match queued.change {
+        Change::Read(true) => format!("UID STORE {uid} +FLAGS (\\Seen)"),
+        Change::Read(false) => format!("UID STORE {uid} -FLAGS (\\Seen)"),
+        Change::Star(true) => format!("UID STORE {uid} +FLAGS (\\Flagged)"),
+        Change::Star(false) => format!("UID STORE {uid} -FLAGS (\\Flagged)"),
+        Change::Archive => format!("UID STORE {uid} -X-GM-LABELS (\\Inbox)"),
+        Change::Trash => {
+            // No Trash folder over IMAP (a Gmail setting): it cannot be done.
+            let name = live.trash.as_deref().ok_or(Trouble::Refused)?;
+            if name.chars().any(char::is_control) {
+                return Err(Trouble::Refused);
+            }
+            let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("UID MOVE {uid} \"{name}\"")
+        }
+    };
+    command(session, &text, |_| {}).await?;
+    if queued.change == Change::Trash {
+        return match search(session, queued.msgid).await? {
+            None => Ok(Done::Trashed),
+            Some(_) => Err(Trouble::Refused),
+        };
+    }
+
+    let mut seen = None;
+    {
+        let read = session.uid_fetch(uid.to_string(), "(X-GM-MSGID FLAGS X-GM-LABELS)");
+        let stream = timeout(IO_TIMEOUT, read)
+            .await
+            .map_err(|_| Trouble::Later)?
+            .map_err(|_| Trouble::Later)?;
+        let mut stream = pin!(stream);
+        while let Some(item) = timeout(IO_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| Trouble::Later)?
+        {
+            let fetch = item.map_err(|_| Trouble::Later)?;
+            if fetch.gmail_msg_id() == Some(&queued.msgid) {
+                seen = Some((flags_of(&fetch), labels_of(&fetch)));
+            }
+        }
+    }
+    // No answer about it: it may have just left. The next try finds out.
+    let (flags, labels) = seen.ok_or(Trouble::Later)?;
+    let changed = match queued.change {
+        Change::Read(on) => (flags & flag::SEEN != 0) == on,
+        Change::Star(on) => (flags & flag::FLAGGED != 0) == on,
+        Change::Archive => !labels.lines().any(is_inbox),
+        Change::Trash => false,
+    };
+    if changed {
+        Ok(Done::Accepted { flags, labels, uid })
+    } else {
+        Err(Trouble::Refused)
+    }
+}
+
+/// The UID of the message in All Mail. `None` only when Gmail answered that it
+/// has none.
+async fn find<S: Secure>(
+    session: &mut Session<S>,
+    queued: &Queued,
+) -> Result<Option<u32>, Trouble> {
+    if let Some(uid) = queued.uid {
+        let mut right = false;
+        command(
+            session,
+            &format!("UID FETCH {uid} (X-GM-MSGID)"),
+            |response| {
+                if let Response::Fetch(_, attributes) = response {
+                    right |= attributes.iter().any(|a| {
+                        matches!(a, async_imap::imap_proto::AttributeValue::GmailMsgId(id)
+                        if *id == queued.msgid)
+                    });
+                }
+            },
+        )
+        .await?;
+        if right {
+            return Ok(Some(uid));
+        }
+    }
+    search(session, queued.msgid).await
+}
+
+async fn search<S: Secure>(session: &mut Session<S>, msgid: u64) -> Result<Option<u32>, Trouble> {
+    let mut found = None;
+    let mut answered = false;
+    command(
+        session,
+        &format!("UID SEARCH X-GM-MSGID {msgid}"),
+        |response| {
+            if let Response::MailboxData(MailboxDatum::Search(uids)) = response {
+                answered = true;
+                found = found.or(uids.first().copied());
+            }
+        },
+    )
+    .await?;
+    // An OK with no search line at all says nothing about the message.
+    if answered {
+        Ok(found)
+    } else {
+        Err(Trouble::Later)
+    }
+}
+
+/// Sends one command and hands every line to `each` until the tagged answer.
+async fn command<S: Secure>(
+    session: &mut Session<S>,
+    text: &str,
+    mut each: impl FnMut(&Response<'_>),
+) -> Result<(), Trouble> {
+    let id = timeout(IO_TIMEOUT, session.run_command(text))
+        .await
+        .map_err(|_| Trouble::Later)?
+        .map_err(|_| Trouble::Later)?;
+    loop {
+        let response = timeout(IO_TIMEOUT, session.read_response())
+            .await
+            .map_err(|_| Trouble::Later)?
+            .map_err(|_| Trouble::Later)?
+            .ok_or(Trouble::Later)?;
+        match response.parsed() {
+            Response::Done {
+                tag,
+                status,
+                outcome,
+            } if *tag == id => {
+                if matches!(status, Status::Ok) {
+                    return Ok(());
+                }
+                let words = outcome
+                    .information
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                return Err(if words.contains("limit") || words.contains("throttl") {
+                    Trouble::Later
+                } else {
+                    Trouble::Refused
+                });
+            }
+            other => each(other),
+        }
+    }
+}
+
+/// What the thread needs.
+pub struct Spawn {
+    pub db_path: std::path::PathBuf,
+    pub key: DbKey,
+    pub address: String,
+    pub password: AppPassword,
+    pub account_id: i64,
+    pub limits: Limits,
+    pub control: Control,
+}
+
+/// Starts the thread. It ends when the screen asks to quit. `changed` is
+/// called when the screen should read the database again.
+pub fn spawn(args: Spawn, mut changed: impl FnMut() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("actions".into())
+        .spawn(move || {
+            let Spawn {
+                db_path,
+                key,
+                address,
+                password,
+                account_id,
+                limits,
+                control,
+            } = args;
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    log::error!("actions: no runtime: {error}");
+                    return;
+                }
+            };
+            let counter = ByteCounter::new();
+            let connect = || connect_gmail_counted(&address, &password, &counter);
+            let mut worker = None;
+            while !control.is_quit() {
+                if worker.is_none() && control.has_writer() {
+                    match Store::open(&db_path, &key) {
+                        Ok(store) => {
+                            worker = Some(Worker::new(
+                                store,
+                                account_id,
+                                limits.clone(),
+                                Arc::new(SystemClock),
+                                counter.clone(),
+                                control.clone(),
+                                &connect,
+                            ));
+                        }
+                        Err(error) => log::error!("actions: database: {error}"),
+                    }
+                }
+                if let Some(worker) = &mut worker
+                    && runtime.block_on(worker.tick())
+                {
+                    changed();
+                }
+                for _ in 0..20 {
+                    if control.is_quit() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        })
+        .map(|_| ())
+}

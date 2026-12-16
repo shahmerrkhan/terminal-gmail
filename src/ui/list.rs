@@ -251,6 +251,9 @@ fn draw_row(
     if row.starred {
         buf.set_stringn(line.x, y, "*", 1, base.patch(STAR));
     }
+    if row.marker {
+        buf.set_stringn(line.x + 1, y, "!", 1, text_style);
+    }
     x += cols.star;
 
     if cols.senders > 0 {
@@ -325,15 +328,15 @@ const HELP: [&str; 17] = [
     "  j, Down       next conversation",
     "  k, Up         previous conversation",
     "  PgDn, PgUp    next, previous page",
-    "  g, Home       first conversation",
-    "  G, End        last conversation",
+    "  g, G          first, last conversation",
     "  Enter         open the conversation",
+    "  e, #, s       archive, trash, star",
+    "  I, U (Shift)  read, unread",
+    "  z             undo",
     "  Tab, S-Tab    next, previous tab",
     "  h, l          to the sidebar and back",
     "  Esc           back to the Inbox",
-    "  r             connect to Gmail now",
-    "  ?             this help",
-    "  q, Ctrl-C     quit",
+    "  r, ?, q       connect now, help, quit",
     "Mouse: the wheel scrolls, a click selects.",
     "Hold Shift to select text with the mouse.",
     "",
@@ -347,20 +350,20 @@ const READER_HELP: [&str; 21] = [
     "  n, p          next, previous message",
     "  o, Enter      open or close a message",
     "  ;, :          open all, close all",
+    "  e, #, s       archive, trash, star",
+    "  I, U, z       read, unread (Shift), undo",
     "  Up, Down      scroll",
     "  Space, PgUp   next, previous screen",
     "  g, G          top, bottom",
     "  1-9, Enter    pick a link (asks first)",
     "  a, number     open an attachment",
     "  i             pictures in the text",
-    "  z             show or hide quoted text",
+    "  t             show or hide quoted text",
     "  v             plain or formatted text",
     "  w             open in Gmail",
-    "  r, ?          connect now, this help",
-    "  q, Ctrl-C     quit",
+    "  r, ?, q       connect now, help, quit",
     "Mouse: the wheel scrolls, a click picks.",
     "Hold Shift to select text with the mouse.",
-    "",
     "Press any key to close.",
 ];
 

@@ -1,5 +1,5 @@
 //! One conversation, read for the reader. Only reads; removed mail is left
-//! out. Mail text stays in memory: nothing here logs it.
+//! out, and changes still waiting to be sent are shown as done. Mail text stays in memory: nothing here logs it.
 
 use rusqlite::{OptionalExtension, params};
 
@@ -23,12 +23,24 @@ pub struct MessageHead {
     pub body_state: i64,
     pub reply: bool,
     pub preview: String,
+    /// A change to it has not reached Gmail and will not by itself soon.
+    pub marker: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Body {
     pub text: String,
     pub html: String,
+}
+
+/// Is one line of a label list the Inbox label, in either quoting?
+pub fn is_inbox(label: &str) -> bool {
+    matches!(label, "\\Inbox" | "\\\\Inbox")
+}
+
+fn without_inbox(labels: &str) -> String {
+    let kept: Vec<&str> = labels.lines().filter(|l| !is_inbox(l)).collect();
+    kept.join("\n")
 }
 
 impl Store {
@@ -42,11 +54,13 @@ impl Store {
             return Ok(Vec::new());
         };
         let mut query = self.conn.prepare_cached(
-            "SELECT gm_msgid, from_addr, to_addr, cc_addr, coalesce(internal_date, 0), flags,
+            "SELECT gm_msgid, from_addr, to_addr, cc_addr, coalesce(internal_date, 0),
+                    (flags | pending_set) & ~pending_clear,
                     labels, attachment_count, body_state, in_reply_to != '',
-                    substr(body_text, 1, 2000)
+                    substr(body_text, 1, 2000), pending_archived, pending_mark
                FROM messages
               WHERE account_id = ?1 AND gm_thrid = ?2 AND removed_at IS NULL
+                AND pending_trashed = 0
               ORDER BY internal_date, gm_msgid",
         )?;
         let rows = query.query_map(params![account_id, thread], |row| {
@@ -57,11 +71,19 @@ impl Store {
                 cc: row.get(3)?,
                 date: row.get(4)?,
                 flags: row.get(5)?,
-                labels: row.get(6)?,
+                labels: {
+                    let labels: String = row.get(6)?;
+                    if row.get(11)? {
+                        without_inbox(&labels)
+                    } else {
+                        labels
+                    }
+                },
                 attachments: u32::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
                 body_state: row.get(8)?,
                 reply: row.get(9)?,
                 preview: preview_text(&row.get::<_, String>(10)?),
+                marker: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
