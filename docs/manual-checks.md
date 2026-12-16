@@ -2,6 +2,29 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## Before the first real run of the step 13 build
+
+**This is the first build that changes mail.** Use the throwaway account.
+
+### Back up the database (step 13, upgrade to version 10)
+
+This build upgrades the database again, and older builds then refuse it. Follow the step 10 commands below with `b="$d/backup-before-10"`, with every `terminal-gmail` window closed.
+
+- [ ] (step 13) Backup made and checked.
+- [ ] (step 13) The new build opens the upgraded database with no database error, and the inbox has the same conversations as before.
+
+### Changes to mail (step 13, risky: these change mail on Gmail)
+
+Do each in the app, wait 10 seconds, then look at the web and the phone.
+
+- [ ] (step 13, C1) Read, unread, star, unstar: each matches the web and the phone. Opening a conversation marks all of it read.
+- [ ] (step 13, C2) Archive: it leaves the Inbox, is still in All Mail and keeps its other labels.
+- [ ] (step 13, C3) Trash: it lands in Trash. Try a whole conversation with a sent reply and a draft.
+- [ ] (step 13, C4) `UID SEARCH X-GM-MSGID` finds a message, also one whose saved UID is stale (trash it on the web, restore it, then act on it in the app before it syncs: go offline, restore, act, come back). A wrong "gone" answer shows as the change quietly not happening.
+- [ ] (step 13, C5) The fake server's answers to flag `STORE`, `UID MOVE` and `UID SEARCH X-GM-MSGID`, and to a refusal, have the same shape as Gmail's. Shapes only, never content. Until this passes, the fake is not trusted for step 13.
+- [ ] (step 13, C6) Wi-Fi off in the app, archive the mail on the web first, then act on it in the app (star it). Wi-Fi on: only your change is applied, and it stays archived.
+- [ ] (step 13, C7) Hide Trash from IMAP in Gmail settings (if it can be), press `#`: after about 2 minutes the mail comes back with `!`. Show it again and press `r`.
+
 ## Before the first real run of the step 10 build
 
 ### Back up the database (step 10, upgrade to version 8)
@@ -47,7 +70,7 @@ Use mail you send to the throwaway account: a PDF, a photo, a `.docx`, a `.zip`,
 
 - [ ] (step 12, A1) **Names and part numbers.** Each mail lists the same files, with the same names and about the same sizes, as the web. Try the Urdu name, the long name and the forwarded mail (one `.eml` entry, which is not opened).
 - [ ] (step 12, A2) **Same bytes.** Open the file over 3 MB and compare it with the web download: `sha256sum` of the web file and of the copy under `$XDG_RUNTIME_DIR/terminal-gmail/`, while the app is still open. This checks the piece-by-piece `BODY.PEEK[n]<from.count>` answer and that Gmail's part size is not larger than what it sends (if it were, the app would say the download was incomplete).
-- [ ] (step 12, A3) **Stays unread.** Download from an unread mail. It is still unread on the web.
+- [ ] (step 12, A3) **Downloading marks nothing.** Since step 13, opening marks read: open an unread mail, press `z` within 5 seconds, then download. It is still unread on the web.
 - [ ] (step 12, A4) **Mail saved earlier.** For a mail saved before this build, the names appear a moment after opening it (asked for by X-GM-MSGID).
 - [ ] (step 12, A5) The fake server's new answers (`BODY[n]<from>`, inline disposition, `Content-ID`) have the same shape as Gmail's. Shapes only, never content.
 - [ ] (step 12, A6) Pictures pasted into the text, and signature logos, are under "pictures in the text"; photos attached as files are not.
@@ -58,12 +81,12 @@ Use mail you send to the throwaway account: a PDF, a photo, a `.docx`, a `.zip`,
 
 Mail saved before step 11 keeps its old text: nothing is downloaded again. It can still show deleted curly quotes and dashes (“don’t” as “dont”), or `�` marks for older encodings. Only mail saved by the step 11 build or later is read correctly, so use mail that arrives after it to check this.
 
-- [ ] (step 11, G4) **This one changes mail.** Press `w` on an unread conversation: Gmail web probably marks it read. The app should follow within about a minute. Pressing `w` is the only change; opening the conversation in the app must leave it unread.
+- [ ] (step 11, G4) **This one changes mail.** Mark a conversation unread on the web and, without opening it in the app, open it in Gmail: the app should follow within about a minute. (Since step 13, opening it in the app marks it read, so `w` can no longer be tried on unread mail from the reader.)
 - [ ] (step 11, G1) `w` opens that exact conversation in Gmail (the link is `https://mail.google.com/mail/?authuser=ADDRESS#all/THREAD-ID-IN-HEX`). Try a one-message conversation, a long one and an archived one, with `w` and with the button.
 - [ ] (step 11, G2) With two accounts signed in to the browser, the throwaway one second, `w` opens the right account. (The address is then in the browser history.)
 - [ ] (step 11, G3) Save a reply draft on the web. It shows in the conversation in the app, marked `Draft`.
 - [ ] (step 11, G5) An open conversation holds the same messages in the same order as the web. Try one with a trashed reply: it is left out.
-- [ ] (step 11, G6) Real mail reads well: a newsletter, a receipt, a long reply chain, an Outlook mail, an Urdu mail. Compare with the web, and try `v` and `z`.
+- [ ] (step 11, G6) Real mail reads well: a newsletter, a receipt, a long reply chain, an Outlook mail, an Urdu mail. Compare with the web, and try `v` and `t` (quoted text; `t` since step 13).
 - [ ] (step 11, G7) Three links, one of them a tracking link: the address shown before opening is the one the web would open.
 
 ### Earlier steps
@@ -88,6 +111,16 @@ Mail saved before step 11 keeps its old text: nothing is downloaded again. It ca
 - [ ] (step 8a) Delete a mail for good: it leaves the app.
 
 ## Other
+
+### Step 13, changes (app behaviour)
+
+- [ ] Wi-Fi off, archive and star, Wi-Fi on: both arrive, with no `!` in between.
+- [ ] Press `e`, quit within 5 seconds, start again: it is sent once.
+- [ ] `z` within 5 seconds puts the mail back and Gmail is never changed. After 5 seconds it says nothing to undo.
+- [ ] Two windows: a change in the second says it is saved for later and shows `!`; the first sends it and the `!` goes. Also with `terminal-gmail watch` running instead of the first window: it stays until a window syncs.
+- [ ] A click on a row's star, and the Archive, Trash and Unread buttons.
+- [ ] `#`, `Shift+I` and `Shift+U` work in your terminal. Holding `#` down: note whether it trashes row after row.
+- [ ] Trash several mails in a row and note the download bytes: each makes Gmail push `EXPUNGE`, so sync lists the whole mailbox again.
 
 ### Step 12, attachments (terminal and desktop)
 

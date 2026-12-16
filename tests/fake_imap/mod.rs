@@ -367,6 +367,13 @@ pub struct GmailState {
     pub idling: u32,
     /// Connections served so far, the first one included.
     pub connections: u32,
+    /// Step 13: flag STOREs, label STOREs and MOVEs for these messages are
+    /// answered NO. GUESS: a real refusal has never been seen.
+    pub refuse_changes: Vec<u64>,
+    /// The same commands are answered OK and do nothing.
+    pub ignore_changes: Vec<u64>,
+    /// This many changes are made and then the connection ends with no answer.
+    pub lose_replies: u32,
     epoch: u64,
     dead_before: u64,
     silent_before: u64,
@@ -654,6 +661,9 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
         exists_on_every_check: false,
         idling: 0,
         connections: 0,
+        refuse_changes: Vec::new(),
+        ignore_changes: Vec::new(),
+        lose_replies: 0,
         epoch: 0,
         dead_before: 0,
         silent_before: 0,
@@ -826,6 +836,10 @@ async fn serve_loop(
                 st.add_lines_during_check(&mut reply);
             }
             st.bytes_written += reply.len() as u64;
+            if is_change(&upper) && st.lose_replies > 0 {
+                st.lose_replies -= 1;
+                return Some(());
+            }
             reply
         };
         write.write_all(reply.as_bytes()).await.ok()?;
@@ -1078,6 +1092,80 @@ fn label_form(rest: &str) -> LabelForm {
     }
 }
 
+/// Does this command change the mailbox?
+fn is_change(upper: &str) -> bool {
+    upper.starts_with("UID STORE ") || upper.starts_with("UID MOVE ")
+}
+
+/// Refusals for any change, flag STOREs, and `UID MOVE` to Trash (step 13).
+/// `None`: not one of these. GUESS: the shapes follow RFC 3501 and 6851 and
+/// have not been compared with real Gmail.
+fn change_reply(
+    tag: &str,
+    rest: &str,
+    upper: &str,
+    st: &mut GmailState,
+    folder: FakeFolder,
+) -> Option<String> {
+    if !is_change(upper) {
+        return None;
+    }
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let uid: u32 = words.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);
+    let found = visible(st, folder)
+        .into_iter()
+        .find(|(u, _)| *u == uid)
+        .map(|(_, i)| (i, st.messages[i].msg_id));
+    if let Some((_, id)) = found {
+        if st.refuse_changes.contains(&id) {
+            return Some(format!("{tag} NO [CANNOT] refused\r\n"));
+        }
+        if st.ignore_changes.contains(&id) {
+            return Some(format!("{tag} OK Success\r\n"));
+        }
+    }
+    let ok = format!("{tag} OK Success\r\n");
+    if upper.starts_with("UID MOVE ") {
+        if parse_quoted(rest).first().map(String::as_str) != Some("[Gmail]/Bin") {
+            return Some(format!("{tag} NO [TRYCREATE] No folder\r\n"));
+        }
+        let Some((i, id)) = found else {
+            return Some(ok);
+        };
+        st.trash_message(id);
+        return Some(format!("* {} EXPUNGE\r\n{ok}", i + 1));
+    }
+    let add = match words.get(3).map(|w| w.to_ascii_uppercase()).as_deref() {
+        Some("+FLAGS") => true,
+        Some("-FLAGS") => false,
+        _ => return None,
+    };
+    let flag = match words.get(4).map(|w| w.to_ascii_uppercase()).as_deref() {
+        Some("(\\SEEN)") => "\\Seen",
+        Some("(\\FLAGGED)") => "\\Flagged",
+        _ => return Some(format!("{tag} BAD [CLIENTBUG] Could not parse command\r\n")),
+    };
+    st.stores.push(StoreCall {
+        folder,
+        uid,
+        command: rest.to_string(),
+    });
+    let Some((i, id)) = found else {
+        return Some(ok);
+    };
+    let mut flags = st.messages[i].flags.clone();
+    flags.retain(|f| *f != flag);
+    if add {
+        flags.push(flag);
+    }
+    st.set_flags(id, &flags);
+    Some(format!(
+        "* {} FETCH (UID {uid} FLAGS ({}))\r\n{ok}",
+        i + 1,
+        flags.join(" ")
+    ))
+}
+
 fn gmail_reply(
     tag: &str,
     rest: &str,
@@ -1289,6 +1377,8 @@ fn gmail_reply(
             }
         }
         format!("{out}{tag} OK Success\r\n")
+    } else if let Some(reply) = change_reply(tag, rest, upper, st, folder) {
+        reply
     } else if upper.starts_with("UID STORE ") {
         let words: Vec<&str> = rest.split_whitespace().collect();
         let uid: u32 = words.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);

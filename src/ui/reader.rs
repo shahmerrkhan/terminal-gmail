@@ -2,7 +2,7 @@
 //! links and the question asked before one is opened, and the drawing of it.
 //!
 //! Nothing here sends anything to Gmail or changes the database, and nothing
-//! opens a browser: it only says which address the person asked for. All mail
+//! opens a browser: it only says what the person asked for. All mail
 //! text is cleaned before it is drawn.
 
 use std::collections::{HashMap, HashSet};
@@ -13,6 +13,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
+use super::actions::Command;
 use super::app::RowSource;
 use super::list::{Zone, format_date, full_date};
 use super::text::{clean_up_to, cut, display_clean, sender_name, squeeze, width};
@@ -54,6 +55,8 @@ pub enum Target {
     File(usize),
     /// The line that folds the pictures of a message.
     Pictures(usize),
+    /// A button that changes the conversation.
+    Change(Command),
     Web,
 }
 
@@ -158,7 +161,7 @@ pub struct Reader {
     docs: HashMap<(u64, bool), Rc<Doc>>,
     lines: Vec<Line>,
     links: Vec<Link>,
-    /// The message `o`, `v` and `z` act on.
+    /// The message `o`, `v` and `t` act on.
     current: usize,
     scroll: usize,
     width: usize,
@@ -331,16 +334,15 @@ impl Reader {
             "" => "(no subject)",
             s => s,
         };
+        let marked = self.heads.iter().any(|h| h.marker);
+        let subject = if marked {
+            format!("! {subject}")
+        } else {
+            subject.to_string()
+        };
         let mut files = Vec::new();
-        text_lines(&mut lines, subject, BOLD, cols, None, "");
-        lines.push(Line {
-            spans: vec![Span {
-                text: "[ Open in Gmail (w) ]".into(),
-                style: BUTTON,
-                target: Some(Target::Web),
-            }],
-            ..Line::default()
-        });
+        text_lines(&mut lines, &subject, BOLD, cols, None, "");
+        button_lines(&mut lines, cols);
         lines.push(Line::default());
 
         for i in 0..self.heads.len() {
@@ -1026,7 +1028,7 @@ impl Reader {
     }
 }
 
-fn is_draft(head: &MessageHead) -> bool {
+pub(super) fn is_draft(head: &MessageHead) -> bool {
     head.flags & flag::DRAFT != 0
         || head
             .labels
@@ -1040,6 +1042,35 @@ fn plain_span(text: &str, style: Style) -> Span {
         style,
         target: None,
     }
+}
+
+/// The buttons under the subject, on as many lines as they need.
+fn button_lines(lines: &mut Vec<Line>, cols: usize) {
+    let buttons = [
+        ("[ Open in Gmail (w) ]", Target::Web),
+        ("[ Archive (e) ]", Target::Change(Command::Archive)),
+        ("[ Trash (#) ]", Target::Change(Command::Trash)),
+        ("[ Unread (Shift+U) ]", Target::Change(Command::Unread)),
+    ];
+    let mut line = Line::default();
+    let mut used = 0;
+    for (text, target) in buttons {
+        if used > 0 && used + 2 + width(text) > cols {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        if used > 0 {
+            line.spans.push(plain_span("  ", Style::default()));
+            used += 2;
+        }
+        used += width(text);
+        line.spans.push(Span {
+            text: text.into(),
+            style: BUTTON,
+            target: Some(target),
+        });
+    }
+    lines.push(line);
 }
 
 /// Adds `text`, wrapped, with every line after the first indented.

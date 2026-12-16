@@ -347,6 +347,8 @@ async fn fetch_sections<S: Secure>(
 /// What `LIST` says: the All Mail folder and the user's labels.
 pub(crate) struct Folders {
     pub all_mail: String,
+    /// The folder marked `\Trash`, if Gmail shows it over IMAP.
+    pub trash: Option<String>,
     pub labels: Vec<Label>,
 }
 
@@ -361,7 +363,7 @@ pub(crate) async fn list_folders<S: Secure>(
         SyncError::Connection
     };
     let id = session.run_command("LIST \"\" \"*\"").await.map_err(lost)?;
-    let (mut all_mail, mut labels) = (None, Vec::new());
+    let (mut all_mail, mut trash, mut labels) = (None, None, Vec::new());
     loop {
         let Ok(Some(response)) = session.read_response().await else {
             return Err(SyncError::Connection);
@@ -378,6 +380,8 @@ pub(crate) async fn list_folders<S: Secure>(
                 let marked = |wanted: &NameAttribute<'_>| data.name_attributes.contains(wanted);
                 if marked(&NameAttribute::All) {
                     all_mail = Some(data.name.to_string());
+                } else if marked(&NameAttribute::Trash) {
+                    trash = Some(unescape(&data.name));
                 } else if let Some(label) = user_label(data) {
                     labels.push(label);
                 }
@@ -387,6 +391,7 @@ pub(crate) async fn list_folders<S: Secure>(
     }
     Ok(Folders {
         all_mail: all_mail.ok_or(SyncError::NoAllMail)?,
+        trash,
         labels,
     })
 }
