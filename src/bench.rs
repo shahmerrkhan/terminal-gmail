@@ -676,10 +676,9 @@ fn inbox_numbers(work: &Work, key: &DbKey, total: u32) -> Result<InboxNumbers, S
     let busy = scroll_script(&mut o, Some(Duration::from_millis(100)));
     let seconds = began.elapsed().as_secs_f64();
     stop.store(true, Ordering::SeqCst);
-    let wrote = writer
+    writer
         .join()
         .map_err(|_| "the bench writer crashed".to_string())??;
-    let _ = wrote;
     let per_second = written.load(Ordering::SeqCst) as f64 / seconds;
     println!(
         "While a second connection writes ({per_second:.0} messages/s) and the screen refreshes every 100 ms:"
