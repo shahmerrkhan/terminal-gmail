@@ -258,9 +258,7 @@ impl ChangesReport {
             )),
             None => out.push_str("  CHANGEDSINCE at the number after: REFUSED by Gmail\n"),
         }
-        out.push_str(
-            "\nNo message body was fetched, nothing was written, and no ID is printed.\n",
-        );
+        out.push_str("\nNo message body was fetched, nothing was written, and no ID is printed.\n");
         out
     }
 }
@@ -370,8 +368,8 @@ pub async fn run<S: Secure>(
     };
     let before = step!(ids(&mut session, start.exists).await);
     let empty = BTreeSet::new();
-    let rows_at_current = step!(changed_since(&mut session, number, &before, &empty).await)
-        .map(|rows| rows.total);
+    let rows_at_current =
+        step!(changed_since(&mut session, number, &before, &empty).await).map(|rows| rows.total);
 
     say(&format!(
         "Baseline taken: {} messages in All Mail. IDLE is {}.",

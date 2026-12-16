@@ -357,8 +357,8 @@ pub fn scan<R: BufRead>(
                 } else {
                     claim.clean += 1;
                     claim.offset = message.offset;
-                    claim.same_separator = message.separator_number
-                        == Some(matcher.mail(index).msg_id);
+                    claim.same_separator =
+                        message.separator_number == Some(matcher.mail(index).msg_id);
                 }
             }
         }
