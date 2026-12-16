@@ -291,6 +291,7 @@ pub async fn run_pass_for<S: Secure>(
 
 /// The full ID check. Returns false if Gmail's list never matched the folder's
 /// size: then nothing was marked, revived or updated by it.
+#[allow(clippy::too_many_arguments)]
 async fn full_check<S: Secure>(
     session: &mut Session<S>,
     store: &Store,
