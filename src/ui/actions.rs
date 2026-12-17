@@ -19,6 +19,8 @@ pub enum Command {
     Read,
     Unread,
     Spam,
+    /// Out of Trash, to the Inbox (only in the Trash view).
+    Restore,
 }
 
 pub const NOTHING_TO_UNDO: &str = "Nothing to undo.";
@@ -39,6 +41,7 @@ impl Command {
             'I' => Some(Self::Read),
             'U' => Some(Self::Unread),
             '!' => Some(Self::Spam),
+            'm' => Some(Self::Restore),
             _ => None,
         }
     }
@@ -61,6 +64,7 @@ pub fn targets(command: Command, heads: &[MessageHead]) -> (Change, Vec<u64>) {
         Command::Unread => (Change::Read(false), pick(&|h| seen(h) && !is_draft(h))),
         Command::Trash => (Change::Trash, pick(&|_| true)),
         Command::Spam => (Change::Spam, pick(&|_| true)),
+        Command::Restore => (Change::Restore, pick(&|_| true)),
         Command::Archive => (Change::Archive, pick(&|h| h.labels.lines().any(is_inbox))),
         Command::Star if heads.iter().any(starred) => (Change::Star(false), pick(&starred)),
         Command::Star => (
@@ -82,5 +86,6 @@ pub fn done_words(change: &Change) -> &'static str {
         Change::Spam => "Reported as spam. z to undo.",
         Change::Label { on: true, .. } => "Label added. z to undo.",
         Change::Label { on: false, .. } => "Label removed. z to undo.",
+        Change::Restore => "Restored to Inbox. z to undo.",
     }
 }

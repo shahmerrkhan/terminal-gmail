@@ -187,8 +187,10 @@ fn labels_keys_and_clicks_open_views_and_an_empty_label_opens_empty() {
     let mut e = env("keys", 80, 12);
     let side: Vec<String> = e.lines(12).iter().map(|l| l[..19].trim().into()).collect();
     assert_eq!(
-        side[..6],
-        ["Inbox", "Starred", "Sent", "All Mail", "Empty", "Work"]
+        side[..7],
+        [
+            "Inbox", "Starred", "Sent", "All Mail", "Trash", "Empty", "Work"
+        ]
     );
     // Down to `Work` and open it.
     e.keys(&[KeyCode::Char('h')]);
@@ -198,7 +200,7 @@ fn labels_keys_and_clicks_open_views_and_an_empty_label_opens_empty() {
     assert_eq!(e.listed(), [3]);
     assert!(!e.app.sidebar_focused());
     // `Empty` by clicking it.
-    e.click(2, 4);
+    e.click(2, 5);
     assert_eq!(e.app.view(), &View::Label("Empty".into()));
     assert_eq!(e.app.total(), 0);
     assert!(

@@ -152,8 +152,19 @@ pub fn web_url(address: &str, gm_thrid: u64) -> String {
     url.to_string()
 }
 
+/// The address of a conversation in Gmail's Trash on the web.
+pub fn trash_url(address: &str, gm_thrid: u64) -> String {
+    let mut url = url::Url::parse("https://mail.google.com/mail/").expect("a fixed address");
+    url.query_pairs_mut().append_pair("authuser", address);
+    url.set_fragment(Some(&format!("trash/{gm_thrid:x}")));
+    url.to_string()
+}
+
 pub struct Reader {
     pub gm_thrid: u64,
+    /// The mail is from Trash: it is in memory only, and only a restore can
+    /// be asked for.
+    trash: bool,
     subject: String,
     own_address: String,
     heads: Vec<MessageHead>,
@@ -202,6 +213,7 @@ impl Reader {
         };
         let mut reader = Self {
             gm_thrid,
+            trash: src.is_trash(),
             subject: subject.to_string(),
             own_address: own_address.to_string(),
             current: heads.len() - 1,
@@ -344,7 +356,7 @@ impl Reader {
         };
         let mut files = Vec::new();
         text_lines(&mut lines, &subject, BOLD, cols, None, "");
-        button_lines(&mut lines, cols);
+        button_lines(&mut lines, cols, self.trash);
         lines.push(Line::default());
 
         for i in 0..self.heads.len() {
@@ -359,7 +371,8 @@ impl Reader {
             } else {
                 Vec::new()
             };
-            if count > 0 && list.is_empty() && self.asked.insert(id) {
+            // Mail from Trash is never looked up in the database.
+            if count > 0 && list.is_empty() && !self.trash && self.asked.insert(id) {
                 self.wanted.push(id);
             }
             self.open_lines(i, &doc, &list, cols, &mut lines, &mut links, &mut files);
@@ -421,7 +434,7 @@ impl Reader {
         let noun = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
         if list.is_empty() {
             if count > 0 {
-                let why = if self.listed.contains(&message) {
+                let why = if self.listed.contains(&message) || self.trash {
                     "see them in Gmail, w"
                 } else if self.no_names.contains(&message) {
                     "names appear when online"
@@ -430,6 +443,20 @@ impl Reader {
                 };
                 let text = format!("  {} ({why})", noun(count as usize, "attachment"));
                 text_lines(lines, &text, DIM, cols, None, "  ");
+            }
+            return;
+        }
+        if self.trash {
+            // Only the names: nothing in Trash is opened or saved.
+            let text = format!("  {}:", noun(list.len(), "attachment"));
+            text_lines(lines, &text, DIM, cols, None, "  ");
+            for entry in list {
+                let line = format!(
+                    "    {} ({})",
+                    shown_name(&entry.file.name, cols.saturating_sub(24).max(8)),
+                    size_of(entry)
+                );
+                text_lines(lines, &line, DIM, cols, None, "      ");
             }
             return;
         }
@@ -519,7 +546,9 @@ impl Reader {
             text_lines(lines, "  Draft (not sent)", DIM, cols, None, "  ");
         }
         self.file_lines(i, list, cols, lines, files);
-        let notice = if head.body_state == body_state::NONE {
+        let notice = if head.body_state == body_state::LOADING {
+            Some("Loading this message...")
+        } else if head.body_state == body_state::NONE {
             Some("The text of this message is not saved.")
         } else if head.body_state == body_state::PARTLY {
             Some("Some of this message could not be read.")
@@ -530,14 +559,16 @@ impl Reader {
         };
         if let Some(notice) = notice {
             text_lines(lines, notice, BOLD, cols, None, "");
-            text_lines(
-                lines,
-                "[ Open in Gmail (w) ]",
-                BUTTON,
-                cols,
-                Some(Target::Web),
-                "",
-            );
+            if head.body_state != body_state::LOADING {
+                text_lines(
+                    lines,
+                    "[ Open in Gmail (w) ]",
+                    BUTTON,
+                    cols,
+                    Some(Target::Web),
+                    "",
+                );
+            }
         }
         lines.push(Line::default());
 
@@ -1047,15 +1078,22 @@ fn plain_span(text: &str, style: Style) -> Span {
 }
 
 /// The buttons under the subject, on as many lines as they need.
-fn button_lines(lines: &mut Vec<Line>, cols: usize) {
-    let buttons = [
-        ("[ Open in Gmail (w) ]", Target::Web),
-        ("[ Archive (e) ]", Target::Change(Command::Archive)),
-        ("[ Trash (#) ]", Target::Change(Command::Trash)),
-        ("[ Unread (Shift+U) ]", Target::Change(Command::Unread)),
-        ("[ Spam (!) ]", Target::Change(Command::Spam)),
-        ("[ Labels (l) ]", Target::Labels),
-    ];
+fn button_lines(lines: &mut Vec<Line>, cols: usize, trash: bool) {
+    let buttons = if trash {
+        vec![
+            ("[ Restore (m) ]", Target::Change(Command::Restore)),
+            ("[ Open in Gmail (w) ]", Target::Web),
+        ]
+    } else {
+        vec![
+            ("[ Open in Gmail (w) ]", Target::Web),
+            ("[ Archive (e) ]", Target::Change(Command::Archive)),
+            ("[ Trash (#) ]", Target::Change(Command::Trash)),
+            ("[ Unread (Shift+U) ]", Target::Change(Command::Unread)),
+            ("[ Spam (!) ]", Target::Change(Command::Spam)),
+            ("[ Labels (l) ]", Target::Labels),
+        ]
+    };
     let mut line = Line::default();
     let mut used = 0;
     for (text, target) in buttons {

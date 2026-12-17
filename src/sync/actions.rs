@@ -7,6 +7,11 @@
 //! message is found by X-GM-MSGID: the saved UID is only a hint and every
 //! answer is checked.
 //!
+//! A restore (step 14b) is the one change made outside All Mail: it selects
+//! Trash, moves the message to the Inbox, selects All Mail again and checks the
+//! Inbox label. A connection that failed anywhere in that is dropped, so a later
+//! change can never be made in Trash. Nothing here ever expunges or deletes.
+//!
 //! The library hides a refused STORE, so the tagged reply is read here and the
 //! message is then read back. Every command is safe to repeat: a lost reply or
 //! a crash just sends it again. A refusal (Gmail said no, or OK but nothing
@@ -65,6 +70,7 @@ impl From<StoreError> for Trouble {
 /// The selected All Mail folder, and the Trash and Spam folders' names.
 struct Live<S: Secure> {
     session: Session<S>,
+    all_mail: String,
     trash: Option<String>,
     spam: Option<String>,
 }
@@ -85,6 +91,9 @@ pub struct Worker<S: Secure, C> {
     paused_until: i64,
     /// The queue as last seen: how many, and the newest number.
     seen: (u32, i64),
+    /// Told the Gmail ID of each message a restore ended for (restored, or
+    /// found nowhere), before its row leaves the queue.
+    on_restored: Box<dyn FnMut(u64) + Send>,
 }
 
 impl<S, C, F> Worker<S, C>
@@ -117,7 +126,15 @@ where
             failures: 0,
             paused_until: 0,
             seen: (0, 0),
+            on_restored: Box::new(|_| {}),
         }
+    }
+
+    /// Sets who is told when a restore has ended for a message. It is called
+    /// before the change leaves the queue, so the screen never sees the row
+    /// vanish without having been told why.
+    pub fn report_restored(&mut self, report: impl FnMut(u64) + Send + 'static) {
+        self.on_restored = Box::new(report);
     }
 
     /// Sends what is due. `true`: the screen should read the database again.
@@ -160,6 +177,9 @@ where
             match result {
                 Ok(done) => {
                     self.failures = 0;
+                    if matches!(done, Done::Restored | Done::NotRestorable) {
+                        (self.on_restored)(queued.msgid);
+                    }
                     self.store
                         .finish_change(self.account_id, &queued, &done, self.clock.now())?;
                 }
@@ -227,11 +247,17 @@ where
                 .map_err(|_| Trouble::Later)?;
             Ok::<_, Trouble>(folders)
         };
-        let Folders { trash, spam, .. } = timeout(IO_TIMEOUT, selected)
+        let Folders {
+            all_mail,
+            trash,
+            spam,
+            ..
+        } = timeout(IO_TIMEOUT, selected)
             .await
             .map_err(|_| Trouble::Later)??;
         Ok(Live {
             session,
+            all_mail,
             trash,
             spam,
         })
@@ -244,19 +270,26 @@ where
             match apply(&mut live, queued).await {
                 Ok(Done::Gone) | Err(Trouble::Later) => {}
                 other => {
-                    self.live = Some(live);
+                    // A restore that failed may have left the connection in
+                    // Trash: it is never kept.
+                    if !(restores(&queued.change) && other.is_err()) {
+                        self.live = Some(live);
+                    }
                     return other;
                 }
             }
         }
         let mut live = self.open().await?;
         let result = apply(&mut live, queued).await;
-        if !matches!(result, Err(Trouble::Later)) {
+        if !matches!(result, Err(Trouble::Later)) && !(restores(&queued.change) && result.is_err())
+        {
             self.live = Some(live);
         }
         // A message to be moved that has left All Mail is where it should be.
+        // A message to be restored that is in neither folder cannot be.
         match result {
             Ok(Done::Gone) if moves(&queued.change) => Ok(Done::Trashed),
+            Ok(Done::Gone) if restores(&queued.change) => Ok(Done::NotRestorable),
             other => other,
         }
     }
@@ -265,6 +298,11 @@ where
 /// Does the change take the message out of All Mail?
 fn moves(change: &Change) -> bool {
     matches!(change, Change::Trash | Change::Spam)
+}
+
+/// Is the change a restore from Trash?
+fn restores(change: &Change) -> bool {
+    matches!(change, Change::Restore)
 }
 
 /// A name as an IMAP quoted string. Control characters are refused.
@@ -280,6 +318,9 @@ fn quoted(name: &str) -> Result<String, Trouble> {
 
 /// Finds the message, sends the change and reads the message back.
 async fn apply<S: Secure>(live: &mut Live<S>, queued: &Queued) -> Result<Done, Trouble> {
+    if restores(&queued.change) {
+        return restore(live, queued).await;
+    }
     let session = &mut live.session;
     let Some(uid) = find(session, queued).await? else {
         return Ok(Done::Gone);
@@ -308,6 +349,7 @@ async fn apply<S: Secure>(live: &mut Live<S>, queued: &Queued) -> Result<Done, T
             let sign = if *on { '+' } else { '-' };
             format!("UID STORE {uid} {sign}X-GM-LABELS ({})", quoted(name)?)
         }
+        Change::Restore => return Err(Trouble::Refused),
         Change::Trash | Change::Spam => {
             let folder = match queued.change {
                 Change::Spam => &live.spam,
@@ -326,6 +368,28 @@ async fn apply<S: Secure>(live: &mut Live<S>, queued: &Queued) -> Result<Done, T
         };
     }
 
+    let (flags, labels) = read_back(session, uid, queued.msgid).await?;
+    let changed = match &queued.change {
+        Change::Read(on) => (flags & flag::SEEN != 0) == *on,
+        Change::Star(on) => (flags & flag::FLAGGED != 0) == *on,
+        Change::Archive => !labels.lines().any(is_inbox),
+        Change::Label { name, on } => labels.lines().any(|l| unescape(l) == *name) == *on,
+        Change::Trash | Change::Spam | Change::Restore => false,
+    };
+    if changed {
+        Ok(Done::Accepted { flags, labels, uid })
+    } else {
+        Err(Trouble::Refused)
+    }
+}
+
+/// Reads the flags and labels of the message at `uid`, checking its ID. No
+/// answer about it: it may have just left, and the next try finds out.
+async fn read_back<S: Secure>(
+    session: &mut Session<S>,
+    uid: u32,
+    msgid: u64,
+) -> Result<(i64, String), Trouble> {
     let mut seen = None;
     {
         let read = session.uid_fetch(uid.to_string(), "(X-GM-MSGID FLAGS X-GM-LABELS)");
@@ -339,25 +403,65 @@ async fn apply<S: Secure>(live: &mut Live<S>, queued: &Queued) -> Result<Done, T
             .map_err(|_| Trouble::Later)?
         {
             let fetch = item.map_err(|_| Trouble::Later)?;
-            if fetch.gmail_msg_id() == Some(&queued.msgid) {
+            if fetch.gmail_msg_id() == Some(&msgid) {
                 seen = Some((flags_of(&fetch), labels_of(&fetch)));
             }
         }
     }
-    // No answer about it: it may have just left. The next try finds out.
-    let (flags, labels) = seen.ok_or(Trouble::Later)?;
-    let changed = match &queued.change {
-        Change::Read(on) => (flags & flag::SEEN != 0) == *on,
-        Change::Star(on) => (flags & flag::FLAGGED != 0) == *on,
-        Change::Archive => !labels.lines().any(is_inbox),
-        Change::Label { name, on } => labels.lines().any(|l| unescape(l) == *name) == *on,
-        Change::Trash | Change::Spam => false,
-    };
-    if changed {
-        Ok(Done::Accepted { flags, labels, uid })
-    } else {
-        Err(Trouble::Refused)
+    seen.ok_or(Trouble::Later)
+}
+
+/// Selects a folder to change things in. Gmail saying no is a refusal; a
+/// lost connection or a timeout is not.
+async fn select<S: Secure>(session: &mut Session<S>, name: &str) -> Result<(), Trouble> {
+    match timeout(IO_TIMEOUT, session.select(name)).await {
+        Err(_) => Err(Trouble::Later),
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(async_imap::error::Error::No(_))) => Err(Trouble::Refused),
+        Ok(Err(_)) => Err(Trouble::Later),
     }
+}
+
+/// Moves the message out of Trash to the Inbox (step 14b) and checks that it
+/// has the Inbox label in All Mail. Every step is safe to repeat: a message
+/// not in Trash is looked for in All Mail. `Done::Gone`: in neither.
+async fn restore<S: Secure>(live: &mut Live<S>, queued: &Queued) -> Result<Done, Trouble> {
+    // No Trash folder over IMAP (a Gmail setting): kept and tried again.
+    let trash = live.trash.clone().ok_or(Trouble::Refused)?;
+    let all_mail = live.all_mail.clone();
+    let session = &mut live.session;
+    select(session, &trash).await?;
+    // The saved UID belongs to All Mail: the message is searched by its ID.
+    let in_trash = search(session, queued.msgid).await?;
+    if let Some(uid) = in_trash {
+        command(session, &format!("UID MOVE {uid} \"INBOX\""), |_| {}).await?;
+    }
+    select(session, &all_mail).await?;
+    let Some(uid) = search(session, queued.msgid).await? else {
+        return if in_trash.is_some() {
+            Err(Trouble::Refused)
+        } else {
+            Ok(Done::Gone)
+        };
+    };
+    let (_, labels) = read_back(session, uid, queued.msgid).await?;
+    if labels.lines().any(is_inbox) {
+        return Ok(Done::Restored);
+    }
+    // The plain form first; if the label is still missing, the quoted form
+    // (how Gmail writes it) once. That is how the Inbox label was put back in
+    // the real run of step 4.
+    for query in [
+        format!("UID STORE {uid} +X-GM-LABELS (\\Inbox)"),
+        format!("UID STORE {uid} +X-GM-LABELS (\"\\\\Inbox\")"),
+    ] {
+        command(session, &query, |_| {}).await?;
+        let (_, labels) = read_back(session, uid, queued.msgid).await?;
+        if labels.lines().any(is_inbox) {
+            return Ok(Done::Restored);
+        }
+    }
+    Err(Trouble::Refused)
 }
 
 /// The UID of the message in All Mail. `None` only when Gmail answered that it
@@ -464,7 +568,11 @@ pub struct Spawn {
 
 /// Starts the thread. It ends when the screen asks to quit. `changed` is
 /// called when the screen should read the database again.
-pub fn spawn(args: Spawn, mut changed: impl FnMut() + Send + 'static) -> std::io::Result<()> {
+pub fn spawn(
+    args: Spawn,
+    mut changed: impl FnMut() + Send + 'static,
+    restored: impl FnMut(u64) + Send + Clone + 'static,
+) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("actions".into())
         .spawn(move || {
@@ -494,7 +602,7 @@ pub fn spawn(args: Spawn, mut changed: impl FnMut() + Send + 'static) -> std::io
                 if worker.is_none() && control.has_writer() {
                     match Store::open(&db_path, &key) {
                         Ok(store) => {
-                            worker = Some(Worker::new(
+                            let mut new = Worker::new(
                                 store,
                                 account_id,
                                 limits.clone(),
@@ -502,7 +610,9 @@ pub fn spawn(args: Spawn, mut changed: impl FnMut() + Send + 'static) -> std::io
                                 counter.clone(),
                                 control.clone(),
                                 &connect,
-                            ));
+                            );
+                            new.report_restored(restored.clone());
+                            worker = Some(new);
                         }
                         Err(error) => log::error!("actions: database: {error}"),
                     }

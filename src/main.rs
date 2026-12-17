@@ -390,6 +390,24 @@ fn open_screen(
     if writer.is_some() {
         control.set_writer();
     }
+    let trash = sync::trash::spawn(
+        sync::trash::Spawn {
+            db_path: db_path.clone(),
+            key: key.clone(),
+            address: address.clone(),
+            password: password.clone(),
+            account_id,
+            limits: limits.clone(),
+            control: control.clone(),
+        },
+        {
+            let to_screen = to_screen.clone();
+            move |event| {
+                let _ = to_screen.send(ui::Msg::Trash(event));
+            }
+        },
+    )
+    .map_err(thread_error)?;
     let downloads = sync::attachments::spawn(
         sync::attachments::Spawn {
             db_path: db_path.clone(),
@@ -417,8 +435,14 @@ fn open_screen(
             limits: limits.clone(),
             control: control.clone(),
         },
-        move || {
-            let _ = sent.send(sync::runner::SyncMsg::Changed);
+        {
+            let sent = sent.clone();
+            move || {
+                let _ = sent.send(sync::runner::SyncMsg::Changed);
+            }
+        },
+        move |msgid| {
+            let _ = sent.send(sync::runner::SyncMsg::Restored(msgid));
         },
     )
     .map_err(thread_error)?;
@@ -450,6 +474,7 @@ fn open_screen(
             started: started_at(),
             downloads,
             copies,
+            trash,
         },
         &from_threads,
     );

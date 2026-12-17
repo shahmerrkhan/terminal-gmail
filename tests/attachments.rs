@@ -1043,6 +1043,7 @@ fn attachments_child() {
     let control = Control::new();
     let (to_screen, from_threads) = terminal_gmail::ui::channel();
     let (downloads, _requests) = std::sync::mpsc::channel();
+    let (trash, _trash_requests) = std::sync::mpsc::channel();
     terminal_gmail::ui::spawn_input(to_screen.clone()).unwrap();
     terminal_gmail::ui::spawn_signals(control.clone(), to_screen).unwrap();
     fs::write(dir.join("ready"), "1").unwrap();
@@ -1057,6 +1058,7 @@ fn attachments_child() {
             started: Instant::now(),
             downloads,
             copies: TempCopies::new(place),
+            trash,
         },
         &from_threads,
     )

@@ -53,6 +53,9 @@ pub enum SyncMsg {
     Changed,
     /// The thread has ended (also after a crash).
     Ended,
+    /// A restore from Trash has ended for this message (restored, or found
+    /// nowhere). Sent before the change leaves the queue.
+    Restored(u64),
 }
 
 /// Flags the screen sets and the sync thread reads.

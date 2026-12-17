@@ -206,3 +206,19 @@ As reported by the owner. Counts and findings only.
 - A custom label added on the web was caught by the 30 s timed check.
 - Not checked: nested and empty labels, label removal, `\Sent` on All Mail rows, whether every label on a mail matches a `LIST` name. See `manual-checks.md`.
 
+## Step 14b, not yet confirmed
+
+The fake server's Trash (tests/fake_imap/mod.rs) is built on guesses. Nothing here has been seen on real Gmail. Check each in the manual checks M1 to M10 and write the answer here (shapes and counts only, never mail).
+
+- `EXAMINE` and `SELECT` of the folder marked `\Trash` answer like any other folder: `EXISTS`, `UIDVALIDITY`, `HIGHESTMODSEQ`.
+- `UID FETCH 1:* (X-GM-MSGID X-GM-THRID INTERNALDATE)` works in Trash and lists every message.
+- Trash has its own UIDs and UIDVALIDITY, not those of All Mail.
+- `UID SEARCH X-GM-MSGID n` finds a message in Trash, and finds nothing for a message that is not there (it answers `* SEARCH` with no numbers).
+- `UID MOVE uid "INBOX"` out of Trash works, and is answered with an `EXPUNGE` line for Trash.
+- Whether that move adds the Inbox label. If not, `+X-GM-LABELS (\Inbox)` afterwards does (the plain form first, the quoted form `"\\Inbox"` if still missing).
+- A moved message shows up in All Mail with a new UID, a higher change number, and the Inbox label.
+- Whether a message that was trashed and restored keeps its other labels.
+- Whether a restore moves Gmail's change number, or only All Mail's size, so the next catch-up pass finds it (the pass checks the size and does a full ID check when it differs).
+- The open web address for a conversation in Trash is `#trash/<thread id in hex>`.
+- A purged message is simply gone from Trash (not marked `\Deleted`).
+- The quoted word `INBOX` is the right name for the Inbox folder in `UID MOVE`.

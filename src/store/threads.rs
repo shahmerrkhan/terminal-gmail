@@ -80,6 +80,9 @@ pub enum View {
     AllMail,
     /// A user label, by its raw name (see `labels.rs`).
     Label(String),
+    /// Gmail's Trash, kept in memory only (step 14b). The database has
+    /// nothing for it.
+    Trash,
 }
 
 /// The SQL for one view: the tables (the conversation row is `t`), the
@@ -109,6 +112,7 @@ impl View {
             Self::Starred => plain("t.starred = 1 AND ?2 IS NULL", Value::Null),
             Self::Sent => plain("t.sent = 1 AND ?2 IS NULL", Value::Null),
             Self::AllMail => plain("?2 IS NULL", Value::Null),
+            Self::Trash => plain("0 = 1 AND ?2 IS NULL", Value::Null),
             Self::Label(name) => Query {
                 from: "thread_labels l JOIN threads t
                          ON t.account_id = l.account_id AND t.gm_thrid = l.gm_thrid",
@@ -293,6 +297,7 @@ mod tests {
         CREATE TRIGGER threads_after_update AFTER UPDATE ON messages BEGIN SELECT 1; END;
         CREATE TRIGGER threads_after_move AFTER UPDATE ON messages BEGIN SELECT 1; END;
         CREATE TRIGGER threads_after_delete AFTER DELETE ON messages BEGIN SELECT 1; END;
+        DROP TRIGGER actions_after_message_delete;
         DROP TABLE actions;
         ALTER TABLE messages DROP COLUMN pending_set;
         ALTER TABLE messages DROP COLUMN pending_clear;
