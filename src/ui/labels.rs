@@ -246,19 +246,34 @@ fn put(area: Rect, line: u16, text: &str, style: Style, buf: &mut Buffer) {
 
 /// The error box for one label. It names the label.
 pub fn render_failed(failed: &Failed, screen: Rect, height: u16, buf: &mut Buffer) {
-    let what = if failed.on {
-        "added to"
-    } else {
-        "removed from"
-    };
     let n = failed.conversations;
     let s = if n == 1 { "" } else { "s" };
-    let lines = [
-        format!("Not {what} {n} conversation{s}:"),
-        format!("  {}", display_clean(&display_name(&failed.label))),
-        "Gmail has no label of this name any more.".to_string(),
-        "Press Enter or Esc.".to_string(),
-    ];
+    let (title, lines) = if failed.restore {
+        (
+            " Restore error ",
+            [
+                format!("Could not restore {n} conversation{s}."),
+                "Gmail no longer has the mail in Trash.".to_string(),
+                "It may have been deleted for good.".to_string(),
+                "Press Enter or Esc.".to_string(),
+            ],
+        )
+    } else {
+        let what = if failed.on {
+            "added to"
+        } else {
+            "removed from"
+        };
+        (
+            " Label error ",
+            [
+                format!("Not {what} {n} conversation{s}:"),
+                format!("  {}", display_clean(&display_name(&failed.label))),
+                "Gmail has no label of this name any more.".to_string(),
+                "Press Enter or Esc.".to_string(),
+            ],
+        )
+    };
     let w = screen.width.min(50);
     let h = height.min(6);
     if w < 6 || h < 3 {
@@ -271,7 +286,7 @@ pub fn render_failed(failed: &Failed, screen: Rect, height: u16, buf: &mut Buffe
         h,
     );
     frame(area, buf);
-    put(area, 0, " Label error ", BOX, buf);
+    put(area, 0, title, BOX, buf);
     for (row, line) in (1..h - 1).zip(&lines) {
         put(area, row, line, BOX, buf);
     }

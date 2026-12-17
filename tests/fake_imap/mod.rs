@@ -190,11 +190,13 @@ impl Default for GmailOptions {
     }
 }
 
-/// The two folders the fake can select.
+/// The folders the fake can select.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FakeFolder {
     Inbox,
     AllMail,
+    /// Step 14b. GUESS: everything about it (see `gmail_reply`).
+    Trash,
 }
 
 pub struct GmailMessage {
@@ -203,6 +205,9 @@ pub struct GmailMessage {
     /// The UID in INBOX, if the message is in the inbox. A different number
     /// space from `all_uid`.
     pub inbox_uid: Option<u32>,
+    /// The UID in Trash while the message is there. A different number space
+    /// from `all_uid`.
+    pub trash_uid: u32,
     pub msg_id: u64,
     /// The Gmail conversation ID (X-GM-THRID). Confirmed by a real Gmail run
     /// (step 5): FETCH answers `X-GM-THRID n`, a reply shares the thread ID of
@@ -272,6 +277,7 @@ impl GmailMessage {
         Self {
             all_uid,
             inbox_uid: None,
+            trash_uid: 0,
             msg_id,
             thread_id,
             in_inbox: false,
@@ -376,6 +382,20 @@ pub struct GmailState {
     pub ignore_changes: Vec<u64>,
     /// This many changes are made and then the connection ends with no answer.
     pub lose_replies: u32,
+    /// Step 14b, all GUESS. The name of the folder marked `\Trash`.
+    pub trash_name: &'static str,
+    /// `LIST` shows no `\Trash` folder and it cannot be selected.
+    pub hide_trash: bool,
+    /// The UIDVALIDITY that Trash reports.
+    pub trash_validity: u32,
+    /// A move out of Trash to the Inbox adds the Inbox label. GUESS: on.
+    pub move_adds_inbox: bool,
+    /// Adding the Inbox label with STORE is refused (other changes are not).
+    pub refuse_inbox_label: bool,
+    /// Every command that could write while Trash was selected, other than the
+    /// move to the Inbox: there should never be one.
+    pub trash_writes: Vec<String>,
+    next_trash_uid: u32,
     epoch: u64,
     dead_before: u64,
     silent_before: u64,
@@ -559,8 +579,51 @@ impl GmailState {
             .iter()
             .position(|m| m.msg_id == msg_id)
             .unwrap();
-        let m = self.messages.remove(at);
+        let mut m = self.messages.remove(at);
+        m.in_inbox = false;
+        m.inbox_uid = None;
+        m.trash_uid = self.next_trash_uid;
+        self.next_trash_uid += 1;
         self.trash.push(m);
+    }
+
+    /// A message that is in Trash and was never in All Mail here. `minutes`
+    /// decides its date: a higher number is newer.
+    pub fn add_trashed(&mut self, msg_id: u64, thread_id: u64, minutes: u32) {
+        let mut m = GmailMessage::simple(0, msg_id, thread_id);
+        m.internal_date = format!(
+            "{:02}-Nov-2026 {:02}:{:02}:00 +0000",
+            1 + (minutes / 1440) % 28,
+            (minutes / 60) % 24,
+            minutes % 60
+        );
+        m.trash_uid = self.next_trash_uid;
+        self.next_trash_uid += 1;
+        self.trash.push(m);
+    }
+
+    /// The message in Trash with this ID.
+    pub fn trashed(&mut self, msg_id: u64) -> &mut GmailMessage {
+        self.trash.iter_mut().find(|m| m.msg_id == msg_id).unwrap()
+    }
+
+    /// Gmail purges the message from Trash for good.
+    pub fn purge(&mut self, msg_id: u64) {
+        self.trash.retain(|m| m.msg_id != msg_id);
+    }
+
+    /// Trash is reset: every UID in it changes and UIDVALIDITY moves.
+    pub fn renumber_trash(&mut self) {
+        self.trash_validity += 1;
+        for m in &mut self.trash {
+            m.trash_uid = self.next_trash_uid;
+            self.next_trash_uid += 1;
+        }
+    }
+
+    /// Does a message with this ID sit in Trash?
+    pub fn is_trashed(&self, msg_id: u64) -> bool {
+        self.trash.iter().any(|m| m.msg_id == msg_id)
     }
 
     /// The message is back in All Mail, with a new UID.
@@ -667,6 +730,13 @@ pub fn start_gmail(options: GmailOptions) -> GmailFake {
         refuse_changes: Vec::new(),
         ignore_changes: Vec::new(),
         lose_replies: 0,
+        trash_name: "[Gmail]/Bin",
+        hide_trash: false,
+        trash_validity: 7,
+        move_adds_inbox: true,
+        refuse_inbox_label: false,
+        trash_writes: Vec::new(),
+        next_trash_uid: 700,
         epoch: 0,
         dead_before: 0,
         silent_before: 0,
@@ -876,7 +946,7 @@ fn visible(st: &GmailState, folder: FakeFolder) -> Vec<(u32, usize)> {
         .iter()
         .enumerate()
         .filter_map(|(i, m)| match folder {
-            FakeFolder::AllMail => Some((m.all_uid, i)),
+            FakeFolder::AllMail | FakeFolder::Trash => Some((m.all_uid, i)),
             FakeFolder::Inbox => m.inbox_uid.map(|u| (u, i)),
         })
         .collect();
@@ -1130,10 +1200,9 @@ fn change_reply(
     let ok = format!("{tag} OK Success\r\n");
     if upper.starts_with("UID MOVE ") {
         let folder_name = parse_quoted(rest);
-        if !matches!(
-            folder_name.first().map(String::as_str),
-            Some("[Gmail]/Bin" | "[Gmail]/Spam")
-        ) {
+        if !matches!(folder_name.first().map(String::as_str), Some(name)
+            if name == st.trash_name || name == "[Gmail]/Spam")
+        {
             return Some(format!("{tag} NO [TRYCREATE] No folder\r\n"));
         }
         let Some((i, id)) = found else {
@@ -1190,7 +1259,88 @@ fn change_reply(
     ))
 }
 
+/// Step 14b. While Trash is selected, its mail is swapped in as the folder's
+/// mail (with its own UIDs) and the usual FETCH, SEARCH and so on answer for
+/// it. Nothing may write there but a move to the Inbox; anything else that
+/// could is recorded in `trash_writes` and not done. GUESS: all of this.
 fn gmail_reply(
+    tag: &str,
+    rest: &str,
+    upper: &str,
+    options: &GmailOptions,
+    st: &mut GmailState,
+    conn: &mut Conn,
+) -> String {
+    if conn.selected != Some(FakeFolder::Trash) || !upper.starts_with("UID ") {
+        let is_write = ["EXPUNGE", "CLOSE", "DELETE"]
+            .iter()
+            .any(|word| upper.starts_with(word));
+        if conn.selected == Some(FakeFolder::Trash) && is_write {
+            st.trash_writes.push(rest.to_string());
+        }
+        return gmail_reply_in(tag, rest, upper, options, st, conn);
+    }
+    if upper.starts_with("UID MOVE ") {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let uid: u32 = words.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);
+        let ok = format!("{tag} OK Success\r\n");
+        if parse_quoted(rest).first().map(String::as_str) != Some("INBOX") {
+            st.trash_writes.push(rest.to_string());
+            return format!("{tag} NO [TRYCREATE] No folder\r\n");
+        }
+        let Some(at) = st.trash.iter().position(|m| m.trash_uid == uid) else {
+            return ok;
+        };
+        let id = st.trash[at].msg_id;
+        if st.refuse_changes.contains(&id) {
+            return format!("{tag} NO [CANNOT] refused\r\n");
+        }
+        if st.ignore_changes.contains(&id) {
+            return ok;
+        }
+        let mut m = st.trash.remove(at);
+        let top = st
+            .messages
+            .iter()
+            .chain(&st.trash)
+            .map(|x| x.all_uid)
+            .max()
+            .unwrap_or(0);
+        m.all_uid = top + 1;
+        m.trash_uid = 0;
+        st.modseq += 1;
+        m.modseq = st.modseq;
+        if st.move_adds_inbox {
+            m.in_inbox = true;
+            m.inbox_uid = Some(st.next_inbox_uid);
+            st.next_inbox_uid += 1;
+        }
+        st.messages.push(m);
+        return format!("* {} EXPUNGE\r\n{ok}", at + 1);
+    }
+    if upper.starts_with("UID STORE ")
+        || upper.starts_with("UID COPY ")
+        || upper.starts_with("UID EXPUNGE")
+    {
+        st.trash_writes.push(rest.to_string());
+        return format!("{tag} NO [CANNOT] not in the test fake's Trash\r\n");
+    }
+    // Reads: the Trash mail takes the place of All Mail, UIDs included.
+    std::mem::swap(&mut st.messages, &mut st.trash);
+    for m in &mut st.messages {
+        std::mem::swap(&mut m.all_uid, &mut m.trash_uid);
+    }
+    conn.selected = Some(FakeFolder::AllMail);
+    let reply = gmail_reply_in(tag, rest, upper, options, st, conn);
+    conn.selected = Some(FakeFolder::Trash);
+    for m in &mut st.messages {
+        std::mem::swap(&mut m.all_uid, &mut m.trash_uid);
+    }
+    std::mem::swap(&mut st.messages, &mut st.trash);
+    reply
+}
+
+fn gmail_reply_in(
     tag: &str,
     rest: &str,
     upper: &str,
@@ -1227,6 +1377,14 @@ fn gmail_reply(
         } else {
             "* LIST (\\HasNoChildren \\Junk) \"/\" \"[Gmail]/Spam\"\r\n"
         };
+        let bin = if st.hide_trash {
+            String::new()
+        } else {
+            format!(
+                "* LIST (\\HasNoChildren \\Trash) \"/\" \"{}\"\r\n",
+                st.trash_name
+            )
+        };
         format!(
             "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
              * LIST (\\Noselect \\HasChildren) \"/\" \"[Gmail]\"\r\n\
@@ -1236,8 +1394,7 @@ fn gmail_reply(
              * LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Sent Mail\"\r\n\
              {junk}\
              * LIST (\\Flagged \\HasNoChildren) \"/\" \"[Gmail]/Starred\"\r\n\
-             * LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Bin\"\r\n\
-             {user}{tag} {end} Success\r\n",
+             {bin}{user}{tag} {end} Success\r\n",
             options.all_mail_name
         )
     } else if upper.starts_with("STATUS ") {
@@ -1260,8 +1417,15 @@ fn gmail_reply(
             (FakeFolder::Inbox, inbox_count)
         } else if name == options.all_mail_name {
             (FakeFolder::AllMail, all_count)
+        } else if name == st.trash_name && !st.hide_trash {
+            (FakeFolder::Trash, st.trash.len() as u32)
         } else {
             return format!("{tag} NO [NONEXISTENT] Unknown Mailbox\r\n");
+        };
+        let validity = if picked == FakeFolder::Trash {
+            st.trash_validity
+        } else {
+            options.uid_validity
         };
         conn.selected = Some(picked);
         let mode = if upper.starts_with("SELECT ") {
@@ -1273,7 +1437,7 @@ fn gmail_reply(
             "* {count} EXISTS\r\n* FLAGS (\\Seen)\r\n\
              * OK [UIDVALIDITY {}] ok\r\n* OK [HIGHESTMODSEQ {}] ok\r\n\
              {tag} OK [{mode} completed\r\n",
-            options.uid_validity, st.modseq
+            validity, st.modseq
         )
     } else if (options.refuse_raw_search && upper.starts_with("UID SEARCH X-GM-RAW"))
         || st.refuse_category.is_some_and(|word| {
@@ -1425,6 +1589,7 @@ fn gmail_reply(
         let refused = (!add && options.refuse_removal)
             || add
                 && (options.refuse_restore
+                    || st.refuse_inbox_label
                     || (options.refuse_restore_atom && form == LabelForm::Atom));
         if refused {
             return format!("{tag} NO [SERVERBUG] try later\r\n");

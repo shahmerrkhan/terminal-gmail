@@ -6,7 +6,7 @@
 //! goes through `messages::gmail_id_to_i64` (a checked conversion) before it is
 //! stored. An ID that does not fit is refused, never wrapped.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use super::StoreError;
 
@@ -919,6 +919,58 @@ const MIGRATIONS: &[&str] = &[
         restate_labelled!("OLD.account_id", "OLD.gm_msgid"),
         " END;"
     ),
+    // 12: step 14b, restoring mail from Trash. A restore may be for a message
+    // this computer never stored, so `actions` loses its foreign key to
+    // `messages` (SQLite cannot drop one in place: the table is rebuilt) and
+    // gains `gm_thrid`, filled for restores only. Kind 7 is a restore. The
+    // rows are copied with their numbers, and the number counter is carried
+    // over, so an old row number is never used again. The cascade the old
+    // key gave is kept for every change except a restore by a trigger.
+    concat!(
+        "CREATE TABLE actions_new (
+             id         INTEGER PRIMARY KEY AUTOINCREMENT,
+             account_id INTEGER NOT NULL,
+             gm_msgid   INTEGER NOT NULL,
+             grp        INTEGER NOT NULL,
+             kind       INTEGER NOT NULL,
+             value      INTEGER NOT NULL,
+             ready_at   INTEGER NOT NULL,
+             retry_at   INTEGER NOT NULL DEFAULT 0,
+             refusals   INTEGER NOT NULL DEFAULT 0,
+             held       INTEGER NOT NULL DEFAULT 0,
+             label      TEXT NOT NULL DEFAULT '',
+             failed     INTEGER NOT NULL DEFAULT 0,
+             gm_thrid   INTEGER,
+             FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
+         );
+         INSERT INTO actions_new
+             (id, account_id, gm_msgid, grp, kind, value, ready_at, retry_at, refusals,
+              held, label, failed)
+         SELECT id, account_id, gm_msgid, grp, kind, value, ready_at, retry_at, refusals,
+                held, label, failed
+           FROM actions ORDER BY id;
+         DELETE FROM sqlite_sequence WHERE name = 'actions_new';
+         INSERT INTO sqlite_sequence (name, seq)
+             SELECT 'actions_new', seq FROM sqlite_sequence WHERE name = 'actions';
+         DROP TABLE actions;
+         ALTER TABLE actions_new RENAME TO actions;
+         CREATE INDEX actions_by_message
+             ON actions (account_id, gm_msgid, kind, label, id);
+         CREATE TRIGGER actions_after_insert AFTER INSERT ON actions BEGIN ",
+        restate_labelled!("NEW.account_id", "NEW.gm_msgid"),
+        " END;
+         CREATE TRIGGER actions_after_update AFTER UPDATE OF refusals, held, failed
+             ON actions BEGIN ",
+        restate_labelled!("NEW.account_id", "NEW.gm_msgid"),
+        " END;
+         CREATE TRIGGER actions_after_delete AFTER DELETE ON actions BEGIN ",
+        restate_labelled!("OLD.account_id", "OLD.gm_msgid"),
+        " END;
+         CREATE TRIGGER actions_after_message_delete AFTER DELETE ON messages BEGIN
+             DELETE FROM actions
+              WHERE account_id = OLD.account_id AND gm_msgid = OLD.gm_msgid AND kind != 7;
+         END;"
+    ),
 ];
 
 pub fn latest_version() -> u32 {
@@ -944,8 +996,24 @@ fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreE
     if found > known {
         return Err(StoreError::NewerSchema { found, known });
     }
+    apply_from(conn, migrations, found)
+}
+
+/// Runs the upgrades after number `found`. Each one starts by taking the
+/// write lock and reading the version again: another copy of the app may have
+/// done this step since `found` was read (the database is opened before the
+/// writer lock is taken), and a rebuild must not run twice.
+fn apply_from(conn: &mut Connection, migrations: &[&str], found: u32) -> Result<(), StoreError> {
+    let known = migrations.len() as u32;
     for (index, sql) in migrations.iter().enumerate().skip(found as usize) {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = current_version(&tx)?;
+        if now > known {
+            return Err(StoreError::NewerSchema { found: now, known });
+        }
+        if now as usize > index {
+            continue;
+        }
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", index as u32 + 1)?;
         tx.commit()?;
@@ -1068,6 +1136,234 @@ mod tests {
         let mut conn = old_database(false);
         migrate(&mut conn).unwrap();
         assert_eq!(secret_names(&conn), vec!["app_password"]);
+    }
+
+    /// Every row of a query, each column written out.
+    fn dump(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let n = stmt.column_count();
+        stmt.query_map([], |row| {
+            Ok((0..n)
+                .map(|i| format!("{:?}", row.get_ref(i).unwrap()))
+                .collect::<Vec<_>>()
+                .join("|"))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    const OLD_ACTIONS: &str = "SELECT id, account_id, gm_msgid, grp, kind, value, ready_at, \
+        retry_at, refusals, held, label, failed FROM actions ORDER BY id";
+    const PENDING: &str = "SELECT gm_msgid, pending_set, pending_clear, pending_archived, \
+        pending_trashed, pending_mark, pending_label_add, pending_label_remove \
+        FROM messages ORDER BY gm_msgid";
+    const SHOWN: &str = "SELECT gm_thrid, subject, msg_count, unread_count, in_inbox, marker \
+        FROM threads ORDER BY gm_thrid";
+
+    /// A version 11 database with unsent changes of every kind: held, refused,
+    /// waiting to retry and failed ones, several groups, and a highest row
+    /// number that was used and then deleted.
+    fn version_11_with_changes() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..11]).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO accounts (email) VALUES ('a@example.test');
+               INSERT INTO messages (account_id, gm_msgid, gm_thrid, subject, labels, flags)
+               VALUES (1, 1, 10, 'one', '\\Inbox' || char(10) || 'Work', 0),
+                      (1, 2, 20, 'two', '\\Inbox', 1),
+                      (1, 3, 30, 'three', 'Work', 0);
+               INSERT INTO actions
+                   (id, account_id, gm_msgid, grp, kind, value, ready_at, retry_at,
+                    refusals, held, label, failed)
+               VALUES (1, 1, 1, 1, 1, 1, 100, 0, 0, 0, '', 0),
+                      (2, 1, 1, 1, 2, 1, 100, 0, 0, 0, '', 0),
+                      (3, 1, 2, 2, 3, 1, 100, 0, 0, 0, '', 0),
+                      (4, 1, 2, 3, 4, 1, 100, 0, 5, 0, '', 0),
+                      (5, 1, 3, 4, 5, 1, 100, 0, 0, 1, '', 0),
+                      (6, 1, 3, 5, 6, 1, 100, 0, 0, 0, 'New', 0),
+                      (7, 1, 1, 5, 6, 0, 100, 0, 0, 0, 'Work', 0),
+                      (8, 1, 2, 6, 6, 1, 100, 900, 2, 0, 'Gone', 1),
+                      (9, 1, 3, 7, 1, 0, 100, 0, 0, 0, '', 0);
+               DELETE FROM actions WHERE id = 9;"#,
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn trash_migration_12_keeps_every_unsent_change_and_what_the_screen_shows() {
+        let mut conn = version_11_with_changes();
+        let (actions, pending, shown) = (
+            dump(&conn, OLD_ACTIONS),
+            dump(&conn, PENDING),
+            dump(&conn, SHOWN),
+        );
+        assert_eq!(actions.len(), 8);
+        let next = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT id FROM actions WHERE failed = 0 AND ready_at < 200 AND retry_at <= 200
+                 ORDER BY id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let first = next(&conn);
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 12);
+        assert_eq!(dump(&conn, OLD_ACTIONS), actions);
+        assert_eq!(dump(&conn, PENDING), pending);
+        assert_eq!(dump(&conn, SHOWN), shown);
+        assert_eq!(next(&conn), first);
+        let thread_ids: i64 = conn
+            .query_row("SELECT count(gm_thrid) FROM actions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(thread_ids, 0, "NULL on every old row");
+        assert!(dump(&conn, "PRAGMA foreign_key_check").is_empty());
+        // The row number that was used and deleted is not used again.
+        conn.execute(
+            "INSERT INTO actions (account_id, gm_msgid, grp, kind, value, ready_at)
+             VALUES (1, 3, 8, 1, 1, 100)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 10);
+        // The triggers still lay changes over the message.
+        let state = |conn: &Connection| -> (i64, i64) {
+            conn.query_row(
+                "SELECT pending_set, pending_mark FROM messages WHERE gm_msgid = 3",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(state(&conn), (1, 1), "the new read, and the held spam");
+        conn.execute("DELETE FROM actions WHERE id = 5", [])
+            .unwrap();
+        assert_eq!(state(&conn), (1, 0));
+        conn.execute("UPDATE actions SET refusals = 5 WHERE id = 10", [])
+            .unwrap();
+        assert_eq!(state(&conn), (1, 1));
+        conn.execute("DELETE FROM actions WHERE id IN (6, 10)", [])
+            .unwrap();
+        assert_eq!(state(&conn), (0, 0));
+    }
+
+    #[test]
+    fn trash_migration_12_a_restore_may_name_mail_that_is_not_stored_and_the_cascade_stays() {
+        let mut conn = version_11_with_changes();
+        migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO actions (account_id, gm_msgid, gm_thrid, grp, kind, value, ready_at)
+             VALUES (1, 777, 700, 9, 7, 1, 100), (1, 1, 10, 9, 7, 1, 100)",
+            [],
+        )
+        .unwrap();
+        // Deleting a message takes its other changes with it, not a restore.
+        conn.execute("DELETE FROM messages WHERE gm_msgid = 1", [])
+            .unwrap();
+        let left = dump(&conn, "SELECT gm_msgid, kind FROM actions ORDER BY id");
+        assert!(left.iter().all(|l| !l.starts_with("Integer(1)|Integer(1)")));
+        assert!(
+            left.contains(&"Integer(1)|Integer(7)".to_string()),
+            "{left:?}"
+        );
+        assert!(left.contains(&"Integer(777)|Integer(7)".to_string()));
+        assert_eq!(
+            left.iter().filter(|l| l.starts_with("Integer(1)|")).count(),
+            1
+        );
+        // A deleted account takes its changes with it.
+        conn.execute("DELETE FROM accounts WHERE id = 1", [])
+            .unwrap();
+        assert!(dump(&conn, "SELECT id FROM actions").is_empty());
+    }
+
+    #[test]
+    fn trash_migration_12_a_broken_upgrade_leaves_version_11_and_every_row() {
+        let mut conn = version_11_with_changes();
+        let before = (
+            dump(&conn, OLD_ACTIONS),
+            dump(&conn, PENDING),
+            dump(&conn, "SELECT name FROM sqlite_master ORDER BY type, name"),
+        );
+        // Bad SQL inside migration 12 itself, after its drop and rename.
+        let broken = format!("{} THIS IS NOT SQL;", MIGRATIONS[11]);
+        let mut bad = MIGRATIONS.to_vec();
+        bad[11] = &broken;
+        assert!(migrate_with(&mut conn, &bad).is_err());
+        assert_eq!(current_version(&conn).unwrap(), 11);
+        let after = (
+            dump(&conn, OLD_ACTIONS),
+            dump(&conn, PENDING),
+            dump(&conn, "SELECT name FROM sqlite_master ORDER BY type, name"),
+        );
+        assert_eq!(after, before, "rows, index, triggers and tables");
+        // And the good migration still runs afterwards.
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 12);
+        assert_eq!(dump(&conn, OLD_ACTIONS), before.0);
+    }
+
+    #[test]
+    fn trash_migration_12_runs_once_even_if_another_copy_did_it_meanwhile() {
+        let mut conn = version_11_with_changes();
+        migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO actions (account_id, gm_msgid, gm_thrid, grp, kind, value, ready_at)
+             VALUES (1, 777, 700, 9, 7, 1, 100)",
+            [],
+        )
+        .unwrap();
+        // A copy that read version 11 before the first one finished.
+        apply_from(&mut conn, MIGRATIONS, 11).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 12);
+        let thread: i64 = conn
+            .query_row("SELECT gm_thrid FROM actions WHERE kind = 7", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(thread, 700, "a second rebuild would have blanked it");
+    }
+
+    #[test]
+    fn trash_migration_12_two_copies_starting_together_both_succeed() {
+        let path = std::env::temp_dir().join(format!("tg-mig12-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            migrate_with(&mut conn, &MIGRATIONS[..11]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO accounts (email) VALUES ('a@example.test');
+                 INSERT INTO messages (account_id, gm_msgid, gm_thrid) VALUES (1, 1, 10);
+                 INSERT INTO actions (account_id, gm_msgid, grp, kind, value, ready_at)
+                 VALUES (1, 1, 1, 1, 1, 0);",
+            )
+            .unwrap();
+        }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let mut conn = Connection::open(&path).unwrap();
+                    barrier.wait();
+                    migrate(&mut conn)
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 12);
+        assert_eq!(
+            dump(&conn, "SELECT id, kind FROM actions"),
+            ["Integer(1)|Integer(1)"]
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1196,7 +1492,7 @@ mod tests {
         )
         .unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(current_version(&conn).unwrap(), latest_version());
         let row = |conn: &Connection| -> String {
             conn.query_row(
                 "SELECT subject || ' ' || unread_count || ' '

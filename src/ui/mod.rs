@@ -16,6 +16,7 @@ pub mod status;
 pub mod tabs;
 pub mod terminal;
 pub mod text;
+pub mod trash;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,9 @@ use crate::attachments::{TempCopies, content_matches, safe_ending};
 use crate::store::Store;
 use crate::sync::attachments::{Event as FileEvent, Request};
 use crate::sync::runner::{Control, SyncMsg, SyncStatus};
+use crate::sync::trash::{Event as TrashEvent, Request as TrashRequest};
 use app::{Action, App, Input, StoreSource};
+use trash::TrashSource;
 
 /// Everything the screen waits for.
 pub enum Msg {
@@ -36,6 +39,8 @@ pub enum Msg {
     Sync(SyncMsg),
     /// News from the attachment downloads.
     Attachment(FileEvent),
+    /// News from the Trash thread.
+    Trash(TrashEvent),
     /// The program was asked to end (SIGTERM, SIGHUP).
     Quit,
 }
@@ -174,6 +179,8 @@ pub struct ScreenArgs {
     pub downloads: Sender<Request>,
     /// The plain copies of this run: removed when the screen ends.
     pub copies: TempCopies,
+    /// Where the Trash thread takes its requests.
+    pub trash: Sender<TrashRequest>,
 }
 
 /// Why a saved attachment was not opened.
@@ -311,6 +318,7 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         started,
         downloads,
         copies,
+        trash,
     } = args;
     // Dropped however this function ends, also by a panic: that removes the
     // copies.
@@ -323,11 +331,14 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         downloads,
         copies,
     };
-    let src = StoreSource {
+    let mut app = App::new(&address, downloaded);
+    let base = StoreSource {
         store: &reader,
         account_id,
     };
-    let mut app = App::new(&address, downloaded);
+    // Answers for the Trash list while it is open, and for the database
+    // otherwise.
+    let src = TrashSource::new(&base, app.trash());
     app.set_status(status);
     app.refresh(&src);
     let mut screen =
@@ -417,9 +428,11 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
                     let action = app.on_attachment(event, now, &src);
                     carry.act(&mut app, action);
                 }
+                Msg::Trash(event) => app.on_trash(event, &src),
                 Msg::Input(_) => {}
                 Msg::Sync(SyncMsg::Status(status)) => app.set_status(status),
                 Msg::Sync(SyncMsg::Changed) => pending = true,
+                Msg::Sync(SyncMsg::Restored(msgid)) => app.on_restored(msgid, &src),
                 Msg::Sync(SyncMsg::Ended) => {
                     if !control.is_quit() {
                         app.set_status(SyncStatus::Error(
@@ -436,6 +449,11 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         }
         for message in app.take_wanted_lists() {
             carry.send(&mut app, Request::List { message });
+        }
+        for request in app.take_trash_requests() {
+            if trash.send(request).is_err() {
+                app.hint = Some("Trash stopped. Quit and start the app again.".into());
+            }
         }
     }
     control.quit();

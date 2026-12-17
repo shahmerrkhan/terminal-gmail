@@ -10,6 +10,7 @@ pub mod incremental;
 pub mod initial;
 pub mod pacing;
 pub mod runner;
+pub mod trash;
 
 pub use idle::{IdleConfig, WatchError, WatchEvent, Why, watch};
 pub use incremental::{FullReason, PassKind, PassSummary, run_pass, run_pass_for};

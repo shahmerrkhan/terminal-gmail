@@ -17,7 +17,8 @@ use crossterm::event::{
 
 use super::actions::{self, Command};
 use super::labels::{Hit, Picker};
-use super::reader::{FileChoice, Reader, Target, web_url};
+use super::reader::{FileChoice, Reader, Target, trash_url, web_url};
+use super::trash::{self, TrashHandle};
 use super::{sidebar, tabs};
 use crate::store::attachments::StoredAttachment;
 use crate::store::conversation::{Body, MessageHead};
@@ -28,6 +29,7 @@ use crate::store::{Store, StoreError};
 use crate::sync::attachments::{Cancel, Event as FileEvent, Failure};
 use crate::sync::budget::{Clock, SystemClock, format_clock};
 use crate::sync::runner::SyncStatus;
+use crate::sync::trash::{Event as TrashEvent, Request as TrashRequest};
 
 /// Where the list comes from. The database in the program, a plain list in
 /// the tests.
@@ -91,6 +93,28 @@ pub trait RowSource {
     /// Gives up on the marked changes of a conversation.
     fn cancel_stuck(&self, _gm_thrid: u64) -> Result<bool, StoreError> {
         Ok(false)
+    }
+    /// Asks for these messages (ID, thread ID) to be restored from Trash. They
+    /// need not be saved here.
+    fn queue_restore(
+        &self,
+        _items: &[(u64, u64)],
+        _now: i64,
+        _held: bool,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Gives up on the marked restores of a conversation, and no other change.
+    fn cancel_stuck_restores(&self, _gm_thrid: u64) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+    /// The restores that wait, by message ID, and whether each is marked.
+    fn waiting_restores(&self) -> Result<Vec<(u64, bool)>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The Trash list is the one on screen: its mail is in memory only.
+    fn is_trash(&self) -> bool {
+        false
     }
 }
 
@@ -173,6 +197,18 @@ impl RowSource for StoreSource<'_> {
 
     fn cancel_stuck(&self, gm_thrid: u64) -> Result<bool, StoreError> {
         self.store.cancel_stuck(self.account_id, gm_thrid)
+    }
+
+    fn queue_restore(&self, items: &[(u64, u64)], now: i64, held: bool) -> Result<(), StoreError> {
+        self.store.queue_restore(self.account_id, items, now, held)
+    }
+
+    fn cancel_stuck_restores(&self, gm_thrid: u64) -> Result<bool, StoreError> {
+        self.store.cancel_stuck_restores(self.account_id, gm_thrid)
+    }
+
+    fn waiting_restores(&self) -> Result<Vec<(u64, bool)>, StoreError> {
+        self.store.waiting_restores(self.account_id)
     }
 }
 
@@ -262,6 +298,10 @@ pub struct App {
     picker: Option<Picker>,
     /// The error on screen; it takes every key until dismissed.
     failed: Option<Failed>,
+    /// The Trash list, in memory only (see `trash.rs`).
+    trash: TrashHandle,
+    /// What the Trash thread is to be asked.
+    trash_requests: Vec<TrashRequest>,
 }
 
 impl App {
@@ -298,6 +338,57 @@ impl App {
             labels_button: false,
             picker: None,
             failed: None,
+            trash: TrashHandle::default(),
+            trash_requests: Vec::new(),
+        }
+    }
+
+    /// The Trash list, to build the source that answers for it.
+    pub fn trash(&self) -> TrashHandle {
+        self.trash.clone()
+    }
+
+    /// What the Trash thread is to be asked now.
+    pub fn take_trash_requests(&mut self) -> Vec<TrashRequest> {
+        std::mem::take(&mut self.trash_requests)
+    }
+
+    fn in_trash(&self) -> bool {
+        self.view == View::Trash
+    }
+
+    /// Starts loading Trash from the beginning.
+    fn begin_trash(&mut self) {
+        let generation = self.trash.begin();
+        self.trash_requests.push(TrashRequest::List { generation });
+    }
+
+    /// News from the Trash thread.
+    pub fn on_trash(&mut self, event: TrashEvent, src: &dyn RowSource) {
+        let applied = self.trash.apply(event);
+        self.trash_requests.extend(applied.requests);
+        if applied.reload {
+            self.begin_trash();
+        }
+        if !self.in_trash() {
+            return;
+        }
+        if applied.changed || applied.reload {
+            self.refresh(src);
+        }
+        if applied.gone {
+            self.hint = Some("This message is no longer in Trash.".into());
+        }
+        if let Some(failure) = applied.failure {
+            self.hint = Some(trash::failure_words(failure).into());
+        }
+    }
+
+    /// The sender says a restore ended for this message.
+    pub fn on_restored(&mut self, msgid: u64, src: &dyn RowSource) {
+        self.trash.restored(msgid);
+        if self.in_trash() {
+            self.refresh(src);
         }
     }
 
@@ -462,6 +553,9 @@ impl App {
         if self.total > 0 {
             return None;
         }
+        if self.in_trash() {
+            return Some(self.trash.empty_message());
+        }
         Some(if self.downloaded {
             match self.view {
                 View::Inbox(_) => "Your inbox is empty.",
@@ -469,6 +563,7 @@ impl App {
                 View::Sent => "No sent mail.",
                 View::AllMail => "No mail.",
                 View::Label(_) => "No conversations with this label.",
+                View::Trash => "Trash is empty.",
             }
         } else if matches!(self.status, SyncStatus::Offline { .. }) {
             "Offline. Nothing is saved yet."
@@ -508,12 +603,19 @@ impl App {
 
     /// Changes what the list shows, from its top. Call `refresh` after it.
     fn set_view(&mut self, view: View) {
+        let was_trash = self.in_trash();
         self.view = view;
         self.selected = 0;
         self.top = 0;
         self.selected_key = None;
         self.window.clear();
         self.last_click = None;
+        if was_trash {
+            self.trash.leave();
+        }
+        if self.in_trash() {
+            self.begin_trash();
+        }
     }
 
     fn open_view(&mut self, view: View, src: &dyn RowSource) {
@@ -522,6 +624,9 @@ impl App {
         self.stop_download();
         if view != self.view {
             self.set_view(view);
+        } else if self.in_trash() {
+            // Opening Trash again from the sidebar loads it again.
+            self.begin_trash();
         }
         self.refresh(src);
     }
@@ -720,7 +825,13 @@ impl App {
         match key.code {
             KeyCode::Char('q') if !ctrl => return Action::Quit,
             KeyCode::Char('?') => self.help = true,
-            KeyCode::Char('r') if !ctrl => return Action::Retry,
+            KeyCode::Char('r') if !ctrl => {
+                if self.in_trash() {
+                    self.begin_trash();
+                    self.refresh(src);
+                }
+                return Action::Retry;
+            }
             KeyCode::Char(c) if !ctrl && (c == 'z' || Command::for_key(c).is_some()) => {
                 // A held key repeating is one press; the sidebar and a number
                 // being typed take no changes.
@@ -732,7 +843,9 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('l') if !ctrl && (self.reader.is_some() || !self.side_focus) => {
+            KeyCode::Char('l')
+                if !ctrl && !self.in_trash() && (self.reader.is_some() || !self.side_focus) =>
+            {
                 if key.kind == KeyEventKind::Press && !self.typing() {
                     self.open_picker(src);
                 }
@@ -858,6 +971,7 @@ impl App {
         src: &dyn RowSource,
     ) -> Action {
         let own = self.own_address.clone();
+        let in_trash = self.in_trash();
         let Some(reader) = &mut self.reader else {
             return Action::None;
         };
@@ -924,7 +1038,12 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => reader.scroll_by(isize::MIN),
             KeyCode::End | KeyCode::Char('G') => reader.scroll_by(isize::MAX),
             KeyCode::Char('w') if !ctrl => {
-                return Action::Open(web_url(&own, reader.gm_thrid));
+                let url = if in_trash {
+                    trash_url(&own, reader.gm_thrid)
+                } else {
+                    web_url(&own, reader.gm_thrid)
+                };
+                return Action::Open(url);
             }
             KeyCode::Char('v') if !ctrl => match reader.switch_version(src) {
                 Ok(true) => {}
@@ -982,6 +1101,10 @@ impl App {
     }
 
     fn change(&mut self, command: Command, src: &dyn RowSource) {
+        // In Trash only a restore can be asked for, and nowhere else.
+        if (command == Command::Restore) != self.in_trash() {
+            return;
+        }
         let Some(thread) = self.target_thread() else {
             return;
         };
@@ -992,7 +1115,11 @@ impl App {
         let leaves = self.reader.is_some()
             && matches!(
                 command,
-                Command::Archive | Command::Trash | Command::Unread | Command::Spam
+                Command::Archive
+                    | Command::Trash
+                    | Command::Unread
+                    | Command::Spam
+                    | Command::Restore
             );
         if leaves {
             self.reader = None;
@@ -1346,6 +1473,7 @@ impl App {
         src: &dyn RowSource,
     ) {
         let own = self.own_address.clone();
+        let in_trash = self.in_trash();
         let Some(reader) = &mut self.reader else {
             return;
         };
@@ -1391,7 +1519,12 @@ impl App {
                     }
                     Some(Target::Web) => {
                         // Handled by the caller, as `w` is.
-                        self.clicked = Some(Action::Open(web_url(&own, reader.gm_thrid)));
+                        let url = if in_trash {
+                            trash_url(&own, reader.gm_thrid)
+                        } else {
+                            web_url(&own, reader.gm_thrid)
+                        };
+                        self.clicked = Some(Action::Open(url));
                         Ok(())
                     }
                     None => Ok(()),
@@ -1447,11 +1580,19 @@ impl App {
             return;
         };
         let (id, subject) = (row.gm_thrid, row.subject.clone());
+        if self.in_trash() && id == trash::MORE {
+            self.trash_requests.extend(self.trash.more());
+            return;
+        }
         match Reader::open(id, &subject, &self.own_address, self.reader_size(), src) {
             Ok(Some(reader)) => {
                 self.reader = Some(reader);
-                // Opening marks the whole conversation read.
-                if self.queue_change(id, Command::Read, src) {
+                if self.in_trash() {
+                    // Reading in Trash marks nothing read, and the text is
+                    // fetched now.
+                    self.trash_requests.extend(self.trash.bodies_for(id));
+                } else if self.queue_change(id, Command::Read, src) {
+                    // Opening marks the whole conversation read.
                     self.refresh(src);
                 }
             }
