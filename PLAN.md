@@ -211,6 +211,8 @@ Status: **done** (real-Gmail checks are still to run, see `docs/manual-checks.md
 
 ### Step 14b. Trash view
 
+Status: **done** (real-Gmail checks are still to run, see `docs/manual-checks.md`).
+
 - **Files:** `src/ui/trash.rs`, `src/imap/trash.rs`, `src/sync/actions.rs`, `src/store/queue.rs`, `tests/fake_imap/mod.rs`, `docs/gmail-notes.md`.
 - **Change:** a Trash entry in the sidebar. Opening it fetches the list from Gmail's Trash folder (found by `\Trash`, not by name); without internet it says so. Nothing from Trash is saved locally or synced. You can list, read and restore. Restore goes through the queue with undo, and sync brings the mail back. Downloads count towards the daily budget. Fetches use `BODY.PEEK`.
   - Restored mail goes to the Inbox.

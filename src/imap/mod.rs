@@ -1,6 +1,7 @@
 //! Talking to Gmail over IMAP.
 
 pub mod connect;
+pub mod trash;
 
 use std::fmt;
 

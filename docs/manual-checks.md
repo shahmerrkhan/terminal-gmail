@@ -2,6 +2,61 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## Before the first real run of the step 14b build
+
+Throwaway account only. This build upgrades the database to version 12, and older builds then refuse it. M0 comes first and is the riskiest: do it before the new build opens the real database in any way.
+
+### M0 (step 14b, risky) Back up before the upgrade to version 12
+
+**Any** command of the new build that opens the database upgrades it (the app, `watch`, `import`, `diagnose`, `bench` on your data), so do all of this first. If your database is still older than version 11, do the step 14 backup and check before this.
+
+1. Make an old build to go back to (the new build overwrites the usual one). It was made once when step 14b was built, at `/media/geekrar/D/terminal-gmail-target-old/release/terminal-gmail`; if that file is there, skip to step 2. Otherwise:
+   ```sh
+   cd /media/geekrar/D/terminal-gmail
+   git worktree add /media/geekrar/D/terminal-gmail-old 5a06a58   # skip if the folder exists
+   cd /media/geekrar/D/terminal-gmail-old
+   CARGO_TARGET_DIR=/media/geekrar/D/terminal-gmail-target-old cargo build --release
+   ```
+   then, in both cases: `old=/media/geekrar/D/terminal-gmail-target-old/release/terminal-gmail`
+2. Run `"$old"` online for at least 3 minutes, until no mail shows `!` and there is no error box. A refused change only gets its `!` after about 2 minutes. Then close every window.
+3. Back up:
+   ```sh
+   pgrep -a terminal-gmail          # must print nothing
+   d="$HOME/.local/share/terminal-gmail"   # or your TERMINAL_GMAIL_DATA_DIR
+   b="$d/backup-before-12"
+   mkdir -m 700 "$b" && cp -a "$d"/mail.db* "$b"/ &&
+     for f in "$d"/mail.db*; do cmp "$f" "$b/${f##*/}" && echo "OK ${f##*/}"; done
+   ```
+   One `OK` per file. If `mkdir` says the folder exists, stop and pick a new name.
+4. Only now run the new build.
+
+- [ ] (step 14b, M0) Backup made and checked.
+- [ ] (step 14b, M0) The new build opens the upgraded database with no database error, and the inbox and labels are as before.
+
+To go back (only if needed): close every window, then
+```sh
+rm -f "$d"/mail.db*
+cp -a "$b"/mail.db* "$d"/
+"$old"
+```
+Before you do: any change that was waiting at backup time is waiting again and **will be sent again**, even if you have since changed that mail. The day's download count also goes back, so go easy on downloads that day.
+
+### Trash and restore (step 14b, risky: these move mail on Gmail)
+
+Do each in the app, wait 10 seconds, then look at the web and the phone.
+
+- [ ] (step 14b, M1) The fake server's Trash answers (`EXAMINE`, `UID FETCH`, `UID SEARCH X-GM-MSGID`, `UID MOVE` to `INBOX`, the `EXPUNGE` line after it, and a refusal) have the same shapes as Gmail's. Shapes only, never content. Write the results in `gmail-notes.md` (the list "Step 14b, not yet confirmed"). Until this passes, the fake is not trusted for step 14b.
+- [ ] (step 14b, M2) Trash is found by its marker, also with Gmail in another language if possible. Hide Trash from IMAP in Gmail settings: the app says to turn on Show in IMAP, and a restore pressed before that comes back with `!` instead of being dropped.
+- [ ] (step 14b, M3) Restore: the mail is in the Inbox on the web and the phone, its labels are kept, and it is gone from Trash. Also a conversation with a sent reply and a draft. Check whether the move already adds the Inbox label (write it down).
+- [ ] (step 14b, M4) Reading in the app's Trash leaves the mail unread on the web.
+- [ ] (step 14b, M5) A conversation partly in Trash: only the trashed part moves.
+- [ ] (step 14b, M6) `m` then `z` within 5 seconds: it stays in Trash on the web.
+- [ ] (step 14b, M7) Delete forever on the web while the app's Trash is open, then restore it in the app: the app says it could not.
+- [ ] (step 14b, M8) Wi-Fi off: opening Trash says so. Restore with the list open and Wi-Fi off, then on: it arrives once.
+- [ ] (step 14b, M9) More than 50 conversations in Trash: paging, keys, mouse, narrow window. Also `w` in Trash opens the right conversation (the `#trash/` address is a guess).
+- [ ] (step 14b, M10) Restore several and note the download bytes, and whether the next sync lists the whole mailbox again.
+- [ ] (step 14b) Restore a conversation on the phone first, then archive it there, with Wi-Fi off in the app and a restore waiting. With Wi-Fi on, the app adds the Inbox label again. This is a known limit; write down what you see.
+
 ## Before the first real run of the step 14 build
 
 Use the throwaway account. The step 13 checks below still apply; do its backup and these together.

@@ -202,15 +202,15 @@ pub(crate) fn classify(error: &ImapLibError) -> Failure {
 }
 
 /// What one metadata FETCH returned for one message.
-struct Meta {
-    uid: u32,
-    msgid: Option<u64>,
-    thrid: Option<u64>,
-    labels: String,
-    flags: i64,
-    internal_date: Option<i64>,
-    headers: Option<Headers>,
-    plan: Option<Plan>,
+pub(crate) struct Meta {
+    pub(crate) uid: u32,
+    pub(crate) msgid: Option<u64>,
+    pub(crate) thrid: Option<u64>,
+    pub(crate) labels: String,
+    pub(crate) flags: i64,
+    pub(crate) internal_date: Option<i64>,
+    pub(crate) headers: Option<Headers>,
+    pub(crate) plan: Option<Plan>,
 }
 
 /// The bits of `messages.flags` for what the server says. One mapping for the
@@ -282,7 +282,7 @@ fn uid_set(uids: &[u32]) -> String {
 }
 
 /// Reads what the stream gives. Stops at the first error and says which kind.
-async fn fetch_meta<S: Secure>(
+pub(crate) async fn fetch_meta<S: Secure>(
     session: &mut Session<S>,
     uids: &[u32],
     pushed: &mut bool,

@@ -32,6 +32,8 @@ pub enum Change {
         name: String,
         on: bool,
     },
+    /// Out of Trash, back to the Inbox (step 14b).
+    Restore,
 }
 
 impl Change {
@@ -44,6 +46,7 @@ impl Change {
             Self::Trash => (4, true, ""),
             Self::Spam => (5, true, ""),
             Self::Label { name, on } => (6, *on, name),
+            Self::Restore => (7, true, ""),
         }
     }
 
@@ -58,6 +61,7 @@ impl Change {
                 name: label,
                 on: value,
             }),
+            7 => Some(Self::Restore),
             _ => None,
         }
     }
@@ -88,6 +92,11 @@ pub enum Done {
     NoLabel,
     /// Gmail no longer has the message.
     Gone,
+    /// The message was moved out of Trash and has the Inbox label.
+    Restored,
+    /// A restore found the message in neither Trash nor All Mail: not sent,
+    /// and the person is told.
+    NotRestorable,
 }
 
 /// What an undo took back.
@@ -100,6 +109,8 @@ pub struct Undone {
 /// Label changes of one kind that could not be made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failed {
+    /// A restore that could not be made (`label` is then empty).
+    pub restore: bool,
     /// The raw label name.
     pub label: String,
     pub on: bool,
@@ -165,12 +176,21 @@ impl Store {
                  SELECT account_id, gm_msgid, ?3, ?4, ?5, ?6, ?7, ?8 FROM messages
                   WHERE account_id = ?1 AND gm_msgid = ?2",
             )?;
+            // Newest action wins: a waiting restore of a message that is now
+            // archived, trashed or reported as spam is dropped.
+            let mut drop_restore = tx.prepare(
+                "DELETE FROM actions
+                  WHERE account_id = ?1 AND gm_msgid = ?2 AND kind = 7 AND failed = 0",
+            )?;
             for (change, msgids) in changes {
                 let (kind, value, label) = change.columns();
                 for id in msgids {
                     let Ok(id) = gmail_id_to_i64(*id) else {
                         continue;
                     };
+                    if matches!(change, Change::Archive | Change::Trash | Change::Spam) {
+                        drop_restore.execute(params![account_id, id])?;
+                    }
                     insert.execute(params![
                         account_id,
                         id,
@@ -188,20 +208,84 @@ impl Store {
         Ok(())
     }
 
+    /// Asks for these messages (ID and thread ID) to be restored from Trash,
+    /// as one step of undo. They need not be stored here. Newest action wins:
+    /// a waiting archive, trash or spam of the same messages is dropped.
+    pub fn queue_restore(
+        &self,
+        account_id: i64,
+        items: &[(u64, u64)],
+        now: i64,
+        held: bool,
+    ) -> Result<(), StoreError> {
+        let tx = self.writing()?;
+        let group: i64 =
+            tx.query_row("SELECT coalesce(max(grp), 0) + 1 FROM actions", [], |row| {
+                row.get(0)
+            })?;
+        {
+            let mut drop_older = tx.prepare(
+                "DELETE FROM actions
+                  WHERE account_id = ?1 AND gm_msgid = ?2 AND kind IN (3, 4, 5) AND failed = 0",
+            )?;
+            let mut insert = tx.prepare(
+                "INSERT INTO actions
+                     (account_id, gm_msgid, gm_thrid, grp, kind, value, ready_at, held)
+                 VALUES (?1, ?2, ?3, ?4, 7, 1, ?5, ?6)",
+            )?;
+            for (msgid, thrid) in items {
+                let (Ok(msgid), Ok(thrid)) = (gmail_id_to_i64(*msgid), gmail_id_to_i64(*thrid))
+                else {
+                    continue;
+                };
+                drop_older.execute(params![account_id, msgid])?;
+                insert.execute(params![
+                    account_id,
+                    msgid,
+                    thrid,
+                    group,
+                    now + HOLD_SECS,
+                    held
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The restores that wait (not failed), by message ID: `true` if the
+    /// change carries the marker (held, or refused [`MARK_AFTER`] times).
+    pub fn waiting_restores(&self, account_id: i64) -> Result<Vec<(u64, bool)>, StoreError> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT gm_msgid, held = 1 OR refusals >= ?2 FROM actions
+              WHERE account_id = ?1 AND kind = 7 AND failed = 0",
+        )?;
+        let rows = query.query_map(params![account_id, MARK_AFTER], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, marked) = row?;
+            out.extend(gmail_id_from_i64(id).map(|id| (id, marked)));
+        }
+        Ok(out)
+    }
+
     /// Takes back the newest change that is still waiting its 5 seconds.
     pub fn undo_newest(&self, account_id: i64, now: i64) -> Result<Option<Undone>, StoreError> {
         let tx = self.writing()?;
         let found = tx
             .query_row(
-                "SELECT a.grp, m.gm_thrid, a.kind, a.value, a.label FROM actions a
-                   JOIN messages m ON m.account_id = a.account_id AND m.gm_msgid = a.gm_msgid
+                "SELECT a.grp, coalesce(m.gm_thrid, a.gm_thrid), a.kind, a.value, a.label
+                   FROM actions a
+                   LEFT JOIN messages m ON m.account_id = a.account_id AND m.gm_msgid = a.gm_msgid
                   WHERE a.account_id = ?1 AND a.ready_at >= ?2 AND a.failed = 0
                   ORDER BY a.grp DESC LIMIT 1",
                 params![account_id, now],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, bool>(3)?,
                         row.get::<_, String>(4)?,
@@ -217,7 +301,8 @@ impl Store {
             params![account_id, group],
         )?;
         tx.commit()?;
-        Ok(gmail_id_from_i64(thread)
+        Ok(thread
+            .and_then(gmail_id_from_i64)
             .zip(Change::from_columns(kind, value, label))
             .map(|(gm_thrid, change)| Undone { gm_thrid, change }))
     }
@@ -225,6 +310,26 @@ impl Store {
     /// Gives up on the marked changes of a conversation. An older change of
     /// the same kind goes with them, or it would come back.
     pub fn cancel_stuck(&self, account_id: i64, gm_thrid: u64) -> Result<bool, StoreError> {
+        self.cancel_marked(account_id, gm_thrid, false)
+    }
+
+    /// Like [`Store::cancel_stuck`], but only for restores: in Trash, a stuck
+    /// star or read of the same conversation is not what `z` means.
+    pub fn cancel_stuck_restores(
+        &self,
+        account_id: i64,
+        gm_thrid: u64,
+    ) -> Result<bool, StoreError> {
+        self.cancel_marked(account_id, gm_thrid, true)
+    }
+
+    /// A restore's thread is on its own row; the others' is on the message.
+    fn cancel_marked(
+        &self,
+        account_id: i64,
+        gm_thrid: u64,
+        only_restores: bool,
+    ) -> Result<bool, StoreError> {
         let Ok(thread) = gmail_id_to_i64(gm_thrid) else {
             return Ok(false);
         };
@@ -232,11 +337,14 @@ impl Store {
         let dropped = tx.execute(
             "DELETE FROM actions WHERE account_id = ?1 AND failed = 0
                 AND (gm_msgid, kind, label) IN
-                 (SELECT a.gm_msgid, a.kind, a.label FROM messages m
-                    JOIN actions a ON a.account_id = m.account_id AND a.gm_msgid = m.gm_msgid
-                   WHERE m.account_id = ?1 AND m.gm_thrid = ?2
+                 (SELECT a.gm_msgid, a.kind, a.label FROM actions a
+                    LEFT JOIN messages m
+                      ON m.account_id = a.account_id AND m.gm_msgid = a.gm_msgid
+                   WHERE a.account_id = ?1
+                     AND coalesce(m.gm_thrid, a.gm_thrid) = ?2
+                     AND (?4 = 0 OR a.kind = 7)
                      AND a.failed = 0 AND (a.held = 1 OR a.refusals >= ?3))",
-            params![account_id, thread, MARK_AFTER],
+            params![account_id, thread, MARK_AFTER, only_restores],
         )?;
         tx.commit()?;
         Ok(dropped > 0)
@@ -257,7 +365,7 @@ impl Store {
         let found = tx
             .query_row(
                 "SELECT a.id, a.gm_msgid, m.uid, a.kind, a.value, a.label FROM actions a
-                   JOIN messages m ON m.account_id = a.account_id AND m.gm_msgid = a.gm_msgid
+                   LEFT JOIN messages m ON m.account_id = a.account_id AND m.gm_msgid = a.gm_msgid
                   WHERE a.account_id = ?1 AND a.ready_at < ?2 AND a.retry_at <= ?2
                     AND a.failed = 0
                   ORDER BY a.id LIMIT 1",
@@ -338,12 +446,12 @@ impl Store {
                     params![account_id, msgid, now],
                 )?;
             }
-            Done::Gone | Done::NoLabel => {}
+            Done::Gone | Done::NoLabel | Done::Restored | Done::NotRestorable => {}
         }
         // Older ones of the same kind must not be sent after this one.
         let (kind, _, label) = queued.change.columns();
         // A failed one stays, to be shown.
-        let keep = matches!(done, Done::NoLabel);
+        let keep = matches!(done, Done::NoLabel | Done::NotRestorable);
         if keep {
             tx.execute("UPDATE actions SET failed = 1 WHERE id = ?1", [queued.id])?;
         }
@@ -387,17 +495,20 @@ impl Store {
     /// The changes that could not be made and have not been seen.
     pub fn failed_changes(&self, account_id: i64) -> Result<Vec<Failed>, StoreError> {
         let mut query = self.conn.prepare_cached(
-            "SELECT a.label, a.value, count(DISTINCT m.gm_thrid), max(a.id) FROM actions a
-               JOIN messages m ON m.account_id = a.account_id AND m.gm_msgid = a.gm_msgid
+            "SELECT a.kind = 7, a.label, a.value,
+                    count(DISTINCT coalesce(m.gm_thrid, a.gm_thrid)), max(a.id)
+               FROM actions a
+               LEFT JOIN messages m ON m.account_id = a.account_id AND m.gm_msgid = a.gm_msgid
               WHERE a.account_id = ?1 AND a.failed = 1
-              GROUP BY a.label, a.value ORDER BY min(a.id)",
+              GROUP BY a.kind = 7, a.label, a.value ORDER BY min(a.id)",
         )?;
         let rows = query.query_map([account_id], |row| {
             Ok(Failed {
-                label: row.get(0)?,
-                on: row.get(1)?,
-                conversations: row.get(2)?,
-                upto: row.get(3)?,
+                restore: row.get(0)?,
+                label: row.get(1)?,
+                on: row.get(2)?,
+                conversations: row.get(3)?,
+                upto: row.get(4)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -407,8 +518,8 @@ impl Store {
     pub fn dismiss_failed(&self, account_id: i64, seen: &Failed) -> Result<(), StoreError> {
         self.conn.execute(
             "DELETE FROM actions WHERE account_id = ?1 AND failed = 1 AND label = ?2
-                AND value = ?3 AND id <= ?4",
-            params![account_id, seen.label, seen.on, seen.upto],
+                AND value = ?3 AND id <= ?4 AND (kind = 7) = ?5",
+            params![account_id, seen.label, seen.on, seen.upto, seen.restore],
         )?;
         Ok(())
     }

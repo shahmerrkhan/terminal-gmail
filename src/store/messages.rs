@@ -43,6 +43,8 @@ pub mod body_state {
     pub const COMPLETE: i64 = 1;
     /// Something could not be read; what could be read is stored.
     pub const PARTLY: i64 = 2;
+    /// The text of a Trash message is on its way. Only in memory, never saved.
+    pub const LOADING: i64 = 3;
 }
 
 /// One message ready to save. Text is cleaned when it is saved.

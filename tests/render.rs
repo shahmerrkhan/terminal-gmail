@@ -482,7 +482,7 @@ fn render_opening_and_reading_changes_nothing() {
         e.writer.inbox_page(e.account, 0, 1).unwrap()[0].unread_count,
         2
     );
-    assert_eq!(terminal_gmail::store::schema::latest_version(), 11);
+    assert_eq!(terminal_gmail::store::schema::latest_version(), 12);
 }
 
 #[test]
