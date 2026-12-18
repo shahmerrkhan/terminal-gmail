@@ -36,7 +36,7 @@ Usage: terminal-gmail [OPTION]
        terminal-gmail diagnose [--write | --changes [SECONDS] | --labels]
        terminal-gmail import <mbox file> [--apply]
        terminal-gmail watch [SECONDS]
-       terminal-gmail bench generate|startup|inbox|all [N]
+       terminal-gmail bench generate|startup|inbox|sync|all [N]
 
 Commands:
   diagnose           Check what Gmail supports. Prints no mail content.
