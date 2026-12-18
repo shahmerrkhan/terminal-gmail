@@ -317,6 +317,8 @@ mod tests {
                 .as_deref(),
             Some(SUBJECT)
         );
+        // Windows cannot delete a folder with an open file in it.
+        drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -341,6 +343,7 @@ mod tests {
         // The right key still works afterwards.
         let store = Store::open(&path, &key("right")).unwrap();
         assert_eq!(store.message_count().unwrap(), 1);
+        drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
 
