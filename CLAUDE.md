@@ -17,3 +17,4 @@
 - A fake is trusted only after its replies are checked against real Gmail output (shapes only, never mail content).
 - Permission tests (store and log file modes) must run with the default temp folder, not D: D is fuseblk and gives wrong file modes. Do not set TMPDIR to D for `cargo test`.
 - Real-Gmail checks, risky ones too, run after the whole app is built: put each in `docs/manual-checks.md`, risky at the top, with the step it affects. Never run anything against the real Gmail or database.
+- Every push must pass CI on Linux, macOS and Windows. Never call work done until all three are green. Mac and Windows code can't be compiled locally, so push to a branch and read CI.
