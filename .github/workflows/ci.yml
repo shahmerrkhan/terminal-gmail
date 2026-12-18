@@ -1,0 +1,92 @@
+# Builds and tests tmail on Linux, macOS and Windows.
+#
+# No secrets, no Gmail account, no real mailbox: the tests use only the fake
+# server in tests/fake_imap. TMPDIR is deliberately not set, because the
+# permission tests need the runner's default temp folder.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    # A pushed version tag is handled by release.yml, not here.
+    tags-ignore: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (stable)
+            os: ubuntu-latest
+            rust: stable
+          - name: Linux (Rust 1.89, the stated minimum)
+            os: ubuntu-latest
+            rust: "1.89"
+          - name: macOS (stable)
+            os: macos-latest
+            rust: stable
+          - name: Windows (stable)
+            os: windows-latest
+            rust: stable
+    steps:
+      # Keep line endings as they are in the repository on every system.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ matrix.rust }}
+        shell: bash
+        run: |
+          rustup toolchain install "${{ matrix.rust }}" --profile minimal --component rustfmt --component clippy
+          rustup default "${{ matrix.rust }}"
+          rustc --version
+          cargo --version
+
+      # The bundled OpenSSL build needs a Perl that makes Windows paths. The
+      # runner has Strawberry Perl; the one that comes with Git does not.
+      - name: Use Strawberry Perl first (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Strawberry\c\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ci-${{ matrix.os }}-${{ matrix.rust }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ci-${{ matrix.os }}-${{ matrix.rust }}-
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build
+
+      - name: Test
+        run: cargo test
+
+      # The built program must start, and the command must be called tmail.
+      - name: Start the program (--version)
+        run: cargo run --quiet -- --version
