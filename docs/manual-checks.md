@@ -246,3 +246,8 @@ Set up on the web first: all five tabs on; one mail each in Promotions and Socia
 - [ ] (step 9) Hostile and Urdu subjects.
 - [ ] (step 9) Resizing the window.
 - [ ] (step 9) Ctrl-C from the inbox screen.
+
+## Speed on real Gmail (step 15)
+
+- [ ] (step 15) First sync, real: on the throwaway account, record time to the first screen, time to finished, and MB downloaded. Target for the first screen: under 10 s. Write counts and times only into `docs/speed.md`.
+- [ ] (step 15) Cold start: after a reboot, run `bench startup` once and write the first result into the "Cold start" section of `docs/speed.md`.

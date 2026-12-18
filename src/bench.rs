@@ -44,7 +44,22 @@ pub const HELP: &str = "\
        terminal-gmail bench startup [N]    Start to first screen, 10 runs.
        terminal-gmail bench inbox [N]      Open, scroll and refresh, alone and while
                                            mail is being written. Also peak memory.
-       terminal-gmail bench all [N]        All of the above, then a verdict against the targets.";
+       terminal-gmail bench sync [N]       First sync against the fake server (our own work). The
+                                           fake lives in the tests, so this prints the command.
+       terminal-gmail bench all [N]        generate, startup and inbox, then a verdict against the
+                                           targets. Not sync: see `bench sync`.";
+
+/// The first-sync speed test needs the fake Gmail server, which only exists
+/// in the tests. So `bench sync` tells you how to run it.
+fn sync_howto(total: u32) -> Result<(), String> {
+    println!("The first-sync speed test uses the fake Gmail server, which lives in the tests.");
+    println!("It is an ignored test; run it in a release build (no real mailbox is used):\n");
+    println!(
+        "  BENCH_SYNC_COUNT={total} cargo test --release --test bench_sync -- --ignored --nocapture\n"
+    );
+    println!("It prints emails per second and peak memory. There is no pass/fail target.");
+    Ok(())
+}
 
 /// A temporary folder that is deleted when this goes out of scope (also when
 /// a test fails or panics), and the bench's own keyring entry with it.
@@ -140,6 +155,8 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         ["startup", n] => startup_report(parse_count(n)?),
         ["inbox"] => inbox_report(DEFAULT_COUNT),
         ["inbox", n] => inbox_report(parse_count(n)?),
+        ["sync"] => sync_howto(DEFAULT_COUNT),
+        ["sync", n] => sync_howto(parse_count(n)?),
         ["all"] => all(DEFAULT_COUNT),
         ["all", n] => all(parse_count(n)?),
         _ => Err(format!("Usage:\n{HELP}")),
@@ -155,89 +172,9 @@ fn parse_count(text: &str) -> Result<u32, String> {
 
 // ---- a made-up mailbox ----------------------------------------------------
 
-/// A small fixed-seed random number generator, so every run makes the same
-/// mailbox.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
-    }
-}
-
-const WORDS: [&str; 16] = [
-    "quarterly",
-    "invoice",
-    "meeting",
-    "report",
-    "schedule",
-    "update",
-    "review",
-    "budget",
-    "project",
-    "family",
-    "dinner",
-    "travel",
-    "ticket",
-    "account",
-    "welcome",
-    "thanks",
-];
-
-fn lorem(rng: &mut Rng, chars: usize) -> String {
-    let mut out = String::with_capacity(chars + 16);
-    while out.len() < chars {
-        out.push_str(WORDS[rng.below(16) as usize]);
-        out.push(if rng.below(12) == 0 { '\n' } else { ' ' });
-    }
-    out
-}
-
-/// Subjects that are hard on a screen: wide, joined, right to left, very long,
-/// empty, invisible characters and escape sequences.
-fn hostile_subject(rng: &mut Rng) -> String {
-    match rng.below(9) {
-        0 => "😀 Your 🎉 order 📦 has shipped".into(),
-        1 => "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} family photos \u{1F1F5}\u{1F1F0}".into(),
-        2 => "اسلام علیکم، آپ کا اکاؤنٹ تصدیق کریں".into(),
-        3 => "السلام عليكم ورحمة الله، تأكيد الحجز".into(),
-        4 => "日本語の件名がとても長い場合でも列が崩れないこと".into(),
-        5 => "x".repeat(5_000),
-        6 => String::new(),
-        7 => "invoice\u{202E}fdp.exe \u{200B}\u{FEFF}\u{2066}".into(),
-        _ => "Z\u{0301}\u{0302}\u{0303}\u{0304}a\u{0300}\u{0301}\u{0302}lgo \x1b[2J".into(),
-    }
-}
-
-const SENDERS: [&str; 10] = [
-    "Ayesha Khan <ayesha@example.test>",
-    "\"Khan, Bilal\" <bilal@example.test>",
-    "GitHub <noreply@example.test>",
-    "billing@example.test",
-    "Dr. Sana Malik <sana@example.test>",
-    "Newsletter Team <news@example.test>",
-    "اسلام آباد دفتر <office@example.test>",
-    "田中 太郎 <tanaka@example.test>",
-    "Support <help@example.test>",
-    "me@example.test",
-];
-
-/// One made-up conversation size: mostly 1 to 3, a few long ones.
-fn thread_size(rng: &mut Rng) -> u32 {
-    match rng.below(1000) {
-        0..=699 => 1,
-        700..=949 => 2 + rng.below(9) as u32,
-        950..=994 => 11 + rng.below(90) as u32,
-        _ => 101 + rng.below(1900) as u32,
-    }
-}
+#[path = "../tests/fixtures/generate.rs"]
+mod generate;
+use generate::{Rng, SENDERS, WORDS, hostile_subject, lorem, thread_size};
 
 /// Fills a database with about `total` messages. Returns the numbers of the
 /// messages that were marked removed. About a third of the conversations are
@@ -846,6 +783,7 @@ fn all(total: u32) -> Result<(), String> {
 
 fn verdict(inbox: Option<&InboxNumbers>, startup: Option<&StartupNumbers>) {
     println!("\nAgainst the targets in PLAN.md (20,000 emails, release build):");
+    println!("  note    a cold start right after a reboot is measured by hand: see docs/speed.md");
     let line = |what: &str, value: f64, target: f64| {
         let word = if value < target { "met" } else { "MISSED" };
         println!("  {word:<7} {what:<44} {value:>8.2} ms  (target under {target:.0} ms)");
