@@ -74,6 +74,7 @@ pub fn private_folder(path: &Path) -> io::Result<()> {
 
 /// Creates one folder, readable only by this user where the system allows it.
 pub fn make_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
