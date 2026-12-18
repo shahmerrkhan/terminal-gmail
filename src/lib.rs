@@ -10,6 +10,7 @@ pub mod import;
 pub mod lock;
 pub mod logging;
 pub mod mime;
+pub mod platform;
 pub mod render;
 pub mod secrets;
 pub mod store;
