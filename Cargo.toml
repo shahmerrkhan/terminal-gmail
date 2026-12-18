@@ -7,11 +7,13 @@ description = "A full-screen Gmail app for the terminal"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[[bin]]
+name = "tmail"
+path = "src/main.rs"
+
 [dependencies]
 # The library's queue of unasked-for server lines (already in the tree).
 async-channel = "2"
-# Signals, the foreground check and a hung-up terminal (already in the tree).
-libc = "0.2"
 async-imap = { path = "vendor/async-imap", default-features = false, features = ["runtime-tokio", "compress"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossterm = "0.29.0"
@@ -33,3 +35,11 @@ encoding_rs = "0.8.44"
 html2text = { version = "0.17.4", features = ["css"] }
 open = "5.4.5"
 url = "2.5.9"
+
+# Signals, the foreground check, owners and modes: Unix only (already in the tree).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+# Smaller downloads. Panics still unwind, so the terminal is given back.
+strip = true

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Step 12: attachments. Every test name starts with `attachments`, so
 //! `cargo test attachments` runs them all. The server is the fake, the system
 //! viewer is a fake, and no real mailbox or database is used.
@@ -1290,7 +1292,7 @@ fn attachments_copies_left_by_a_kill_are_removed_at_the_next_start() {
     let copy = PathBuf::from(fs::read_to_string(&opened).unwrap());
     assert!(copy.exists(), "a killed run cannot clean up");
 
-    let status = Command::new(env!("CARGO_BIN_EXE_terminal-gmail"))
+    let status = Command::new(env!("CARGO_BIN_EXE_tmail"))
         .args(["import", "/nonexistent/file.mbox"])
         .env("TERMINAL_GMAIL_DATA_DIR", dir.0.join("data"))
         .env("XDG_RUNTIME_DIR", dir.0.join("run"))

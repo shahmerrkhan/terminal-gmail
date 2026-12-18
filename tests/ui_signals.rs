@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Bug 3 (step 9): a suspended or closed program must not keep the writer
 //! lock. Each test starts this test binary again as a child that holds the
 //! lock and catches signals the way the screen does, then sends it a signal.
@@ -161,7 +163,7 @@ fn ui_signals_an_error_with_nowhere_to_print_it_does_not_panic() {
     std::fs::create_dir_all(&dir).unwrap();
     let in_the_way = dir.join("file");
     std::fs::write(&in_the_way, b"").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_terminal-gmail"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tmail"))
         .args(["import-check", "/no/such/file"])
         .env("TERMINAL_GMAIL_DATA_DIR", in_the_way.join("data"))
         .stdin(Stdio::null())
