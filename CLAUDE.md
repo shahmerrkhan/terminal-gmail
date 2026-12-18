@@ -19,3 +19,4 @@
 - Real-Gmail checks, risky ones too, run after the whole app is built: put each in `docs/manual-checks.md`, risky at the top, with the step it affects. Never run anything against the real Gmail or database.
 - Every push must pass CI on Linux, macOS and Windows. Never call work done until all three are green. Mac and Windows code can't be compiled locally, so push to a branch and read CI.
 - libc constant types and pointer mutability differ between Linux and macOS: use `as _` and `*mut`. A `mut` used only under one `cfg` needs `cfg_attr(.., allow(unused_mut))`.
+- Tests that fake a program on `PATH`, delete files that are still open, or need a real console break on Mac or Windows: write them to work on all three systems.

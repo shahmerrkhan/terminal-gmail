@@ -8,8 +8,9 @@
 //! Ctrl-C leaves it at 0.
 //!
 //! A program that is only suspended (not ended) still holds its lock, so the
-//! holder writes its process number and kind into the file, and the next one
-//! can say who it is and how to end it.
+//! holder writes its process number and kind into a second file, and the next
+//! one can say who it is and how to end it. A second file because Windows
+//! locks the whole lock file against reading by anyone else.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
@@ -17,6 +18,11 @@ use std::path::Path;
 
 /// The name of the lock file inside the data folder.
 pub const LOCK_FILE: &str = "writer.lock";
+
+/// The note next to the lock file: the holder's process number and kind. Never
+/// locked, so every system lets the next run read it. Only read while the lock
+/// is busy, so one left by a crash is overwritten by the next holder.
+const NOTE_FILE: &str = "writer.lock.who";
 
 /// Who takes the lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,9 +104,13 @@ impl std::error::Error for LockError {}
 
 /// Reads what the holder wrote. `None` if it wrote nothing usable or that
 /// process is gone.
-fn read_holder(file: &mut File) -> Option<Holder> {
+fn read_holder(dir: &Path) -> Option<Holder> {
     let mut text = String::new();
-    file.take(64).read_to_string(&mut text).ok()?;
+    File::open(dir.join(NOTE_FILE))
+        .ok()?
+        .take(64)
+        .read_to_string(&mut text)
+        .ok()?;
     let (pid, word) = text.trim().split_once(' ')?;
     let pid: u32 = pid.parse().ok().filter(|p| *p > 1)?;
     let who = [Who::Sync, Who::Watch, Who::Import]
@@ -113,6 +123,19 @@ fn read_holder(file: &mut File) -> Option<Holder> {
         who,
         suspended,
     })
+}
+
+fn write_note(dir: &Path, note: &str) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(dir.join(NOTE_FILE))?
+        .write_all(note.as_bytes())
 }
 
 /// Held while this program writes mail. Dropping it frees the lock.
@@ -132,25 +155,21 @@ impl WriterLock {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options
+        let file = options
             .open(dir.join(LOCK_FILE))
             .map_err(|e| LockError::Io(e.kind()))?;
         match file.try_lock() {
             Ok(()) => {
                 // Only to name the holder; the lock works without it.
                 let note = format!("{} {}\n", std::process::id(), who.word());
-                if file
-                    .set_len(0)
-                    .and_then(|()| file.write_all(note.as_bytes()))
-                    .is_err()
-                {
+                if write_note(dir, &note).is_err() {
                     log::warn!("lock: could not note the holder");
                 }
                 Ok(Self { _file: file })
             }
             Err(TryLockError::WouldBlock) => Err(LockError::Busy {
                 asker: who,
-                holder: read_holder(&mut file),
+                holder: read_holder(dir),
             }),
             Err(TryLockError::Error(e)) => Err(LockError::Io(e.kind())),
         }
@@ -204,6 +223,21 @@ mod tests {
                 })
             }
         );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_note_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tg-note-{}", std::process::id()));
+        let held = WriterLock::acquire(&dir, Who::Watch).unwrap();
+        let mode = std::fs::metadata(dir.join(NOTE_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
