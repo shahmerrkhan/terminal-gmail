@@ -2,6 +2,55 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## Step 16: three systems and release (real machines)
+
+The command is now `tmail` (the program file used to be `terminal-gmail`). The package, keyring name and data folder keep the old name. **After step 16, every command below that says `terminal-gmail` as a program means `tmail`**; the old build in the step 14b section is still called `terminal-gmail`. Counts and wording only in notes; never write mail text, a password or a key anywhere.
+
+### M16-0 (risky: opens your real database under the new name) The rename lost nothing
+
+Do this on your Linux machine before anything else in step 16, with the build from this step, after the step 14b backup (M0) exists.
+
+- [ ] Build with `cargo build --release` and check the file `release/tmail` exists (and `release/terminal-gmail` does not).
+- [ ] Run `tmail --version`: it prints `tmail 0.1.0`. `tmail --help` shows `tmail` in every example.
+- [ ] Run `tmail`: it opens the app straight away, with no new login and no passphrase prompt that you did not have before. Same keyring entry (`terminal-gmail`), same data folder, same mail.
+- [ ] Time to the first screen is still within the step 15 target (`tmail bench startup`, release build).
+
+### M16-1 Fresh install from the download, following only the README
+
+On each system, on a clean user (or a virtual machine), use only the README, from the draft release's files. Use the throwaway Gmail account.
+
+- [ ] Linux: download, check with `sha256sum`, unpack, copy to `~/.local/bin`, run `tmail`. Note the Linux version used (the file is built on Ubuntu 22.04).
+- [ ] Mac, Apple chip: same, including the "Open Anyway" steps. Did the program start at all (an Apple chip needs at least an ad-hoc signature)? Did every README step match what you saw?
+- [ ] Mac, Intel chip (or a Mac that can run it): same. CI only built this one, it did not run it.
+- [ ] Windows: same, including the SmartScreen "Run anyway" steps and the `Unblock-File` command.
+- [ ] Every README step matched what you saw on screen. Write each place where it did not into `docs/gmail-notes.md` (wording only) and fix the README.
+- [ ] `SHA256SUMS.txt` on the release page matches each downloaded file, and each download starts.
+
+### M16-2 Terminal mouse on each system
+
+- [ ] Linux terminal: click a mail, a tab and a sidebar label; scroll the list with the wheel.
+- [ ] Mac Terminal and iTerm2: the same.
+- [ ] Windows Terminal: the same. Also the old console window (`cmd.exe` outside Windows Terminal): note what works. The keyboard must work in all.
+
+### M16-3 Keyring
+
+- [ ] Mac: after installing a second build over the first, does the Keychain ask for permission? (Expected: it may, because the program is not signed.) Is the README's note true?
+- [ ] Windows: the key shows in Credential Manager as `terminal-gmail`; no prompt.
+- [ ] Linux without a Secret Service (for example a bare VM): `tmail` says so and asks for a passphrase; the passphrase works on the next start.
+
+### M16-4 Windows attachments
+
+- [ ] Open an attachment (a small PDF in the throwaway account). The viewer opens it, and the copy is under `%LOCALAPPDATA%\terminal-gmail\data\open-tmp\`.
+- [ ] Quit tmail with the viewer still open on the copy. tmail must not crash. Close the viewer, start tmail again: the copy is gone.
+- [ ] Quit tmail normally: the folder of copies is gone.
+- [ ] Press Ctrl-C and close the console window while tmail runs: the copies are gone at the next start at the latest, and a second tmail starts normally (no stuck lock).
+
+### M16-5 Mac attachments and files
+
+- [ ] Open an attachment: the copy is under `~/Library/Application Support/terminal-gmail/open-tmp/` and is removed on quit.
+- [ ] The folder of copies and the data folder are only readable by you (`ls -ld` shows `drwx------` for the copies folder).
+- [ ] Close the Terminal window while tmail runs: the lock is freed (start `tmail` again).
+
 ## Before the first real run of the step 14b build
 
 Throwaway account only. This build upgrades the database to version 12, and older builds then refuse it. M0 comes first and is the riskiest: do it before the new build opens the real database in any way.
