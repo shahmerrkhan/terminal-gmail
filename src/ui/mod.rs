@@ -87,13 +87,21 @@ pub fn spawn_forwarder(from: Receiver<SyncMsg>, to: Sender<Msg>) -> std::io::Res
 
 /// Is this program in the foreground of the terminal on standard input?
 /// `true` if that cannot be told.
+#[cfg(unix)]
 pub fn in_foreground() -> bool {
     // SAFETY: both calls only read numbers from the kernel.
     let (front, own) = unsafe { (libc::tcgetpgrp(libc::STDIN_FILENO), libc::getpgrp()) };
     front < 0 || front == own
 }
 
+/// Windows has no foreground process group: always `true`.
+#[cfg(not(unix))]
+pub fn in_foreground() -> bool {
+    true
+}
+
 /// Has the terminal on `fd` gone away (window closed, connection lost)?
+#[cfg(unix)]
 pub fn terminal_hung_up(fd: std::os::fd::RawFd) -> bool {
     let mut poll = libc::pollfd {
         fd,
@@ -115,6 +123,11 @@ pub fn terminal_hung_up(fd: std::os::fd::RawFd) -> bool {
 /// back can never stop the program. SIGSTOP cannot be caught.
 ///
 /// The signals are caught when this returns.
+///
+/// On Windows there are no such signals: Ctrl-C (which the screen normally
+/// receives as a key) and the console close event end the program the same
+/// way.
+#[cfg(unix)]
 pub fn spawn_signals(control: Control, to: Sender<Msg>) -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -159,6 +172,41 @@ pub fn spawn_signals(control: Control, to: Sender<Msg>) -> std::io::Result<()> {
                 }
             });
             log::info!("ui: asked to end by a signal or a closed terminal");
+            control.quit();
+            let _ = to.send(Msg::Quit);
+        })
+        .map(|_| ())
+}
+
+#[cfg(not(unix))]
+pub fn spawn_signals(control: Control, to: Sender<Msg>) -> std::io::Result<()> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (mut int, mut brk, mut close, mut logoff, mut shutdown) = {
+        let _inside = runtime.enter();
+        (
+            ctrl_c()?,
+            ctrl_break()?,
+            ctrl_close()?,
+            ctrl_logoff()?,
+            ctrl_shutdown()?,
+        )
+    };
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = int.recv() => {}
+                    _ = brk.recv() => {}
+                    _ = close.recv() => {}
+                    _ = logoff.recv() => {}
+                    _ = shutdown.recv() => {}
+                }
+            });
+            log::info!("ui: asked to end by a console event");
             control.quit();
             let _ = to.send(Msg::Quit);
         })

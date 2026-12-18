@@ -14,11 +14,11 @@
 //! Nothing here logs a name, a path or the bytes: only counts and errors.
 
 use std::collections::HashMap;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::platform::{self, is_our_folder, private_folder};
 use crate::ui::text::{cut, display_clean, width};
 
 /// The folder for copies inside `$XDG_RUNTIME_DIR`.
@@ -215,13 +215,12 @@ pub fn copy_place(data_dir: &Path, runtime: Option<&Path>) -> PathBuf {
 
 /// Every place an earlier run may have left copies in.
 pub fn leftover_places(data_dir: &Path, runtime: Option<&Path>) -> Vec<PathBuf> {
-    // SAFETY: only reads a number from the kernel.
-    let user = unsafe { libc::geteuid() };
-    let runtime = runtime.map_or_else(
-        || PathBuf::from(format!("/run/user/{user}")),
-        Path::to_path_buf,
-    );
-    vec![runtime.join(RUNTIME_FOLDER), data_dir.join(DATA_FOLDER)]
+    let runtime = runtime
+        .map(Path::to_path_buf)
+        .or_else(platform::default_runtime_dir);
+    let mut places: Vec<PathBuf> = runtime.iter().map(|r| r.join(RUNTIME_FOLDER)).collect();
+    places.push(data_dir.join(DATA_FOLDER));
+    places
 }
 
 /// The two, as this process sees its environment.
@@ -233,32 +232,6 @@ pub fn places(data_dir: &Path) -> (PathBuf, Vec<PathBuf>) {
     )
 }
 
-/// Is this a folder (not a link) of ours?
-fn is_our_folder(path: &Path) -> bool {
-    // SAFETY: only reads a number from the kernel.
-    let user = unsafe { libc::geteuid() };
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == user)
-}
-
-/// Makes `path` a folder only this user can use, or fails. A link, another
-/// user's folder, or a disk that does not keep file modes is refused.
-fn private_folder(path: &Path) -> io::Result<()> {
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let refused = || io::Error::other("the folder for copies cannot be made private");
-    if !is_our_folder(path) {
-        return Err(refused());
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    if fs::symlink_metadata(path)?.permissions().mode() & 0o077 != 0 {
-        return Err(refused());
-    }
-    Ok(())
-}
-
 fn lock_path(run: &Path) -> PathBuf {
     let mut name = run.as_os_str().to_owned();
     name.push(".lock");
@@ -267,18 +240,10 @@ fn lock_path(run: &Path) -> PathBuf {
 
 /// Opens and locks a lock file. `None`: a running app holds it.
 fn lock_file(path: &Path) -> Option<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .ok()?;
+    let file = platform::open_lock_file(path).ok()?;
     file.try_lock().ok()?;
     // Someone may have removed the file between opening and locking it.
-    let same = fs::metadata(path).ok()?.ino() == file.metadata().ok()?.ino();
-    same.then_some(file)
+    platform::same_file(path, &file)?.then_some(file)
 }
 
 /// Removes the copies of runs that are over. Folders a running app holds are
@@ -309,7 +274,7 @@ pub fn clean_leftovers(places: &[PathBuf]) -> usize {
                 continue;
             };
             let removed = match fs::symlink_metadata(&run) {
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&run),
+                Ok(meta) if meta.is_dir() => platform::remove_copies(&run),
                 Ok(_) => fs::remove_file(&run),
                 Err(_) => Ok(()),
             };
@@ -359,7 +324,7 @@ impl TempCopies {
             let Some(lock) = lock_file(&lock_path(&dir)) else {
                 continue;
             };
-            DirBuilder::new().mode(0o700).create(&dir)?;
+            platform::make_private_dir(&dir)?;
             self.run = Some(Run {
                 dir: dir.clone(),
                 _lock: lock,
@@ -389,22 +354,21 @@ impl TempCopies {
         let mut number = self.written.len() + 1;
         let folder = loop {
             let folder = run.join(number.to_string());
-            match DirBuilder::new().mode(0o700).create(&folder) {
+            match platform::make_private_dir(&folder) {
                 Ok(()) => break folder,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => number += 1,
                 Err(e) => return Err(e),
             }
         };
         let path = folder.join(format!("attachment.{ending}"));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .open(&path)?;
+        let mut file = platform::create_read_only_file(&path)?;
         if let Err(error) = file.write_all(data) {
+            drop(file);
             let _ = fs::remove_file(&path);
             return Err(error);
         }
+        drop(file);
+        platform::finish_read_only(&path);
         self.written.insert(key, path.clone());
         Ok(path)
     }
@@ -415,7 +379,7 @@ impl Drop for TempCopies {
         let Some(run) = self.run.take() else {
             return;
         };
-        if let Err(error) = fs::remove_dir_all(&run.dir) {
+        if let Err(error) = platform::remove_copies(&run.dir) {
             log::warn!("attachments: copies not removed: {:?}", error.kind());
             return;
         }

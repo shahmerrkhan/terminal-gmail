@@ -23,7 +23,7 @@ pub const LOCK_FILE: &str = "writer.lock";
 pub enum Who {
     /// The app itself: the screen or the first download.
     Sync,
-    /// `terminal-gmail watch`.
+    /// `tmail watch`.
     Watch,
     Import,
 }
@@ -39,8 +39,8 @@ impl Who {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Sync => "Another terminal-gmail window",
-            Self::Watch => "`terminal-gmail watch`",
+            Self::Sync => "Another tmail window",
+            Self::Watch => "`tmail watch`",
             Self::Import => "A Takeout import",
         }
     }
@@ -81,7 +81,7 @@ impl std::fmt::Display for LockError {
             _ => {
                 match holder {
                     Some(h) => write!(f, "{} (process {})", h.who.name(), h.pid)?,
-                    None => f.write_str("Another terminal-gmail run")?,
+                    None => f.write_str("Another tmail run")?,
                 }
                 f.write_str(" is using the mailbox. ")?;
                 f.write_str(if asker == Who::Import {
@@ -96,14 +96,6 @@ impl std::fmt::Display for LockError {
 
 impl std::error::Error for LockError {}
 
-/// Is the process stopped (state `T`)? Unknown counts as no.
-fn is_suspended(stat: &str) -> bool {
-    // "pid (name) state ..."; the name may hold anything, so look after the
-    // last bracket.
-    stat.rsplit_once(") ")
-        .is_some_and(|(_, rest)| rest.starts_with(['T', 't']))
-}
-
 /// Reads what the holder wrote. `None` if it wrote nothing usable or that
 /// process is gone.
 fn read_holder(file: &mut File) -> Option<Holder> {
@@ -114,11 +106,12 @@ fn read_holder(file: &mut File) -> Option<Holder> {
     let who = [Who::Sync, Who::Watch, Who::Import]
         .into_iter()
         .find(|w| w.word() == word)?;
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `None`: that process is gone (only Linux can tell).
+    let suspended = crate::platform::holder_is_stopped(pid)?;
     Some(Holder {
         pid,
         who,
-        suspended: is_suspended(&stat),
+        suspended,
     })
 }
 
@@ -183,10 +176,7 @@ mod tests {
     #[test]
     fn lock_message_names_the_holder_not_the_asker() {
         let text = busy(Who::Sync, Who::Watch, false);
-        assert!(
-            text.starts_with("`terminal-gmail watch` (process 4321)"),
-            "{text}"
-        );
+        assert!(text.starts_with("`tmail watch` (process 4321)"), "{text}");
         assert!(!text.contains("Takeout"), "{text}");
         let text = busy(Who::Watch, Who::Import, false);
         assert!(
@@ -220,8 +210,8 @@ mod tests {
 
     #[test]
     fn lock_process_state_is_read_after_the_name() {
-        assert!(is_suspended("12 (a) b) T 1 12"));
-        assert!(!is_suspended("12 (T) T) S 1 12"));
-        assert!(!is_suspended(""));
+        assert!(crate::platform::stat_is_stopped("12 (a) b) T 1 12"));
+        assert!(!crate::platform::stat_is_stopped("12 (T) T) S 1 12"));
+        assert!(!crate::platform::stat_is_stopped(""));
     }
 }
