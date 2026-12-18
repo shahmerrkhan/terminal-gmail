@@ -85,7 +85,7 @@ jobs:
         run: cargo build
 
       - name: Test
-        run: cargo test
+        run: cargo test --no-fail-fast
 
       # The built program must start, and the command must be called tmail.
       - name: Start the program (--version)

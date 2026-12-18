@@ -1089,6 +1089,25 @@ fn left(dir: &Path) -> usize {
     fs::read_dir(dir.join("run/terminal-gmail")).map_or(0, Iterator::count)
 }
 
+/// The one file named `attachment.*` somewhere under the folder for copies.
+#[cfg(target_os = "macos")]
+fn find_copy(root: &Path) -> Option<PathBuf> {
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_copy(&path) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("attachment."))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// A terminal for a child: the end the test types into, and the child's end.
 fn terminal() -> (fs::File, OwnedFd) {
     let (mut main, mut side) = (0, 0);
@@ -1199,10 +1218,24 @@ fn screen_ends(how: &str) {
         keys.write_all(key.as_bytes()).unwrap();
         std::thread::sleep(Duration::from_millis(150));
     }
-    wait_for("the viewer", || {
-        fs::read_to_string(&opened).is_ok_and(|t| t.ends_with('\n'))
-    });
-    let copy = PathBuf::from(fs::read_to_string(&opened).unwrap().trim());
+    // Linux: the fake `xdg-open` above is what the program runs, and says
+    // what it was given. The Mac program runs `/usr/bin/open` by its full
+    // path, so no fake can stand in: look for the copy itself instead.
+    #[cfg(target_os = "macos")]
+    let copy = {
+        let root = dir.0.join("run/terminal-gmail");
+        let whole =
+            |path: &PathBuf| fs::metadata(path).is_ok_and(|m| m.len() == pdf(100).len() as u64);
+        wait_for("the copy", || find_copy(&root).is_some_and(|p| whole(&p)));
+        find_copy(&root).unwrap()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let copy = {
+        wait_for("the viewer", || {
+            fs::read_to_string(&opened).is_ok_and(|t| t.ends_with('\n'))
+        });
+        PathBuf::from(fs::read_to_string(&opened).unwrap().trim())
+    };
     assert!(copy.starts_with(&dir.0) && copy.exists(), "{copy:?}");
     assert_eq!(fs::read(&copy).unwrap(), pdf(100));
 

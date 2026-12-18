@@ -31,6 +31,7 @@ On each system, on a clean user (or a virtual machine), use only the README, fro
 - [ ] Linux terminal: click a mail, a tab and a sidebar label; scroll the list with the wheel.
 - [ ] Mac Terminal and iTerm2: the same.
 - [ ] Windows Terminal: the same. Also the old console window (`cmd.exe` outside Windows Terminal): note what works. The keyboard must work in all.
+- [ ] Windows, both Windows Terminal and the old console window: quit with `q`, then end tmail with Ctrl-C on a second run. Each time the cursor is back, the normal screen is back (no leftover tmail screen), and clicking in the window does not type junk. CI cannot check this: it has no real console, so the escape-code asserts in `ui::terminal` tests are skipped on Windows.
 
 ### M16-3 Keyring
 
