@@ -1104,8 +1104,8 @@ fn terminal() -> (fs::File, OwnedFd) {
             &mut main,
             &mut side,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            &size,
+            std::ptr::null_mut(),
+            std::ptr::from_ref(&size).cast_mut(),
         )
     };
     assert_eq!(ok, 0, "no terminal");
@@ -1164,7 +1164,7 @@ fn screen_ends(how: &str) {
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
