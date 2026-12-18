@@ -140,8 +140,8 @@ fn ui_signals_a_hung_up_terminal_is_noticed() {
             &mut main,
             &mut side,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(opened, 0);
