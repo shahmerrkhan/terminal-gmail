@@ -1479,6 +1479,18 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn background_a_passphrase_lock_means_the_keyring_does_not_hold_the_key() {
+        let dir = temp("lockmode");
+        let keyring = Keyring::Folder(dir.join("keys"));
+        // No key.mode: the keyring gives a key (and makes one).
+        assert!(key_from_keyring(&dir, &keyring).unwrap().is_some());
+        // With the lock on, even a working keyring is not asked: the
+        // passphrase is needed.
+        secrets::write_lock_mode(&dir, secrets::LockMode::Passphrase).unwrap();
+        assert!(key_from_keyring(&dir, &keyring).unwrap().is_none());
+    }
+
     fn file(state: State) -> StatusFile {
         StatusFile {
             state,
