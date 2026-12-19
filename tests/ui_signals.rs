@@ -6,7 +6,7 @@
 //! A real window close stays a manual check.
 
 use std::io::{BufRead, BufReader};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -135,9 +135,8 @@ fn ui_signals_a_stopped_holder_is_named_as_suspended() {
     }
 }
 
-/// A window that went away without any signal is still noticed.
-#[test]
-fn ui_signals_a_hung_up_terminal_is_noticed() {
+/// A fake terminal: its two ends (the window's end, the program's end).
+fn terminal() -> (OwnedFd, OwnedFd) {
     let (mut main, mut side) = (0, 0);
     // SAFETY: two valid places for the two descriptors; no name, no settings.
     let opened = unsafe {
@@ -149,15 +148,32 @@ fn ui_signals_a_hung_up_terminal_is_noticed() {
             std::ptr::null_mut(),
         )
     };
-    assert_eq!(opened, 0);
+    assert_eq!(opened, 0, "no terminal");
+    // A child started by another test must not inherit these, or closing the
+    // window would not reach the other end until that child is gone.
+    for fd in [main, side] {
+        // SAFETY: setting a flag on a descriptor that was just opened.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
     // SAFETY: both descriptors were just opened and are owned here.
-    let (main, side) = unsafe {
-        use std::os::fd::{FromRawFd, OwnedFd};
-        (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(side))
-    };
+    unsafe { (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(side)) }
+}
+
+/// A window that went away without any signal is still noticed.
+#[test]
+fn ui_signals_a_hung_up_terminal_is_noticed() {
+    let (main, side) = terminal();
     assert!(!ui::terminal_hung_up(side.as_raw_fd()));
     drop(main);
-    assert!(ui::terminal_hung_up(side.as_raw_fd()));
+    // Wait for the hang-up to be reported rather than looking once.
+    let end = Instant::now() + Duration::from_secs(5);
+    while !ui::terminal_hung_up(side.as_raw_fd()) {
+        assert!(Instant::now() < end, "the hang-up was never reported");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Printing the final error to a terminal that is gone must not crash.
