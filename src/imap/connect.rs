@@ -169,7 +169,7 @@ async fn open_tls() -> Result<TlsStream<TcpStream>, ImapError> {
 }
 
 /// Certificates are always checked, against the bundled public roots.
-fn tls_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
