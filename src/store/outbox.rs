@@ -721,6 +721,17 @@ impl Store {
         ))
     }
 
+    /// The id of the account with this address, without making it. For code
+    /// that must not write (a read-only connection).
+    pub fn ensure_account_read_only(&self, email: &str) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT id FROM accounts WHERE email = ?1", [email], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
     // ---- attached files ----
 
     /// Adds a file (its bytes copied into the draft). `data` is `None` for a
