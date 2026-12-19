@@ -971,6 +971,56 @@ const MIGRATIONS: &[&str] = &[
               WHERE account_id = OLD.account_id AND gm_msgid = OLD.gm_msgid AND kind != 7;
          END;"
     ),
+    // 13: outgoing mail (step 19). One row per message, so a message is never
+    // copied between tables. `raw` (the finished bytes, never with a Bcc
+    // header) is NULL until the message is queued and again once it is sent or
+    // discarded. `bcc_list` is the only place Bcc addresses live. Nothing that
+    // exists is changed.
+    "CREATE TABLE outbox (
+         id              INTEGER PRIMARY KEY AUTOINCREMENT,
+         account_id      INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+         kind            TEXT NOT NULL DEFAULT 'new',
+         source_gm_msgid INTEGER,
+         source_gm_thrid INTEGER,
+         to_list         TEXT NOT NULL DEFAULT '',
+         cc_list         TEXT NOT NULL DEFAULT '',
+         bcc_list        TEXT NOT NULL DEFAULT '',
+         subject         TEXT NOT NULL DEFAULT '',
+         body            TEXT NOT NULL DEFAULT '',
+         in_reply_to     TEXT NOT NULL DEFAULT '',
+         references_list TEXT NOT NULL DEFAULT '',
+         reply_to_used   INTEGER NOT NULL DEFAULT 0,
+         message_id      TEXT,
+         date_header     TEXT,
+         raw             BLOB,
+         state           TEXT NOT NULL DEFAULT 'draft',
+         revision        INTEGER NOT NULL DEFAULT 0,
+         queued_at       INTEGER,
+         send_after      INTEGER,
+         attempts        INTEGER NOT NULL DEFAULT 0,
+         next_try        INTEGER NOT NULL DEFAULT 0,
+         unsure_since    INTEGER,
+         error_word      TEXT NOT NULL DEFAULT '',
+         created_at      INTEGER NOT NULL,
+         updated_at      INTEGER NOT NULL,
+         sent_at         INTEGER,
+         discarded_at    INTEGER
+     );
+     CREATE INDEX outbox_by_state ON outbox (account_id, state, send_after);
+     CREATE INDEX outbox_by_message_id ON outbox (account_id, message_id);
+     CREATE TABLE outbox_files (
+         id            INTEGER PRIMARY KEY AUTOINCREMENT,
+         outbox_id     INTEGER NOT NULL REFERENCES outbox (id) ON DELETE CASCADE,
+         name          TEXT NOT NULL,
+         mime          TEXT NOT NULL,
+         size          INTEGER NOT NULL DEFAULT 0,
+         inline        INTEGER NOT NULL DEFAULT 0,
+         data          BLOB,
+         from_gm_msgid INTEGER,
+         from_section  TEXT,
+         position      INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE INDEX outbox_files_by_outbox ON outbox_files (outbox_id, position);",
 ];
 
 pub fn latest_version() -> u32 {
@@ -1211,7 +1261,7 @@ mod tests {
             .unwrap()
         };
         let first = next(&conn);
-        migrate(&mut conn).unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..12]).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 12);
         assert_eq!(dump(&conn, OLD_ACTIONS), actions);
         assert_eq!(dump(&conn, PENDING), pending);
@@ -1254,7 +1304,7 @@ mod tests {
     #[test]
     fn trash_migration_12_a_restore_may_name_mail_that_is_not_stored_and_the_cascade_stays() {
         let mut conn = version_11_with_changes();
-        migrate(&mut conn).unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..12]).unwrap();
         conn.execute(
             "INSERT INTO actions (account_id, gm_msgid, gm_thrid, grp, kind, value, ready_at)
              VALUES (1, 777, 700, 9, 7, 1, 100), (1, 1, 10, 9, 7, 1, 100)",
@@ -1302,7 +1352,7 @@ mod tests {
         );
         assert_eq!(after, before, "rows, index, triggers and tables");
         // And the good migration still runs afterwards.
-        migrate(&mut conn).unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..12]).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 12);
         assert_eq!(dump(&conn, OLD_ACTIONS), before.0);
     }
@@ -1310,7 +1360,7 @@ mod tests {
     #[test]
     fn trash_migration_12_runs_once_even_if_another_copy_did_it_meanwhile() {
         let mut conn = version_11_with_changes();
-        migrate(&mut conn).unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..12]).unwrap();
         conn.execute(
             "INSERT INTO actions (account_id, gm_msgid, gm_thrid, grp, kind, value, ready_at)
              VALUES (1, 777, 700, 9, 7, 1, 100)",
@@ -1318,7 +1368,7 @@ mod tests {
         )
         .unwrap();
         // A copy that read version 11 before the first one finished.
-        apply_from(&mut conn, MIGRATIONS, 11).unwrap();
+        apply_from(&mut conn, &MIGRATIONS[..12], 11).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 12);
         let thread: i64 = conn
             .query_row("SELECT gm_thrid FROM actions WHERE kind = 7", [], |r| {
@@ -1350,7 +1400,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut conn = Connection::open(&path).unwrap();
                     barrier.wait();
-                    migrate(&mut conn)
+                    migrate_with(&mut conn, &MIGRATIONS[..12])
                 })
             })
             .collect();
@@ -1364,6 +1414,97 @@ mod tests {
             ["Integer(1)|Integer(1)"]
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    const ALL_OLD_ROWS: &str = "SELECT 'a', id, email FROM accounts \
+        UNION ALL SELECT 'm', gm_msgid, subject FROM messages \
+        UNION ALL SELECT 'q', id, kind FROM actions ORDER BY 1, 2";
+
+    #[test]
+    fn outbox_migration_13_keeps_every_old_row_and_adds_the_tables() {
+        let mut conn = version_11_with_changes();
+        migrate_with(&mut conn, &MIGRATIONS[..12]).unwrap();
+        let before = dump(&conn, ALL_OLD_ROWS);
+        assert!(!before.is_empty());
+        let tables = |conn: &Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let tables_before = tables(&conn);
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 13);
+        assert_eq!(dump(&conn, ALL_OLD_ROWS), before);
+        let added: Vec<String> = tables(&conn)
+            .into_iter()
+            .filter(|t| !tables_before.contains(t))
+            .collect();
+        assert_eq!(added, ["outbox", "outbox_files"]);
+    }
+
+    #[test]
+    fn outbox_migration_13_a_broken_upgrade_leaves_version_12_and_every_row() {
+        let mut conn = version_11_with_changes();
+        migrate_with(&mut conn, &MIGRATIONS[..12]).unwrap();
+        let before = (
+            dump(&conn, ALL_OLD_ROWS),
+            dump(
+                &conn,
+                "SELECT type, name FROM sqlite_master ORDER BY type, name",
+            ),
+        );
+        let broken = format!("{} THIS IS NOT SQL;", MIGRATIONS[12]);
+        let mut bad = MIGRATIONS.to_vec();
+        bad[12] = &broken;
+        assert!(migrate_with(&mut conn, &bad).is_err());
+        assert_eq!(current_version(&conn).unwrap(), 12);
+        let after = (
+            dump(&conn, ALL_OLD_ROWS),
+            dump(
+                &conn,
+                "SELECT type, name FROM sqlite_master ORDER BY type, name",
+            ),
+        );
+        assert_eq!(after, before, "no half-made outbox table is left");
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 13);
+        assert_eq!(dump(&conn, ALL_OLD_ROWS), before.0);
+    }
+
+    #[test]
+    fn outbox_migration_13_older_code_refuses_the_database_and_changes_nothing() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 13);
+        conn.execute("INSERT INTO accounts (email) VALUES ('a@example.test')", [])
+            .unwrap();
+        let before = dump(
+            &conn,
+            "SELECT type, name, sql FROM sqlite_master ORDER BY name",
+        );
+        // A build that knows only the first twelve migrations is "older code".
+        let result = migrate_with(&mut conn, &MIGRATIONS[..12]);
+        assert!(matches!(
+            result,
+            Err(StoreError::NewerSchema {
+                found: 13,
+                known: 12
+            })
+        ));
+        assert_eq!(current_version(&conn).unwrap(), 13);
+        assert_eq!(
+            dump(
+                &conn,
+                "SELECT type, name, sql FROM sqlite_master ORDER BY name"
+            ),
+            before
+        );
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("update tmail"), "{message}");
     }
 
     #[test]
