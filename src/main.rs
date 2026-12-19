@@ -249,6 +249,10 @@ fn open_account_with_key(
 ) -> Result<(Store, KeyMode, Option<SavedLogin>, DbKey), String> {
     let db_path = dir.join("mail.db");
     let (key, mode) = open_key(!db_path.exists())?;
+    // A running hidden copy of an older build is stopped before the upgrade.
+    if let Some(line) = background::stop_old_copy_before_upgrade(dir, &key) {
+        println!("{line}");
+    }
     let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
     let saved = match store.first_account_email().map_err(|e| e.to_string())? {
         None => None,
@@ -307,7 +311,25 @@ fn start(dir: &Path) -> Result<(), String> {
             None => return Ok(()),
         }
     };
-    open_screen(dir, store, key, address, password, limits, writer)
+    let result = open_screen(dir, store, key.clone(), address, password, limits, writer);
+    // The window has ended and let go of the writer lock. Mail still waiting
+    // goes out through the hidden copy, or next time tmail opens.
+    if result.is_ok() {
+        match background::after_quit(dir, &key) {
+            background::Outgoing::Nothing => {}
+            background::Outgoing::Started(n) => println!(
+                "{n} message{} still waiting to send. A background copy will send {} when you are online, then stop.",
+                if n == 1 { " is" } else { "s are" },
+                if n == 1 { "it" } else { "them" }
+            ),
+            background::Outgoing::NextTime(n) => println!(
+                "{n} message{} still waiting to send. {} will go out next time you open tmail.",
+                if n == 1 { " is" } else { "s are" },
+                if n == 1 { "It" } else { "They" }
+            ),
+        }
+    }
+    result
 }
 
 /// The first-run questions and the login check, in plain text. With
