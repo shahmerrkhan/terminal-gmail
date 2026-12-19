@@ -25,6 +25,7 @@ use terminal_gmail::sync::budget::{
 };
 use terminal_gmail::sync::runner::{Control, SyncStatus};
 use terminal_gmail::sync::{self, Pacing, Progress, Reconnect, Wait};
+use terminal_gmail::ui::onboarding;
 use terminal_gmail::{logging, ui, ui::setup};
 
 /// Where the app keeps its files. The variable is for manual tests, so they
@@ -240,13 +241,13 @@ struct SavedLogin {
 type Account = (Store, KeyMode, Option<SavedLogin>);
 
 fn open_account(dir: &Path) -> Result<Account, String> {
-    open_account_with_key(dir).map(|o| (o.store, o.mode, o.saved))
+    open_account_with_key(dir, None).map(|o| (o.store, o.mode, o.saved))
 }
 
 /// Like `open_account`, and also gives the database key (the screen opens a
 /// second connection and the sync thread a third) and, with a passphrase
 /// lock, the passphrase for this session (memory only).
-fn open_account_with_key(dir: &Path) -> Result<Opened, String> {
+fn open_account_with_key(dir: &Path, given: Option<&Passphrase>) -> Result<Opened, String> {
     let db_path = dir.join("mail.db");
     // A lock change that was interrupted is finished or undone first.
     if let Err(error) = rekey::recover(dir) {
@@ -257,10 +258,20 @@ fn open_account_with_key(dir: &Path) -> Result<Opened, String> {
                 .into(),
         );
     }
+    // A passphrase from the first-run setup makes the lock: the file says so
+    // before the database is made under that key.
+    if given.is_some() {
+        secrets::write_lock_mode(dir, LockMode::Passphrase).map_err(|e| e.to_string())?;
+    }
     let lock = secrets::read_lock_mode(dir).map_err(|e| e.to_string())?;
-    let (store, key, mode, passphrase) = match lock {
-        LockMode::Passphrase => open_with_lock(&db_path)?,
-        LockMode::Keyring => {
+    let (store, key, mode, passphrase) = match (lock, given) {
+        (LockMode::Passphrase, Some(given)) => {
+            let key = given.key().map_err(|e| e.to_string())?;
+            let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
+            (store, key, KeyMode::Passphrase, Some(given.clone()))
+        }
+        (LockMode::Passphrase, None) => open_with_lock(&db_path)?,
+        (LockMode::Keyring, _) => {
             let (key, mode, passphrase) = open_key(!db_path.exists())?;
             let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
             (store, key, mode, passphrase)
@@ -333,6 +344,25 @@ fn open_with_lock(db_path: &Path) -> Result<(Store, DbKey, KeyMode, Option<Passp
 /// Wrong passphrases allowed at the prompt before the program ends.
 const LOCK_TRIES: u32 = 3;
 
+/// The guided first-run setup. `None` means the person quit.
+fn run_first_run() -> Result<Option<onboarding::Outcome>, String> {
+    // Only reads: nothing is made in the keyring if the setup is cancelled.
+    let keyring = !matches!(
+        SystemKeyring::database_key().load(),
+        Err(SecretsError::KeyringUnavailable)
+    );
+    let check: onboarding::CheckFn = Arc::new(|address, password| {
+        let runtime = new_runtime().map_err(|_| ImapError::Other)?;
+        let counter = ByteCounter::new();
+        runtime.block_on(async {
+            let mut session = connect_gmail_counted(address, password, &counter).await?;
+            logout(&mut session).await;
+            Ok(())
+        })
+    });
+    onboarding::run(keyring, check).map_err(|e| format!("Could not use the terminal: {e}"))
+}
+
 fn new_runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -353,28 +383,66 @@ fn start(dir: &Path) -> Result<(), String> {
     if std::io::stdin().is_terminal() && !ui::in_foreground() {
         return Err("tmail must run in the foreground (without `&`).".into());
     }
-    let Opened {
-        store,
-        mode,
-        saved,
-        key,
-        passphrase,
-    } = open_account_with_key(dir)?;
     // The screen needs a real terminal. Without one (a pipe, a script) the
     // app keeps its old text behaviour.
     let screen = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    // The first run on a terminal is the guided setup. It runs before the
+    // database is made, so the database is made under the right key.
+    let mut early_writer = None;
+    let mut fresh: Option<onboarding::Outcome> = None;
+    if screen && !dir.join("mail.db").exists() {
+        // A hidden copy of an earlier install may hold the lock: say so now,
+        // not after the questions.
+        early_writer = Some(WriterLock::acquire(dir, Who::Sync).map_err(|e| e.to_string())?);
+        match run_first_run()? {
+            Some(outcome) => fresh = Some(outcome),
+            None => {
+                println!("Setup cancelled. Nothing was saved.");
+                return Ok(());
+            }
+        }
+    }
+    let given = fresh.as_ref().and_then(|o| o.passphrase.clone());
+    if let Some(outcome) = &fresh
+        && outcome.passphrase.is_none()
+    {
+        // A lock file left by an earlier, cancelled setup must not apply.
+        let _ = std::fs::remove_file(dir.join(secrets::KEY_MODE_FILE));
+    }
+    let Opened {
+        store,
+        mode,
+        mut saved,
+        key,
+        passphrase,
+    } = open_account_with_key(dir, given.as_ref())?;
+    let mut just_logged_in = None;
+    if let Some(outcome) = fresh {
+        // The login worked in the wizard: save it now.
+        store
+            .ensure_account(&outcome.address)
+            .map_err(|e| e.to_string())?;
+        save_password(mode, &store, &outcome.address, &outcome.password)?;
+        just_logged_in = Some((outcome.address, outcome.password));
+        saved = None;
+    }
     // One writer at a time: a Takeout import must not run while this does.
     // With a screen, a busy lock only means waiting before syncing.
-    let writer = match WriterLock::acquire(dir, Who::Sync) {
-        Ok(lock) => Some(lock),
-        Err(LockError::Busy { .. }) if screen && saved.is_some() => None,
-        Err(error) => return Err(error.to_string()),
+    let writer = match early_writer {
+        Some(lock) => Some(lock),
+        None => match WriterLock::acquire(dir, Who::Sync) {
+            Ok(lock) => Some(lock),
+            Err(LockError::Busy { .. }) if screen && saved.is_some() => None,
+            Err(error) => return Err(error.to_string()),
+        },
     };
     // A saved login with a second password to try needs the plain-text login
     // once (it repairs the slot); everything else with a saved login opens
     // the screen at once, with or without a network.
     let go_straight = screen && saved.as_ref().is_some_and(|login| login.fallback.is_none());
-    let (address, password) = if go_straight {
+    let (address, password) = if let Some(login) = just_logged_in {
+        login
+    } else if go_straight {
         let login = saved.expect("checked above");
         (login.address, login.password)
     } else {
