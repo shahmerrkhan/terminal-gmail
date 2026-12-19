@@ -290,3 +290,72 @@ fn compose_keys_typed_into_the_form_do_not_trigger_list_commands() {
     use terminal_gmail::ui::compose::Focus;
     assert_eq!(e.app.compose().unwrap().field(Focus::To), "qeRAFO#!sz");
 }
+
+#[test]
+fn compose_forward_copies_saved_attachments_and_waits_for_the_ones_not_saved_yet() {
+    use terminal_gmail::mime::{Attachment, Transfer};
+    let mut e = env("fwdfiles");
+    let file = |section: &str, name: &str| Attachment {
+        section: section.into(),
+        name: name.into(),
+        mime: "application/pdf".into(),
+        transfer: Transfer::Base64,
+        octets: 8,
+        inline: false,
+    };
+    e.screen
+        .save_attachment_list(
+            e.account,
+            11,
+            &[file("2", "saved.pdf"), file("3", "later.pdf")],
+        )
+        .unwrap();
+    e.screen
+        .save_attachment_data(e.account, 11, "2", b"PDF-A")
+        .unwrap();
+    e.keys(KeyCode::Char('F'));
+    use terminal_gmail::ui::compose::Focus;
+    let c = e.app.compose().unwrap();
+    let names: Vec<_> = c
+        .files()
+        .iter()
+        .map(|f| (f.name.clone(), f.has_data))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("saved.pdf".to_string(), true),
+            ("later.pdf".to_string(), false)
+        ]
+    );
+    // The one that is not saved is asked for, once.
+    assert_eq!(e.app.take_forward_downloads(), [(11, "3".to_string())]);
+    e.app.refresh(&StoreSource {
+        store: &e.screen,
+        account_id: e.account,
+    });
+    assert!(e.app.take_forward_downloads().is_empty(), "not asked twice");
+    // It cannot be sent yet, even with an address.
+    e.type_text("to@example.test");
+    assert_eq!(e.input(ctrl('s')), Action::None);
+    assert!(
+        e.draw().contains("Waiting for the forwarded files"),
+        "{}",
+        e.draw()
+    );
+    assert_eq!(e.app.compose().unwrap().field(Focus::To), "to@example.test");
+    // The download is saved; the next refresh copies it into the draft.
+    e.screen
+        .save_attachment_data(e.account, 11, "3", b"PDF-B")
+        .unwrap();
+    e.app.refresh(&StoreSource {
+        store: &e.screen,
+        account_id: e.account,
+    });
+    assert!(e.app.compose().unwrap().files().iter().all(|f| f.has_data));
+    // Now it asks about the missing subject? No: the forward has one. It queues.
+    assert_eq!(e.input(ctrl('s')), Action::OutboxWake);
+    let queued = e.rows(&[State::Queued]);
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].has_raw);
+}

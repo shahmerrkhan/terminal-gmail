@@ -20,15 +20,25 @@ fn envelope() -> Envelope {
     }
 }
 
-fn quick() -> Timeouts {
+/// Long enough for a slow machine; a test that makes the server stall on
+/// purpose uses `run_stalled` instead.
+fn waits(ms: u64) -> Timeouts {
     Timeouts {
-        connect: Duration::from_millis(200),
-        reply: Duration::from_millis(200),
-        body: Duration::from_millis(200),
+        connect: Duration::from_millis(ms),
+        reply: Duration::from_millis(ms),
+        body: Duration::from_millis(ms),
     }
 }
 
 fn run(fake: &FakeSmtp, password: &str) -> Report {
+    run_with(fake, password, waits(3000))
+}
+
+fn run_stalled(fake: &FakeSmtp, password: &str) -> Report {
+    run_with(fake, password, waits(100))
+}
+
+fn run_with(fake: &FakeSmtp, password: &str, timeouts: Timeouts) -> Report {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -41,7 +51,7 @@ fn run(fake: &FakeSmtp, password: &str) -> Report {
             &AppPassword::from_typed(password).unwrap(),
             &envelope(),
             RAW,
-            quick(),
+            timeouts,
         )
         .await
     })
@@ -77,7 +87,7 @@ fn smtp_phase_connect_greeting_dropped_is_retried() {
 fn smtp_phase_login_a_stall_times_out_and_is_retried() {
     let fake = fake();
     fake.fault(Step::Ehlo, Fault::Stall);
-    let r = run(&fake, PASSWORD);
+    let r = run_stalled(&fake, PASSWORD);
     assert_eq!(
         (r.phase, r.outcome),
         (Phase::Login, Outcome::RetryLater(Word::Offline))
@@ -169,7 +179,7 @@ fn smtp_phase_after_the_end_marker_a_drop_or_a_stall_is_unsure() {
     for fault in [Fault::Drop, Fault::Stall] {
         let fake = fake();
         fake.fault(Step::Final, fault);
-        let r = run(&fake, PASSWORD);
+        let r = run_stalled(&fake, PASSWORD);
         assert_eq!((r.phase, r.outcome), (Phase::AfterBody, Outcome::Unsure));
         // The server did get the whole message: this is exactly the case
         // where a blind retry would send a second copy.
@@ -266,7 +276,7 @@ fn smtp_an_address_that_would_change_a_command_is_never_sent() {
                 to: vec!["a@b.test>\r\nRCPT TO:<c@d.test".into()],
             },
             RAW,
-            quick(),
+            waits(3000),
         )
         .await
     });
