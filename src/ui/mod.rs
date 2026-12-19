@@ -7,6 +7,7 @@
 
 pub mod actions;
 pub mod app;
+pub mod compose;
 pub mod edit;
 pub mod filepick;
 pub mod labels;

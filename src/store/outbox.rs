@@ -625,6 +625,19 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Removes a draft that has nothing in it (no address, subject, text or
+    /// file): empty drafts are not kept. Returns whether it was removed.
+    pub fn outbox_delete_if_empty(&self, id: i64) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM outbox WHERE id = ?1 AND state = 'draft'
+                AND trim(to_list || cc_list || bcc_list || subject) = ''
+                AND trim(body) = '' AND kind = 'new'
+                AND NOT EXISTS (SELECT 1 FROM outbox_files WHERE outbox_id = ?1)",
+            [id],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn outbox_restore(&self, id: i64, now: i64) -> Result<bool, StoreError> {
         let changed = self.conn.execute(
             "UPDATE outbox SET state = 'draft', message_id = NULL, date_header = NULL,
@@ -1148,5 +1161,31 @@ mod tests {
             o.body
         );
         assert!(store.compose_original(account, 8).unwrap().is_none());
+    }
+
+    #[test]
+    fn outbox_an_empty_new_draft_is_not_kept_but_a_reply_or_one_with_text_is() {
+        let (store, account) = store();
+        let empty = store.outbox_create(account, &Draft::blank(), 100).unwrap();
+        let text = store.outbox_create(account, &draft("x"), 100).unwrap();
+        let with_file = store.outbox_create(account, &Draft::blank(), 100).unwrap();
+        store
+            .outbox_add_file(with_file, "a", "text/plain", 1, false, Some(b"a"), None)
+            .unwrap();
+        let reply = store
+            .outbox_create(
+                account,
+                &Draft {
+                    kind: Kind::Reply,
+                    ..Draft::blank()
+                },
+                100,
+            )
+            .unwrap();
+        assert!(store.outbox_delete_if_empty(empty).unwrap());
+        assert!(!store.outbox_delete_if_empty(text).unwrap());
+        assert!(!store.outbox_delete_if_empty(with_file).unwrap());
+        assert!(!store.outbox_delete_if_empty(reply).unwrap());
+        assert!(store.outbox_get(empty).unwrap().is_none());
     }
 }
