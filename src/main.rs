@@ -484,6 +484,24 @@ fn open_screen(
     )
     .map_err(thread_error)?;
 
+    sync::outbox::spawn(
+        sync::outbox::Spawn {
+            db_path: db_path.clone(),
+            key: key.clone(),
+            address: address.clone(),
+            password: password.clone(),
+            account_id,
+            control: control.clone(),
+        },
+        {
+            let changed = sync_tx.clone();
+            move || {
+                let _ = changed.send(sync::runner::SyncMsg::Changed);
+            }
+        },
+    )
+    .map_err(thread_error)?;
+
     let handle = sync::runner::spawn(
         sync::runner::Spawn {
             db_path,

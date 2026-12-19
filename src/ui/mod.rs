@@ -324,6 +324,15 @@ impl Carry<'_> {
                 },
             ),
             Action::OpenFile { message, section } => self.open(app, message, &section),
+            Action::OutboxWake => self.control.wake_outbox(),
+            Action::FetchForForward { message, section } => self.send(
+                app,
+                Request::Fetch {
+                    message,
+                    section,
+                    cancel: crate::sync::attachments::Cancel::default(),
+                },
+            ),
             Action::None => {}
         }
         true
@@ -433,7 +442,8 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         // second.
         let waiting = reader
             .waiting_changes(account_id)
-            .is_ok_and(|(count, _)| count > 0);
+            .is_ok_and(|(count, _)| count > 0)
+            || reader.outbox_counts(account_id).is_ok_and(|c| c.unsent > 0);
         let wait = if pending {
             REFRESH_EVERY.saturating_sub(last_refresh.elapsed())
         } else if waiting {
@@ -500,6 +510,9 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
             app.refresh(&src);
             pending = false;
             last_refresh = Instant::now();
+        }
+        for (message, section) in app.take_forward_downloads() {
+            carry.act(&mut app, Action::FetchForForward { message, section });
         }
         for message in app.take_wanted_lists() {
             carry.send(&mut app, Request::List { message });
