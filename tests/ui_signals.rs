@@ -106,6 +106,9 @@ fn ui_signals_suspend_and_close_end_the_program_and_free_the_lock() {
 }
 
 /// SIGSTOP cannot be caught: the message has to say what is going on.
+/// Linux only: other systems cannot read the state of another process, so
+/// they show the plain "busy" message (see docs/manual-checks.md).
+#[cfg(target_os = "linux")]
 #[test]
 fn ui_signals_a_stopped_holder_is_named_as_suspended() {
     let held = Holding::start("stop");
