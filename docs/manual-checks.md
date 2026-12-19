@@ -2,6 +2,66 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## Step 17: background download (real machines)
+
+The hidden copy opens your real encrypted database and downloads in the background. None of these steps is run automatically. Use the throwaway account and counts only in notes; never write mail text, a password, a passphrase or a key anywhere. Risky ones first. The commands are `tmail background start | status | stop` (the hidden `tmail background run` is not typed by hand).
+
+### M17-0 (risky: opens your real database in the background) Start, status, window refusal, stop, resume
+
+Step 17 code first runs against the real database here. Back up the data folder first (copy it while no tmail runs). Keyring mode, a small mailbox that is not downloaded yet.
+
+- [ ] `tmail background start` prints "Background download started (process N)". Close the terminal.
+- [ ] From a new terminal, `tmail background status` shows `Downloading: X of Y emails`. The number grows when you ask again.
+- [ ] Open `tmail`. It shows the saved mail, says the background download is using the mailbox, says your changes are saved and go out after it ends, and names `tmail background stop`. It does not sync.
+- [ ] `tmail background stop` ends it within about 30 seconds ("Stopped. X of Y emails saved").
+- [ ] `tmail background start` again, then compare the megabytes counted in Gmail's download limit before and after: stored mail was not downloaded twice (write down the MB figure and the number of emails).
+- [ ] When it finishes, `tmail background status` says "Finished", the process is gone (`ps`), and `tmail` opens normally and carries on.
+
+### M17-1 (risky: Gmail's download limit) Past the daily limit, and a closed laptop
+
+Use the test limit variables from step 7a (a few MB, a short window) so it does not take days.
+
+- [ ] Leave it running past the limit: `status` says "Waiting: today's download limit is reached. Continues at ..." and it carries on by itself at that time (no second `start`).
+- [ ] Close the laptop lid in the middle of a download and open it again: `status` shows it reconnecting ("no connection to Gmail" while it waits), then downloading again. Count the logins in the log (`login ok` lines): one per reconnect, not a tight loop.
+
+### M17-2 (risky: the passphrase sits in a hidden program's memory) Linux without a Secret Service
+
+On a machine or session with no Secret Service (a bare VM, or a desktop where the keyring is stopped).
+
+- [ ] `tmail background start`: it asks for the passphrase once (hidden). A wrong one is refused in front of you ("did not open your saved mail") and nothing is started.
+- [ ] Type the right one. Close the terminal. From another terminal `tmail background status` shows it still runs.
+- [ ] `ps eww -p <pid>` and `tr '\0' ' ' < /proc/<pid>/cmdline; tr '\0' ' ' < /proc/<pid>/environ` show no passphrase and no app password.
+- [ ] Search the data folder and the log for the passphrase: `grep -r "<a word of it>" <data folder>` finds nothing outside the encrypted `mail.db`.
+- [ ] Open `tmail` while it runs (needs the passphrase, as always): the polite message. `tmail background stop`, then open `tmail`: the saved mail is there.
+
+### M17-3 Mac
+
+- [ ] `tmail background start` in Terminal: any Keychain dialog appears in front of you, right at `start`, not later with nobody looking. Allow it.
+- [ ] Closing Terminal does not end the copy (`ps -ax | grep "tmail background run"`, or `status`).
+
+### M17-4 Windows
+
+- [ ] No console window appears when it starts, and none flashes later. Task Manager shows exactly one `tmail.exe` for it (and one more only while a window is open).
+- [ ] Closing the console it was started from does not end it.
+- [ ] Also start it from Windows Terminal, and over ssh, then close that window or session: if the copy dies, the launcher put it in a job object (expected on some launchers; write down which ones).
+- [ ] `tmail background stop` works (the copy ends and `status` says Stopped). `status` and `stop` still work while the copy is writing its status file.
+- [ ] Credential Manager is read without a prompt.
+- [ ] After `stop`, the data folder can be deleted/moved (no file stays open).
+
+### M17-5 Linux: logging out
+
+- [ ] Start it, log out of the desktop session and back in: the copy is gone (not promised to survive); `tmail background status` says "stopped unexpectedly"; `start` carries on. (In keyring mode the copy may also report that the keyring could not be opened: write down which.)
+
+### M17-6 Status text and the window message, on each system
+
+- [ ] `tmail background status` when never started, running, waiting, stopped, finished: the sentences make sense and carry no mail text.
+- [ ] The window's message while the copy runs reads well (what is happening, what happens to your changes, what to type).
+
+### M17-7 (risky: disk) Nearly full disk
+
+- [ ] On a throwaway disk or partition that is almost full, `start`: the copy ends with state `error`, `status` says "The disk is full", and the mail already saved opens normally (nothing half-written).
+- [ ] Free some space, `start` again: it carries on without downloading stored mail again.
+
 ## Step 16: three systems and release (real machines)
 
 The command is now `tmail` (the program file used to be `terminal-gmail`). The package, keyring name and data folder keep the old name. **After step 16, every command below that says `terminal-gmail` as a program means `tmail`**; the old build in the step 14b section is still called `terminal-gmail`. Counts and wording only in notes; never write mail text, a password or a key anywhere.
