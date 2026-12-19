@@ -232,10 +232,13 @@ Status: **done** (real-Gmail checks are still to run, see `docs/manual-checks.md
 
 ### Step 16. Three systems and release
 
-- **Files:** `.github/workflows/ci.yml`, `README.md`.
-- **Change:** automatic build and test on Linux, macOS and Windows; setup guide for non-technical users.
-- **Could break:** Windows OpenSSL build; keyring differences; terminal mouse support.
-- **Check:** CI green on all three (needs a GitHub repository, which you create or approve); fresh install following only the README.
+Status: **built on branch `step-16`, not pushed.** Linux `cargo fmt --check`, `clippy -D warnings` and `cargo test` pass. Not yet done: CI green on all three systems (needs the push), a tagged draft release, and the real-machine checks in `docs/manual-checks.md` (M16-0 to M16-5). The Windows compile could not be checked locally (no MSVC tools or Perl for Windows on this Linux machine; the `windows-gnu` target fails inside the `socket2` 0.6.6 crate itself).
+
+- **Files:** `src/platform.rs` (new), `src/attachments.rs`, `src/lock.rs`, `src/bench.rs`, `src/ui/mod.rs`, `src/main.rs`, `Cargo.toml`, `tests/attachments.rs`, `tests/ui_signals.rs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `README.md`, `docs/manual-checks.md`.
+- **Change:** the code builds on macOS and Windows (one path per system in `src/platform.rs`); the command is `tmail` (package, keyring name and data folder keep `terminal-gmail`); CI builds and tests on Linux (stable and 1.89), macOS and Windows; pushing a tag `vX.Y.Z` builds four downloads and `SHA256SUMS.txt` and makes a **draft pre-release**; the README is a setup guide for non-technical users.
+- **Decisions:** draft release, the owner pushes the tag, no signing (README has open-anyway steps), `ubuntu-22.04` glibc build, `.tar.gz` for Linux and Mac and `.zip` for Windows, version stays 0.1.0 as a pre-release.
+- **Could break:** Windows OpenSSL build; macOS Intel cross-build; keyring differences; terminal mouse support; unsigned downloads warn on first open.
+- **Check:** CI green on all three (needs a push); a tagged build gives the four downloads and checksums on a draft; fresh install following only the README on each system (`docs/manual-checks.md`).
 
 ### Step 17. Background program
 

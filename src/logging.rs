@@ -126,9 +126,12 @@ mod tests {
     #[test]
     fn big_log_is_rotated() {
         let dir = temp_dir("rotate");
-        let file = open_log_file(&dir).unwrap();
-        file.set_len(MAX_BYTES + 1).unwrap();
-        drop(file);
+        // Not through `open_log_file`: its handle only appends, and Windows
+        // does not let such a handle change the length.
+        fs::create_dir_all(&dir).unwrap();
+        let big = fs::File::create(dir.join(FILE_NAME)).unwrap();
+        big.set_len(MAX_BYTES + 1).unwrap();
+        drop(big);
         let file = open_log_file(&dir).unwrap();
         assert_eq!(file.metadata().unwrap().len(), 0);
         assert!(dir.join("terminal-gmail.log.old").exists());

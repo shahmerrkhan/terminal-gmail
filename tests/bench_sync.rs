@@ -32,14 +32,7 @@ const START: i64 = 1_800_000_000;
 type TestStream = Counted<DuplexStream>;
 
 fn peak_memory_mb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
-        })
-        .map_or(0, |kb| kb / 1024)
+    terminal_gmail::platform::peak_memory_mb().unwrap_or(0)
 }
 
 /// The same kind of mail as the inbox bench: conversations of mixed size, a

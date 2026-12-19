@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Step 12: attachments. Every test name starts with `attachments`, so
 //! `cargo test attachments` runs them all. The server is the fake, the system
 //! viewer is a fake, and no real mailbox or database is used.
@@ -1087,6 +1089,25 @@ fn left(dir: &Path) -> usize {
     fs::read_dir(dir.join("run/terminal-gmail")).map_or(0, Iterator::count)
 }
 
+/// The one file named `attachment.*` somewhere under the folder for copies.
+#[cfg(target_os = "macos")]
+fn find_copy(root: &Path) -> Option<PathBuf> {
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_copy(&path) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("attachment."))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// A terminal for a child: the end the test types into, and the child's end.
 fn terminal() -> (fs::File, OwnedFd) {
     let (mut main, mut side) = (0, 0);
@@ -1102,8 +1123,8 @@ fn terminal() -> (fs::File, OwnedFd) {
             &mut main,
             &mut side,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            &size,
+            std::ptr::null_mut(),
+            std::ptr::from_ref(&size).cast_mut(),
         )
     };
     assert_eq!(ok, 0, "no terminal");
@@ -1162,7 +1183,7 @@ fn screen_ends(how: &str) {
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -1197,10 +1218,24 @@ fn screen_ends(how: &str) {
         keys.write_all(key.as_bytes()).unwrap();
         std::thread::sleep(Duration::from_millis(150));
     }
-    wait_for("the viewer", || {
-        fs::read_to_string(&opened).is_ok_and(|t| t.ends_with('\n'))
-    });
-    let copy = PathBuf::from(fs::read_to_string(&opened).unwrap().trim());
+    // Linux: the fake `xdg-open` above is what the program runs, and says
+    // what it was given. The Mac program runs `/usr/bin/open` by its full
+    // path, so no fake can stand in: look for the copy itself instead.
+    #[cfg(target_os = "macos")]
+    let copy = {
+        let root = dir.0.join("run/terminal-gmail");
+        let whole =
+            |path: &PathBuf| fs::metadata(path).is_ok_and(|m| m.len() == pdf(100).len() as u64);
+        wait_for("the copy", || find_copy(&root).is_some_and(|p| whole(&p)));
+        find_copy(&root).unwrap()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let copy = {
+        wait_for("the viewer", || {
+            fs::read_to_string(&opened).is_ok_and(|t| t.ends_with('\n'))
+        });
+        PathBuf::from(fs::read_to_string(&opened).unwrap().trim())
+    };
     assert!(copy.starts_with(&dir.0) && copy.exists(), "{copy:?}");
     assert_eq!(fs::read(&copy).unwrap(), pdf(100));
 
@@ -1290,7 +1325,7 @@ fn attachments_copies_left_by_a_kill_are_removed_at_the_next_start() {
     let copy = PathBuf::from(fs::read_to_string(&opened).unwrap());
     assert!(copy.exists(), "a killed run cannot clean up");
 
-    let status = Command::new(env!("CARGO_BIN_EXE_terminal-gmail"))
+    let status = Command::new(env!("CARGO_BIN_EXE_tmail"))
         .args(["import", "/nonexistent/file.mbox"])
         .env("TERMINAL_GMAIL_DATA_DIR", dir.0.join("data"))
         .env("XDG_RUNTIME_DIR", dir.0.join("run"))

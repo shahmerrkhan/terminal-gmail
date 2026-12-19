@@ -30,13 +30,13 @@ use terminal_gmail::{logging, ui, ui::setup};
 const DATA_DIR_VARIABLE: &str = "TERMINAL_GMAIL_DATA_DIR";
 
 const HELP: &str = "\
-terminal-gmail - Gmail in your terminal
+tmail - Gmail in your terminal
 
-Usage: terminal-gmail [OPTION]
-       terminal-gmail diagnose [--write | --changes [SECONDS] | --labels]
-       terminal-gmail import <mbox file> [--apply]
-       terminal-gmail watch [SECONDS]
-       terminal-gmail bench generate|startup|inbox|sync|all [N]
+Usage: tmail [OPTION]
+       tmail diagnose [--write | --changes [SECONDS] | --labels]
+       tmail import <mbox file> [--apply]
+       tmail watch [SECONDS]
+       tmail bench generate|startup|inbox|sync|all [N]
 
 Commands:
   diagnose           Check what Gmail supports. Prints no mail content.
@@ -63,7 +63,7 @@ Commands:
 
   bench              Speed test with a made-up mailbox in a temporary folder, deleted at
                      the end. Uses its own throwaway key, never yours. Use a release
-                     build. See `terminal-gmail bench` for the parts.
+                     build. See `tmail bench` for the parts.
 
 Options:
   -V, --version  Print the version
@@ -114,7 +114,7 @@ fn main() -> ExitCode {
             apply: true,
         }),
         ["-V" | "--version"] => {
-            println!("terminal-gmail {}", env!("CARGO_PKG_VERSION"));
+            println!("tmail {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         ["-h" | "--help"] => {
@@ -244,7 +244,7 @@ fn start(dir: &Path) -> Result<(), String> {
     // In the background the screen could not use the terminal: the program
     // would be stopped, or fight the shell for it. Say so before the lock.
     if std::io::stdin().is_terminal() && !ui::in_foreground() {
-        return Err("terminal-gmail must run in the foreground (without `&`).".into());
+        return Err("tmail must run in the foreground (without `&`).".into());
     }
     let (store, mode, saved, key) = open_account_with_key(dir)?;
     // The screen needs a real terminal. Without one (a pipe, a script) the
@@ -768,7 +768,7 @@ fn run_diagnose(dir: &Path, write: bool) -> Result<(), String> {
         address, password, ..
     }) = saved
     else {
-        return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
+        return Err("No saved login yet. Run tmail once and log in first.".into());
     };
     let runtime = new_runtime()?;
     runtime.block_on(async {
@@ -790,7 +790,7 @@ fn run_diagnose_labels(dir: &Path) -> Result<(), String> {
         address, password, ..
     }) = saved
     else {
-        return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
+        return Err("No saved login yet. Run tmail once and log in first.".into());
     };
     let runtime = new_runtime()?;
     runtime.block_on(async {
@@ -816,7 +816,7 @@ fn run_diagnose_changes(dir: &Path, seconds: Option<u64>) -> Result<(), String> 
         address, password, ..
     }) = saved
     else {
-        return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
+        return Err("No saved login yet. Run tmail once and log in first.".into());
     };
     let window = seconds.map_or(
         diagnose_changes::DEFAULT_WINDOW,
@@ -880,7 +880,7 @@ fn run_watch(dir: &Path, seconds: Option<u64>) -> Result<(), String> {
         address, password, ..
     }) = saved
     else {
-        return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
+        return Err("No saved login yet. Run tmail once and log in first.".into());
     };
     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
     let runtime = new_runtime()?;
@@ -1068,7 +1068,7 @@ fn run_import(dir: &Path, path: &Path, apply: bool) -> Result<(), String> {
         address, password, ..
     }) = saved
     else {
-        return Err("No saved login yet. Run terminal-gmail once and log in first.".into());
+        return Err("No saved login yet. Run tmail once and log in first.".into());
     };
     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
     // Reading the headers counts against the daily download limit.

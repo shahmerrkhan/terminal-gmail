@@ -1,0 +1,188 @@
+# Builds the tmail downloads and puts them on a DRAFT, PRE-RELEASE GitHub
+# Release. It runs only when a version tag such as v0.1.0 is pushed, never on
+# a branch push or a pull request. Nothing is public until the draft is
+# opened by hand and published.
+#
+# No secrets: the built-in GITHUB_TOKEN is enough. Build jobs can only read.
+# Only the last job can write, and it only creates the draft.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check the tag, then format, lints and tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # The tag must be "v" plus the version in Cargo.toml, or nothing is built.
+      - name: Tag matches Cargo.toml
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "The tag ${GITHUB_REF_NAME} does not match the version ${version} in Cargo.toml. Nothing was built."
+            exit 1
+          fi
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # An older Linux, so the program runs on more Linux versions.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust and the target
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+          rustup default stable
+
+      - name: Use Strawberry Perl first (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Strawberry\c\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      # No dependency cache on purpose: a release is built from a clean tree.
+      - name: Build (release)
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # Apple Silicon needs a signature of some kind to start; the Rust linker
+      # adds an ad-hoc one. Running it proves that.
+      - name: The built program starts (--version)
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          ext=""
+          if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
+          "target/${{ matrix.target }}/release/tmail${ext}" --version
+
+      # The Intel Mac program is built on an Apple Silicon runner. It may or
+      # may not be able to run here, so a failed start is only a warning.
+      - name: The Intel Mac program is the right kind, and tries to start
+        if: matrix.target == 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          file "target/${{ matrix.target }}/release/tmail" | tee kind.txt
+          grep -q "x86_64" kind.txt
+          arch -x86_64 "target/${{ matrix.target }}/release/tmail" --version \
+            || echo "::warning::The Intel Mac program could not be started on this runner (no Rosetta?). It was built, but not run."
+
+      - name: Pack
+        shell: bash
+        run: |
+          name="tmail-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          ext=""
+          if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
+          cp "target/${{ matrix.target }}/release/tmail${ext}" "dist/${name}/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${name}/"
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a -tzip "${name}.zip" "${name}" > /dev/null
+            echo "FILE=${name}.zip" >> "$GITHUB_ENV"
+          else
+            tar -czf "${name}.tar.gz" "${name}"
+            echo "FILE=${name}.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/${{ env.FILE }}
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Create the draft release
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+
+      # Made here, from the exact files that are uploaded.
+      - name: Checksums
+        run: |
+          cd files
+          sha256sum tmail-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 4
+
+      - name: Release notes
+        run: |
+          cat > notes.md <<'NOTES'
+          First test release of tmail, a Gmail app for the terminal.
+
+          **This is a pre-release.** The guided way to connect your Gmail account is not built yet. For now the first start asks for a Gmail app password in a few plain steps. Read the README before you try it.
+
+          What is here: reading mail from a saved copy, tabs, labels, trash with restore, reporting spam, and attachments that open in your usual app.
+
+          What is not here yet: sending and replying, search, and the guided way to connect Gmail.
+
+          These downloads are not signed. Your system will warn you the first time you open one. The README has the steps to open it anyway.
+
+          Pick the file for your system:
+
+          - Linux: `tmail-...-x86_64-unknown-linux-gnu.tar.gz`
+          - Mac with an Intel chip: `tmail-...-x86_64-apple-darwin.tar.gz`
+          - Mac with an Apple chip (M1 and newer): `tmail-...-aarch64-apple-darwin.tar.gz`
+          - Windows: `tmail-...-x86_64-pc-windows-msvc.zip`
+
+          To check a download, compare it with `SHA256SUMS.txt` (the README shows how).
+          NOTES
+
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" files/* \
+            --verify-tag \
+            --draft \
+            --prerelease \
+            --title "tmail ${GITHUB_REF_NAME} (pre-release)" \
+            --notes-file notes.md
