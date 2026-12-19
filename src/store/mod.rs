@@ -237,6 +237,16 @@ impl Store {
         Ok(())
     }
 
+    /// Removes the row again (the lock was turned off and the password went
+    /// back to the keyring).
+    pub fn clear_app_password(&self, account: &AccountKey) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM secrets WHERE name = ?1",
+            params![account.row_name()],
+        )?;
+        Ok(())
+    }
+
     pub fn app_password(&self, account: &AccountKey) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn
