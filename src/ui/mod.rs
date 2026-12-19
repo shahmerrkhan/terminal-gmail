@@ -7,6 +7,7 @@
 
 pub mod actions;
 pub mod app;
+pub mod attention;
 pub mod labels;
 pub mod list;
 pub mod loading;
@@ -27,6 +28,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
+use ratatui::layout::Rect;
 
 use crate::attachments::{TempCopies, content_matches, safe_ending};
 use crate::secrets::AppPassword;
@@ -54,6 +56,8 @@ pub enum Msg {
 const REFRESH_EVERY: Duration = Duration::from_millis(100);
 /// How often the database is looked at while changes wait to be sent.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// How often the background download's files are looked at.
+const ATTENTION_EVERY: Duration = Duration::from_secs(5);
 /// The screen wakes up once a minute anyway, so dates stay right.
 const IDLE_WAKE: Duration = Duration::from_secs(60);
 
@@ -402,6 +406,7 @@ enum Front {
     Loading(loading::Loading),
     Welcome,
     Settings(Box<settings::Settings>),
+    Attention(attention::Kind),
 }
 
 /// Shows the inbox until the user quits. Gives the terminal back before it
@@ -463,6 +468,8 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
 
     let (replaced_tx, replaced_rx) = mpsc::channel::<Result<(), String>>();
     let data_dir = extras.data_dir.clone().unwrap_or_default();
+    let mut banner: Option<attention::Kind> = None;
+    let mut last_look: Option<Instant> = None;
     let mut pending = false;
     let mut last_refresh = Instant::now();
     let mut first_frame = true;
@@ -470,6 +477,15 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
     let mut seen_version = version(&reader);
     let mut was_waiting = false;
     loop {
+        // The background download's files, now and then. The lock is the
+        // truth; the file only tells what went wrong.
+        if extras.data_dir.is_some()
+            && matches!(front, Front::Inbox)
+            && last_look.is_none_or(|at| at.elapsed() >= ATTENTION_EVERY)
+        {
+            banner = attention::look(&data_dir);
+            last_look = Some(Instant::now());
+        }
         let now_size = screen.size().map_err(|e| e.to_string())?;
         if now_size != size {
             size = now_size;
@@ -481,12 +497,23 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             .draw(|frame| {
                 let area = frame.area();
                 match &front {
-                    Front::Inbox => {
-                        list::render(&app, area, frame.buffer_mut(), now, list::Zone::Local);
-                    }
+                    Front::Inbox => match banner {
+                        Some(kind) if area.height > 3 => {
+                            let (top, rest) = (
+                                Rect::new(area.x, area.y, area.width, 1),
+                                Rect::new(area.x, area.y + 1, area.width, area.height - 1),
+                            );
+                            attention::render_banner(kind, top, frame.buffer_mut());
+                            list::render(&app, rest, frame.buffer_mut(), now, list::Zone::Local);
+                        }
+                        _ => list::render(&app, area, frame.buffer_mut(), now, list::Zone::Local),
+                    },
                     Front::Loading(page) => page.render(area, frame.buffer_mut()),
                     Front::Welcome => loading::render_welcome(area, frame.buffer_mut()),
                     Front::Settings(page) => page.render(area, frame.buffer_mut()),
+                    Front::Attention(kind) => {
+                        attention::render_dialog(*kind, area, frame.buffer_mut());
+                    }
                 }
             })
             .map_err(|e| format!("Could not draw the screen: {e}"))?;
@@ -513,6 +540,11 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             LOOK_EVERY
         } else {
             IDLE_WAKE
+        };
+        let wait = if extras.data_dir.is_some() {
+            wait.min(ATTENTION_EVERY)
+        } else {
+            wait
         };
         let first = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
@@ -620,7 +652,40 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                                 )),
                             },
                         },
+                        Front::Attention(kind) => match code {
+                            crossterm::event::KeyCode::Char('p') if kind.offers_new_password() => {
+                                if let Some(facts) = extras.settings.clone() {
+                                    let line = crate::background::status(&data_dir);
+                                    front = Front::Settings(Box::new(
+                                        settings::Settings::replace_password_first(facts, line),
+                                    ));
+                                }
+                            }
+                            crossterm::event::KeyCode::Char('r') if kind.offers_restart() => {
+                                control.quit();
+                                return Ok(Exit::Background);
+                            }
+                            crossterm::event::KeyCode::Esc
+                            | crossterm::event::KeyCode::Char('q') => {
+                                front = Front::Inbox;
+                                last_look = None;
+                            }
+                            _ => {}
+                        },
                         Front::Inbox => {}
+                    }
+                }
+                Msg::Input(Event::Key(key))
+                    if key.code == crossterm::event::KeyCode::Char('A')
+                        && !key
+                            .modifiers
+                            .contains(crossterm::event::KeyModifiers::CONTROL)
+                        && key.kind != crossterm::event::KeyEventKind::Release
+                        && app.is_plain_list()
+                        && banner.is_some() =>
+                {
+                    if let Some(kind) = banner {
+                        front = Front::Attention(kind);
                     }
                 }
                 Msg::Input(Event::Key(key))
