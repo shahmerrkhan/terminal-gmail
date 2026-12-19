@@ -105,7 +105,9 @@ pub fn in_foreground() -> bool {
 pub fn terminal_hung_up(fd: std::os::fd::RawFd) -> bool {
     let mut poll = libc::pollfd {
         fd,
-        events: 0,
+        // Ask for something: macOS reports nothing for an empty request, Linux
+        // reports a hang-up regardless. Only the hang-up bit is looked at.
+        events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: one valid `pollfd`, and no waiting.
