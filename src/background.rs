@@ -894,7 +894,9 @@ fn check_and_spawn(
     let pid = child.id();
     let began = Instant::now();
     loop {
-        if let Some(file) = read_status(dir).filter(|f| f.pid == pid) {
+        // Its own number, and past "starting": the login has been tried.
+        if let Some(file) = read_status(dir).filter(|f| f.pid == pid && f.state != State::Starting)
+        {
             return match (file.state, file.error) {
                 (State::Error, error) => Err(error.unwrap_or(ErrorWord::Other).explain().into()),
                 _ => Ok(format!(
@@ -919,11 +921,11 @@ fn check_and_spawn(
             });
         }
         if began.elapsed() >= settings.wait {
-            return Err(
-                "The background download has not answered yet. Check `tmail background status` \
-                 in a moment, or the log file."
-                    .to_string(),
-            );
+            // Still alive, only slow (a login can take long). It is running.
+            return Ok(format!(
+                "Background download started (process {pid}). It has not finished logging in \
+                 yet: check `tmail background status` in a moment."
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1177,6 +1179,8 @@ async fn drive<S: Secure>(
                 continue;
             }
         };
+        // Logged in: the first word `start` waits for.
+        report.write(State::Downloading, None, None, None);
         let progressed = Cell::new(false);
         let budget =
             sync::budget::Budget::new(store, account_id, limits.clone(), Arc::new(SystemClock));
@@ -1198,6 +1202,9 @@ async fn drive<S: Secure>(
             if let Some(left) = batches_left.get() {
                 if left <= 1 {
                     injected.set(true);
+                    // Let the stop watcher's timer run out, so the end comes
+                    // before the next batch rather than after the last.
+                    std::thread::sleep(POLL * 2);
                 }
                 batches_left.set(Some(left.saturating_sub(1)));
             }
@@ -1251,6 +1258,20 @@ async fn drive<S: Secure>(
     }
 }
 
+/// Joins a socket to an in-memory pipe the way a network connection behaves:
+/// when either side ends, both are closed at once, so the other end sees the
+/// end and its next write fails (a half-closed join would hide a dropped
+/// connection from the library).
+#[cfg(debug_assertions)]
+async fn join_ends(socket: tokio::net::TcpStream, pipe: tokio::io::DuplexStream) {
+    let (mut from_socket, mut to_socket) = socket.into_split();
+    let (mut from_pipe, mut to_pipe) = tokio::io::split(pipe);
+    tokio::select! {
+        _ = tokio::io::copy(&mut from_socket, &mut to_pipe) => {}
+        _ = tokio::io::copy(&mut from_pipe, &mut to_socket) => {}
+    }
+}
+
 /// Logs in on a plain TCP address, for tests. The sealed `Secure` trait means
 /// a plain socket cannot be used as a stream, so the socket is joined to an
 /// in-memory pipe and the pipe is used. Loopback addresses only.
@@ -1274,13 +1295,11 @@ fn test_connector(
             let attempt = |password: AppPassword| {
                 let (address, to, counter) = (address.clone(), to.clone(), counter.clone());
                 async move {
-                    let mut socket = tokio::net::TcpStream::connect(&address)
+                    let socket = tokio::net::TcpStream::connect(&address)
                         .await
                         .map_err(|_| ImapError::NoInternet)?;
-                    let (client, mut server) = tokio::io::duplex(64 * 1024);
-                    tokio::spawn(async move {
-                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut server).await;
-                    });
+                    let (client, server) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(join_ends(socket, server));
                     login(Counted::new(client, &counter), &to, &password).await
                 }
             };
