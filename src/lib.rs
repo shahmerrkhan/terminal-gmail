@@ -11,6 +11,7 @@ pub mod import;
 pub mod lock;
 pub mod logging;
 pub mod mime;
+pub mod passlock;
 pub mod platform;
 pub mod render;
 pub mod secrets;

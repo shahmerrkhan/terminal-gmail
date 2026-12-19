@@ -250,6 +250,16 @@ Status: **built on branch `step-17`, not pushed.** Linux `cargo fmt --check`, `c
 - **Could break:** two programs downloading at once (the lock and the single ledger prevent it); the database key without a terminal (keyring mode reads it itself, passphrase mode gets it over the pipe); a launcher's job object killing the copy on Windows; the Mac Keychain dialog (shown at `start`, in front of you); the Linux Secret Service going away at logout.
 - **Check:** `tests/background.rs` runs the real `tmail` as the hidden copy against the Gmail-like fake (start twice, window holds the lock, stop and resume, stale files, a killed copy, the daily limit, a refused login, a dropped connection, a full disk, passphrase and keyring modes, `/proc` and files free of secrets, a new session that ignores SIGHUP, private file modes). CI on all three systems (needs a push). The real-machine checks M17-0 to M17-7.
 
+### Step 18. Onboarding
+
+Status: **built on branch `step-18`, not pushed.** Linux `cargo fmt --check`, `clippy -D warnings` and `cargo test` pass. Not yet done: CI green on all three systems (needs the push) and the real-machine checks in `docs/manual-checks.md` (M18-0 to M18-15). The Mac and Windows code could not be compiled locally.
+
+- **Files:** `src/ui/onboarding.rs`, `src/ui/loading.rs`, `src/ui/settings.rs`, `src/ui/attention.rs`, `src/passlock.rs`, `src/store/rekey.rs` (all new), `src/secrets.rs` (`Passphrase`, `key.mode`), `src/main.rs`, `src/ui/mod.rs`, `src/ui/app.rs`, `src/ui/list.rs`, `src/background.rs` (honours `key.mode`), `src/platform.rs` (`free_space`), `src/store/mod.rs`, `README.md`, `docs/manual-checks.md`, `docs/step-18-notes.md`. No new crate. No database change (still the same `user_version`).
+- **Change:** a guided first-run screen, an optional passphrase lock that really encrypts the database under the passphrase, a loading page and a welcome page, a Settings page, and a banner for a background download that needs attention.
+- **Decisions:** see `docs/step-18-notes.md`. The lock lives in `key.mode` (no schema change). Existing installs are untouched.
+- **Could break:** a lock change losing the database (copy, check, swap, keep the old file, crash recovery); the passphrase leaking (memory only, never a file, argument, environment variable or log); the Windows renames.
+- **Check:** unit tests for the setup, loading, settings and attention state machines and for the lock change with a crash at every step (`cargo test`); CI on all three systems (needs a push); the real-machine checks M18-0 to M18-15.
+
 ## Measuring speed
 
 Always release builds. `cargo run --release -- bench --generate 20000` creates an encrypted fake mailbox in a temporary folder, using the real keyring.
