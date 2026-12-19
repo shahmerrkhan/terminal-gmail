@@ -90,6 +90,34 @@ pub fn apply(ctx: &Context<'_>, change: &LockChange) -> Result<(), String> {
     Ok(())
 }
 
+/// The files that make up the local copy of the mail and how it is locked.
+/// "Forgot the passphrase, start again" removes exactly these, and nothing
+/// else (not the log, not anything on Gmail).
+const LOCAL_COPY: [&str; 8] = [
+    "mail.db",
+    "mail.db-wal",
+    "mail.db-shm",
+    "mail.db.new",
+    "mail.db.old",
+    "key.mode",
+    "key.mode.next",
+    "onboarding.done",
+];
+
+/// Deletes the local copy of the mail. The mail is downloaded again after the
+/// next setup (and counts against Gmail's daily limit again). Gmail is not
+/// touched. The caller asks first.
+pub fn delete_local_copy(dir: &Path) -> std::io::Result<()> {
+    for name in LOCAL_COPY {
+        match std::fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +257,19 @@ mod tests {
         assert!(Store::open(&dir.join("mail.db"), &key).is_ok());
         assert_eq!(app_slot.load().unwrap().as_deref(), Some(PASSWORD));
         assert!(!rekey::leftovers(&dir));
+    }
+
+    #[test]
+    fn passlock_forgot_deletes_the_local_copy_and_only_that() {
+        let dir = temp_dir("forgot");
+        let (_db_slot, _app_slot, _key) = keyring_setup(&dir);
+        fs::write(dir.join("key.mode"), "passphrase").unwrap();
+        fs::write(dir.join("terminal-gmail.log"), "log").unwrap();
+        delete_local_copy(&dir).unwrap();
+        assert!(!dir.join("mail.db").exists());
+        assert!(!dir.join("key.mode").exists());
+        assert!(dir.join("terminal-gmail.log").exists());
+        // Nothing there: still fine.
+        delete_local_copy(&dir).unwrap();
     }
 }

@@ -337,11 +337,23 @@ fn open_with_lock(db_path: &Path) -> Result<(Store, DbKey, KeyMode, Option<Passp
             Err(other) => return Err(other.to_string()),
         }
     }
-    Err(
-        "Three wrong passphrases. Nothing was changed. If you forgot it, see README, \
-         \"Passphrase lock\"."
-            .into(),
-    )
+    // Three wrong tries. Nothing was changed. A forgotten passphrase cannot
+    // be recovered, but the mail can be downloaded again.
+    println!("Three wrong passphrases. Nothing was changed.");
+    println!(
+        "If you forgot it, the saved mail cannot be opened again, but it can be downloaded \
+         again (that counts against Gmail's daily download limit). Starting again deletes \
+         only the copy on this computer; nothing in Gmail changes."
+    );
+    let answer = setup::read_line("Type delete to start again, or press Enter to quit: ")
+        .map_err(|e| e.to_string())?;
+    if answer.as_deref() == Some("delete") {
+        let dir = db_path.parent().unwrap_or(Path::new("."));
+        passlock::delete_local_copy(dir).map_err(|e| format!("Could not delete it: {e}"))?;
+        log::info!("lock: the local copy was deleted after a forgotten passphrase");
+        return Err("The local copy was deleted. Start tmail again to set up.".into());
+    }
+    Err("Nothing was changed.".into())
 }
 
 /// Wrong passphrases allowed at the prompt before the program ends.
