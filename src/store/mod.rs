@@ -11,6 +11,7 @@ pub mod labels;
 pub mod messages;
 pub mod preview;
 pub mod queue;
+pub mod rekey;
 pub mod schema;
 pub mod threads;
 
@@ -232,6 +233,16 @@ impl Store {
             "INSERT INTO secrets (name, value) VALUES (?1, ?2)
              ON CONFLICT (name) DO UPDATE SET value = ?2",
             params![account.row_name(), password],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the row again (the lock was turned off and the password went
+    /// back to the keyring).
+    pub fn clear_app_password(&self, account: &AccountKey) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM secrets WHERE name = ?1",
+            params![account.row_name()],
         )?;
         Ok(())
     }

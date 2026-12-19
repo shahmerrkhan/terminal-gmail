@@ -38,6 +38,8 @@ pub enum SecretsError {
     /// The account address is empty or has control characters, so it cannot
     /// name a password slot.
     BadAddress,
+    /// `key.mode` cannot be read or written, or holds an unknown word.
+    LockModeUnreadable,
 }
 
 impl fmt::Display for SecretsError {
@@ -50,6 +52,7 @@ impl fmt::Display for SecretsError {
             Self::NoRandomness => "the system could not provide random numbers",
             Self::EmptyAppPassword => "the app password is empty",
             Self::BadAddress => "the account address cannot be used to name a saved password",
+            Self::LockModeUnreadable => "the file key.mode cannot be read or written",
         })
     }
 }
@@ -274,6 +277,102 @@ impl fmt::Debug for AppPassword {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("AppPassword(..)")
     }
+}
+
+/// The passphrase of the lock. Kept in memory for the session only (for the
+/// Settings page and for the hidden download copy). It has no `Display`,
+/// `Debug` hides it, and its memory is overwritten when it is dropped (best
+/// effort: plain Rust, no new crate).
+#[derive(Clone)]
+pub struct Passphrase(String);
+
+impl Passphrase {
+    /// Checks the text the same way [`key_from_passphrase`] does.
+    pub fn new(text: &str) -> Result<Self, SecretsError> {
+        if text.is_empty() || text.contains('\0') {
+            return Err(SecretsError::BadPassphrase);
+        }
+        Ok(Self(text.to_string()))
+    }
+
+    pub fn key(&self) -> Result<DbKey, SecretsError> {
+        key_from_passphrase(&self.0)
+    }
+
+    /// For the one place that shows it on the Settings page, and the pipe to
+    /// the hidden copy. Never log the result.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Is it shorter than eight characters? Only a hint, never a rule.
+    pub fn is_short(&self) -> bool {
+        self.0.chars().count() < 8
+    }
+}
+
+impl Drop for Passphrase {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
+}
+
+impl fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Passphrase(..)")
+    }
+}
+
+/// How the database key is kept. The database cannot say it (it is
+/// encrypted), so one word sits in the small file `key.mode` next to it.
+/// No file means `Keyring`, so every install made before the lock existed
+/// keeps working untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockMode {
+    Keyring,
+    Passphrase,
+}
+
+pub const KEY_MODE_FILE: &str = "key.mode";
+
+impl LockMode {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Keyring => "keyring",
+            Self::Passphrase => "passphrase",
+        }
+    }
+
+    fn from_word(text: &str) -> Option<Self> {
+        match text.trim() {
+            "keyring" => Some(Self::Keyring),
+            "passphrase" => Some(Self::Passphrase),
+            _ => None,
+        }
+    }
+}
+
+/// Reads `key.mode`. A missing file is `Keyring`; a file with an unknown word
+/// is an error (a wrong guess could ask for the wrong key and look like
+/// data loss).
+pub fn read_lock_mode(dir: &std::path::Path) -> Result<LockMode, SecretsError> {
+    read_lock_file(&dir.join(KEY_MODE_FILE))
+}
+
+pub(crate) fn read_lock_file(path: &std::path::Path) -> Result<LockMode, SecretsError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => LockMode::from_word(&text).ok_or(SecretsError::LockModeUnreadable),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LockMode::Keyring),
+        Err(_) => Err(SecretsError::LockModeUnreadable),
+    }
+}
+
+/// Writes `key.mode` (private, temp file then rename, never held open).
+pub fn write_lock_mode(dir: &std::path::Path, mode: LockMode) -> Result<(), SecretsError> {
+    crate::background::write_private(&dir.join(KEY_MODE_FILE), mode.word().as_bytes())
+        .map_err(|_| SecretsError::LockModeUnreadable)
 }
 
 /// Reads the key from the keyring, or makes and saves a new random one if the

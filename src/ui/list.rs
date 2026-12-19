@@ -341,7 +341,7 @@ const HELP: [&str; 17] = [
     "  z, m          undo, restore (Trash)",
     "  Tab, S-Tab    next, previous tab",
     "  h, l          to the sidebar and back",
-    "  Esc           back to the Inbox",
+    "  Esc, S        back to the Inbox, Settings (S: Shift)",
     "  r, ?, q       connect now, help, quit",
     "Mouse: the wheel scrolls, a click selects.",
     "Hold Shift to select text with the mouse.",

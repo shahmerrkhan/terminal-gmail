@@ -862,6 +862,13 @@ impl App {
         Action::None
     }
 
+    /// Nothing is open on top of the list: no reader, picker, help or
+    /// failure box. Only then do the keys of the pages before the inbox
+    /// (like `S`) apply.
+    pub fn is_plain_list(&self) -> bool {
+        self.failed.is_none() && self.picker.is_none() && !self.help && self.reader.is_none()
+    }
+
     /// A link or attachment number is being typed.
     fn typing(&self) -> bool {
         self.reader
