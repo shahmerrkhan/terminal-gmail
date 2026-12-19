@@ -11,6 +11,7 @@ A full-screen Gmail app for the terminal, written in Rust. For checking mail whi
 - Imports a Google Takeout export
 - Keeps up to date (it listens for changes from Gmail)
 - Stays within Gmail's daily download limit and carries on later
+- Keeps the first download going with the window closed (`tmail background start`)
 - Inbox with tabs, a sidebar and labels
 - Reads whole conversations, and shows a link's real address before opening it
 - Opens attachments in your usual app (only safe file types)
@@ -22,7 +23,7 @@ A full-screen Gmail app for the terminal, written in Rust. For checking mail whi
 - Instant offline search
 - A guided way to connect Gmail
 - A focus view for coding, with your own rules
-- Keeping mail up to date while the app is closed
+- Keeping mail up to date after the first download while the app is closed (the background download ends when the first download is complete)
 
 ## 1. Pick the right download
 
@@ -106,6 +107,31 @@ tmail keeps the key to your database (and your app password) in your system's ke
 - **Windows:** Credential Manager. No prompt.
 - **Linux:** the Secret Service (GNOME Keyring or KWallet). If there is none running, for example on a bare server, tmail says so and asks for a **passphrase** each time it starts. If you forget that passphrase, the saved mail cannot be opened again (it can be downloaded again).
 
+## Download with the window closed
+
+A big mailbox takes days to download, because Gmail only lets about 2,000 MB through per day. You do not have to keep a tmail window open for that. Run:
+
+```
+tmail background start
+```
+
+A hidden copy of tmail keeps downloading into the same encrypted mail, with the same daily limit and the same rules as the window: it waits when the limit is reached, carries on by itself, and ends by itself when the first download is complete. You can close the terminal.
+
+| Command | What it does |
+|---|---|
+| `tmail background start` | Starts it. It tells you if something is wrong (for example the app password) before you close the window. |
+| `tmail background status` | Says what it is doing: how many emails are saved, or when it carries on. |
+| `tmail background stop` | Ends it after its current batch. The next `start` carries on where it left off. |
+
+Good to know:
+
+- **Closing the terminal does not end it. `tmail background stop` does.** Logging out, shutting down or restarting the computer does end it (it does not start by itself again): run `start` again and it carries on.
+- **Open `tmail` while it runs** and the window says so: it shows what is saved so far, and your changes (read, archive, trash) are saved and go out after the download ends. Only one program writes to your mail at a time. To use the window fully, run `tmail background stop` first.
+- **With a system keyring** (Mac, Windows, most Linux desktops) it needs nothing from you. **Without one** (for example a bare Linux server), `start` asks for your passphrase once, hidden, and hands it to the hidden copy through a private pipe. The passphrase never goes in the command line, an environment variable, a file or the log. It stays in the memory of the hidden copy until that copy ends, which can be days: the same as an open window today. It is never kept on disk. After it ends, the next `start` asks again.
+- It is not a service: it is not started after a login or a restart, and it is not the live watcher for new mail. Use the window or `tmail watch` for that.
+- If Gmail refuses the saved login, or the disk is full, it ends and `tmail background status` says why. It does not try again by itself in those cases. If the connection drops or the computer sleeps, it reconnects by itself, waiting a little longer each time.
+- **On Windows**, file permissions are not enforced the way they are on Linux and Mac: the small status files and the log rely on your Windows account's own protection of your user folder (the same as the attachment copies below). Also, some terminals and remote logins (Windows Terminal, ssh) can end the hidden copy when they close; if so, run `start` again.
+
 ## Where your files are
 
 | | Place |
@@ -114,7 +140,7 @@ tmail keeps the key to your database (and your app password) in your system's ke
 | Mac | `~/Library/Application Support/terminal-gmail/` |
 | Windows | `%LOCALAPPDATA%\terminal-gmail\data\` |
 
-There you find the encrypted database and a log file (`terminal-gmail.log`). The log holds errors, counts and internal numbers, never the text of your mail. If you ask for help, send only the log, and look through it first.
+There you find the encrypted database, a log file (`terminal-gmail.log`) and, while a background download exists, two tiny status files (`background.status`, `background.stop`) that hold only a word, a process number and counts. The log holds errors, counts and internal numbers, never the text of your mail. If you ask for help, send only the log, and look through it first.
 
 When you open an attachment, a plain copy is written to a private folder so your other app can read it. It is removed when you quit tmail (and cleaned at the next start if tmail was killed). On Linux the folder is in your runtime folder (`/run/user/<number>/terminal-gmail`) when there is one; otherwise, and on Mac and Windows, it is a folder called `open-tmp` inside the folder above.
 
