@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use terminal_gmail::attachments;
+use terminal_gmail::background;
 use terminal_gmail::diagnose;
 use terminal_gmail::diagnose_changes;
 use terminal_gmail::diagnose_labels;
@@ -36,6 +37,7 @@ Usage: tmail [OPTION]
        tmail diagnose [--write | --changes [SECONDS] | --labels]
        tmail import <mbox file> [--apply]
        tmail watch [SECONDS]
+       tmail background start|stop|status
        tmail bench generate|startup|inbox|sync|all [N]
 
 Commands:
@@ -60,6 +62,16 @@ Commands:
                      left All Mail (kept, marked removed). Reconnects by itself. Needs
                      the first download finished. Press Ctrl-C to stop. Prints counts
                      only.
+
+  background start   Keep the first download going with this window closed. A hidden
+                     copy of tmail downloads into the same saved mail, with the same
+                     daily limit, and ends by itself when the first download is
+                     complete. With no system keyring it asks for your passphrase once
+                     (hidden) and keeps it in memory until it ends. Close the
+                     terminal if you like.
+  background status  Say what the background download is doing.
+  background stop    End the background download after its current batch. The next
+                     start continues. (Closing the terminal does not end it.)
 
   bench              Speed test with a made-up mailbox in a temporary folder, deleted at
                      the end. Uses its own throwaway key, never yours. Use a release
@@ -97,6 +109,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        ["background", "start"] => run(Command::BackgroundStart),
+        ["background", "stop"] => run(Command::BackgroundStop),
+        ["background", "status"] => run(Command::BackgroundStatus),
+        // Not in `--help`: only `background start` runs it.
+        ["background", "run"] => run(Command::BackgroundRun),
         ["watch"] => run(Command::Watch { seconds: None }),
         ["watch", seconds] => match seconds.parse::<u64>() {
             Ok(n) if (10..=600).contains(&n) => run(Command::Watch { seconds: Some(n) }),
@@ -148,6 +165,10 @@ enum Command {
     DiagnoseLabels,
     Import { path: PathBuf, apply: bool },
     Watch { seconds: Option<u64> },
+    BackgroundStart,
+    BackgroundStop,
+    BackgroundStatus,
+    BackgroundRun,
 }
 
 /// Prints an error. `eprintln!` would panic if the terminal is gone.
@@ -179,6 +200,22 @@ fn run(command: Command) -> ExitCode {
         Command::DiagnoseLabels => run_diagnose_labels(&dir),
         Command::Import { path, apply } => run_import(&dir, &path, apply),
         Command::Watch { seconds } => run_watch(&dir, seconds),
+        Command::BackgroundStart => run_background_start(&dir),
+        Command::BackgroundStop => {
+            background::stop(&dir, background::default_stop_wait()).map(|text| println!("{text}"))
+        }
+        Command::BackgroundStatus => {
+            println!("{}", background::status(&dir));
+            Ok(())
+        }
+        Command::BackgroundRun => match background::run(
+            &dir,
+            &background::Keyring::from_environment(),
+            std::io::stdin(),
+        ) {
+            background::End::Finished | background::End::Stopped => Ok(()),
+            background::End::Error(word) => Err(word.explain().to_string()),
+        },
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -853,6 +890,21 @@ fn run_diagnose_changes(dir: &Path, seconds: Option<u64>) -> Result<(), String> 
             Err(error) => Err(error.to_string()),
         }
     })
+}
+
+/// `background start`: asks for the passphrase if there is no keyring, then
+/// starts the hidden copy. All the checks and the start are in
+/// `background.rs`.
+fn run_background_start(dir: &Path) -> Result<(), String> {
+    let settings = background::Settings::from_environment(dir)?;
+    let has_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut ask = || setup::read_hidden("Passphrase: ").map_err(|e| e.to_string());
+    let mut input = background::StartInput {
+        has_terminal,
+        read_passphrase: &mut ask,
+    };
+    println!("{}", background::start(&settings, &mut input)?);
+    Ok(())
 }
 
 /// Seconds between timed catch-up passes when `watch` is given no number.
