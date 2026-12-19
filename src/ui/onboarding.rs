@@ -103,22 +103,22 @@ pub struct Outcome {
 
 /// One typed line. Hidden fields draw `*`.
 #[derive(Default)]
-struct Field(String);
+pub(crate) struct Field(pub(crate) String);
 
 impl Field {
-    fn push(&mut self, c: char) {
+    pub(crate) fn push(&mut self, c: char) {
         self.0.push(c);
     }
-    fn pop(&mut self) {
+    pub(crate) fn pop(&mut self) {
         self.0.pop();
     }
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         // Overwrite before dropping, as far as plain Rust can.
         let mut bytes = std::mem::take(&mut self.0).into_bytes();
         bytes.fill(0);
         std::hint::black_box(&bytes);
     }
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.chars().count()
     }
 }
@@ -141,7 +141,7 @@ pub struct Wizard {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum K {
+pub(crate) enum K {
     Char(char),
     Backspace,
     Enter,
@@ -152,7 +152,7 @@ enum K {
     Other,
 }
 
-fn classify(key: KeyEvent) -> K {
+pub(crate) fn classify(key: KeyEvent) -> K {
     if key.kind == KeyEventKind::Release {
         return K::Other;
     }

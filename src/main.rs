@@ -15,6 +15,7 @@ use terminal_gmail::imap::connect::{
 };
 use terminal_gmail::import;
 use terminal_gmail::lock::{LockError, Who, WriterLock};
+use terminal_gmail::passlock;
 use terminal_gmail::secrets::{
     self, AccountKey, AppPassword, DbKey, KeyStore, LockMode, Passphrase, SecretsError,
     SystemKeyring,
@@ -196,7 +197,7 @@ fn run(command: Command) -> ExitCode {
         log::warn!("attachments: {failed} old copies could not be removed");
     }
     let result = match command {
-        Command::App => start(&dir),
+        Command::App => run_app(&dir),
         Command::Diagnose { write } => run_diagnose(&dir, write),
         Command::DiagnoseChanges { seconds } => run_diagnose_changes(&dir, seconds),
         Command::DiagnoseLabels => run_diagnose_labels(&dir),
@@ -372,7 +373,26 @@ fn new_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("Could not start: {e}"))
 }
 
-fn start(dir: &Path) -> Result<(), String> {
+/// The app: the window, opened again as often as a change asks for.
+fn run_app(dir: &Path) -> Result<(), String> {
+    let mut carry = None;
+    loop {
+        match start(dir, carry.take())? {
+            Next::Done => return Ok(()),
+            Next::Restart(passphrase) => carry = passphrase,
+        }
+    }
+}
+
+/// What to do after the window closes.
+enum Next {
+    Done,
+    /// Open the window again (a lock change or a new app password was done).
+    /// Carries the passphrase of the session, so it is not asked again.
+    Restart(Option<Passphrase>),
+}
+
+fn start(dir: &Path, restart_with: Option<Passphrase>) -> Result<Next, String> {
     // The three test-only variables change the download limits. Wrong values
     // stop the start, so a typo cannot silently mean "no limit".
     let limits = Limits::from_environment()?;
@@ -400,11 +420,14 @@ fn start(dir: &Path) -> Result<(), String> {
             Some(outcome) => fresh = Some(outcome),
             None => {
                 println!("Setup cancelled. Nothing was saved.");
-                return Ok(());
+                return Ok(Next::Done);
             }
         }
     }
-    let given = fresh.as_ref().and_then(|o| o.passphrase.clone());
+    let given = fresh
+        .as_ref()
+        .and_then(|o| o.passphrase.clone())
+        .or(restart_with);
     if let Some(outcome) = &fresh
         && outcome.passphrase.is_none()
     {
@@ -451,7 +474,7 @@ fn start(dir: &Path) -> Result<(), String> {
     } else {
         match text_login(dir, &store, mode, saved, limits.clone(), screen)? {
             Some(login) => login,
-            None => return Ok(()),
+            None => return Ok(Next::Done),
         }
     };
     let keys = Session {
@@ -556,12 +579,19 @@ fn open_screen(
     password: AppPassword,
     limits: Limits,
     writer: Option<WriterLock>,
-) -> Result<(), String> {
+) -> Result<Next, String> {
     let Session {
         key,
         passphrase,
         first_run,
     } = keys;
+    let settings_address = address.clone();
+    let settings_password = password.clone();
+    let replace_address = address.clone();
+    let replace_key = key.clone();
+    let lock_address = address.clone();
+    let lock_password = password.clone();
+    let lock_key = key.clone();
     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
     let downloaded = store
         .sync_progress(account_id)
@@ -657,6 +687,33 @@ fn open_screen(
         sync_tx,
     )
     .map_err(thread_error)?;
+    let extras = ui::Extras {
+        loading: !downloaded,
+        welcome: first_run,
+        data_dir: Some(dir.to_path_buf()),
+        settings: Some(ui::settings::Facts {
+            address: settings_address,
+            app_password: settings_password,
+            passphrase: passphrase.clone(),
+            // Only needed to remove a lock: looked up only when there is one.
+            keyring: passphrase.is_none()
+                || !matches!(
+                    SystemKeyring::database_key().load(),
+                    Err(SecretsError::KeyringUnavailable)
+                ),
+            folder: dir.to_path_buf(),
+        }),
+        replace_password: Some(replace_password(
+            dir,
+            replace_address,
+            replace_key,
+            if passphrase.is_some() {
+                KeyMode::Passphrase
+            } else {
+                KeyMode::Keyring
+            },
+        )),
+    };
     let result = ui::run_with(
         ui::ScreenArgs {
             reader,
@@ -670,11 +727,7 @@ fn open_screen(
             copies,
             trash,
         },
-        ui::Extras {
-            loading: !downloaded,
-            welcome: first_run,
-            data_dir: Some(dir.to_path_buf()),
-        },
+        extras,
         &from_threads,
     );
     // Give the sync thread a moment to log out; never wait for a stalled one.
@@ -684,11 +737,72 @@ fn open_screen(
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     match result? {
-        ui::Exit::Quit => Ok(()),
+        ui::Exit::Quit => Ok(Next::Done),
         // `b` on the loading page: the window's sync thread has ended and let
         // go of the writer lock, so the hidden copy can take over.
-        ui::Exit::Background => hand_over_to_background(dir, passphrase.as_ref()),
+        ui::Exit::Background => {
+            hand_over_to_background(dir, passphrase.as_ref())?;
+            Ok(Next::Done)
+        }
+        ui::Exit::Restart => {
+            println!("The new app password works and is saved.");
+            Ok(Next::Restart(passphrase))
+        }
+        ui::Exit::Lock(change) => {
+            // The other parts of the window close their own handles on the
+            // database a moment after the screen ends.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let database_slot = SystemKeyring::database_key();
+            let app_slot = AccountKey::new(&lock_address)
+                .map(|account| SystemKeyring::app_password(&account))
+                .map_err(|e| e.to_string())?;
+            let ctx = passlock::Context {
+                dir,
+                address: &lock_address,
+                app_password: &lock_password,
+                current_key: &lock_key,
+                database_key_slot: &database_slot,
+                app_password_slot: &app_slot,
+            };
+            match passlock::apply(&ctx, &change) {
+                Ok(()) => {
+                    let (next, said) = match change {
+                        passlock::LockChange::Set(p) => (Some(p), "The passphrase lock is on."),
+                        passlock::LockChange::Change(p) => (Some(p), "The passphrase was changed."),
+                        passlock::LockChange::Remove => (None, "The passphrase lock is off."),
+                    };
+                    println!("{said}");
+                    Ok(Next::Restart(next))
+                }
+                Err(message) => {
+                    // Nothing was changed. Say why, then go back.
+                    println!("{message}");
+                    println!("Press Enter to go back.");
+                    let _ = setup::read_line("");
+                    Ok(Next::Restart(passphrase))
+                }
+            }
+        }
     }
+}
+
+/// Tests a new app password with Gmail and, only if it works, saves it where
+/// the old one was kept. Never logs the password.
+fn replace_password(dir: &Path, address: String, key: DbKey, mode: KeyMode) -> ui::ReplaceFn {
+    let db_path = dir.join("mail.db");
+    Arc::new(move |password: &AppPassword| {
+        let runtime = new_runtime()?;
+        let counter = ByteCounter::new();
+        runtime
+            .block_on(async {
+                let mut session = connect_gmail_counted(&address, password, &counter).await?;
+                logout(&mut session).await;
+                Ok::<(), ImapError>(())
+            })
+            .map_err(|e| e.to_string())?;
+        let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
+        save_password(mode, &store, &address, password)
+    })
 }
 
 /// Starts the hidden download with the same checks as `tmail background

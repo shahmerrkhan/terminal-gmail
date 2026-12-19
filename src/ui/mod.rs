@@ -12,6 +12,7 @@ pub mod list;
 pub mod loading;
 pub mod onboarding;
 pub mod reader;
+pub mod settings;
 pub mod setup;
 pub mod sidebar;
 pub mod status;
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event};
 
 use crate::attachments::{TempCopies, content_matches, safe_ending};
+use crate::secrets::AppPassword;
 use crate::store::Store;
 use crate::sync::attachments::{Event as FileEvent, Request};
 use crate::sync::runner::{Control, SyncMsg, SyncStatus};
@@ -367,12 +369,25 @@ pub struct Extras {
     /// The data folder: a small file here remembers that the welcome page
     /// was seen.
     pub data_dir: Option<PathBuf>,
+    /// What the Settings page shows. Without it `S` does nothing.
+    pub settings: Option<settings::Facts>,
+    /// Tests a new app password with Gmail and saves it if it works.
+    pub replace_password: Option<ReplaceFn>,
 }
 
+/// Tests an app password with Gmail and saves it. Runs on a helper thread.
+pub type ReplaceFn = std::sync::Arc<dyn Fn(&AppPassword) -> Result<(), String> + Send + Sync>;
+
 /// How the screen ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Exit {
     Quit,
+    /// The lock is to be changed: the window closes first, because the files
+    /// cannot be changed while it has them open.
+    Lock(crate::passlock::LockChange),
+    /// A new app password was saved: open the window again so that every
+    /// part uses it.
+    Restart,
     /// `b` on the loading page: the person wants the download to go on in
     /// the background. The caller starts it after the sync thread has ended.
     Background,
@@ -386,6 +401,7 @@ enum Front {
     Inbox,
     Loading(loading::Loading),
     Welcome,
+    Settings(Box<settings::Settings>),
 }
 
 /// Shows the inbox until the user quits. Gives the terminal back before it
@@ -445,6 +461,8 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
     app.set_width(size.width);
     app.resize(size.height, &src);
 
+    let (replaced_tx, replaced_rx) = mpsc::channel::<Result<(), String>>();
+    let data_dir = extras.data_dir.clone().unwrap_or_default();
     let mut pending = false;
     let mut last_refresh = Instant::now();
     let mut first_frame = true;
@@ -468,6 +486,7 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                     }
                     Front::Loading(page) => page.render(area, frame.buffer_mut()),
                     Front::Welcome => loading::render_welcome(area, frame.buffer_mut()),
+                    Front::Settings(page) => page.render(area, frame.buffer_mut()),
                 }
             })
             .map_err(|e| format!("Could not draw the screen: {e}"))?;
@@ -486,6 +505,8 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             .is_ok_and(|(count, _)| count > 0);
         let wait = if matches!(front, Front::Loading(_)) {
             REFRESH_EVERY
+        } else if matches!(front, Front::Settings(_)) {
+            Duration::from_millis(250)
         } else if pending {
             REFRESH_EVERY.saturating_sub(last_refresh.elapsed())
         } else if waiting {
@@ -556,7 +577,64 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                                 front = Front::Inbox;
                             }
                         }
+                        Front::Settings(page) => match page.handle_key(key, Instant::now()) {
+                            settings::Effect::None => {}
+                            settings::Effect::Close => {
+                                front = Front::Inbox;
+                            }
+                            settings::Effect::Quit => {
+                                control.quit();
+                                return Ok(Exit::Quit);
+                            }
+                            settings::Effect::Lock(change) => {
+                                control.quit();
+                                return Ok(Exit::Lock(change));
+                            }
+                            settings::Effect::StartBackground => {
+                                control.quit();
+                                return Ok(Exit::Background);
+                            }
+                            settings::Effect::StopBackground => {
+                                let line = crate::background::stop(
+                                    &data_dir,
+                                    crate::background::default_stop_wait(),
+                                )
+                                .unwrap_or_else(|e| e);
+                                page.set_background_line(line);
+                            }
+                            settings::Effect::Replace(password) => match &extras.replace_password {
+                                Some(replace) => {
+                                    let replace = std::sync::Arc::clone(replace);
+                                    let done = replaced_tx.clone();
+                                    let started = std::thread::Builder::new()
+                                        .name("replace-password".into())
+                                        .spawn(move || {
+                                            let _ = done.send(replace(&password));
+                                        });
+                                    if started.is_err() {
+                                        page.on_replaced(Err("Could not start the test.".into()));
+                                    }
+                                }
+                                None => page.on_replaced(Err(
+                                    "A new app password cannot be set here.".into(),
+                                )),
+                            },
+                        },
                         Front::Inbox => {}
+                    }
+                }
+                Msg::Input(Event::Key(key))
+                    if key.code == crossterm::event::KeyCode::Char('S')
+                        && !key
+                            .modifiers
+                            .contains(crossterm::event::KeyModifiers::CONTROL)
+                        && key.kind != crossterm::event::KeyEventKind::Release
+                        && app.is_plain_list()
+                        && extras.settings.is_some() =>
+                {
+                    if let Some(facts) = extras.settings.clone() {
+                        let line = crate::background::status(&data_dir);
+                        front = Front::Settings(Box::new(settings::Settings::new(facts, line)));
                     }
                 }
                 Msg::Input(Event::Key(key)) => {
@@ -597,6 +675,23 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                             "Syncing stopped unexpectedly. Quit and start the app again.".into(),
                         ));
                     }
+                }
+            }
+        }
+        // The Settings page: hide a shown secret in time, and take the answer
+        // of the app password test.
+        if let Front::Settings(page) = &mut front {
+            page.tick(Instant::now());
+            if let Ok(result) = replaced_rx.try_recv() {
+                let ok = result.is_ok();
+                page.on_replaced(result);
+                if ok {
+                    control.quit();
+                    return Ok(if page.then_background {
+                        Exit::Background
+                    } else {
+                        Exit::Restart
+                    });
                 }
             }
         }
