@@ -46,7 +46,8 @@ impl Who {
         }
     }
 
-    fn name(self) -> &'static str {
+    /// How the holder is named in a message.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Sync => "Another tmail window",
             Self::Watch => "`tmail watch`",
@@ -278,7 +279,10 @@ mod tests {
                 "{text}"
             );
             assert!(text.contains("tmail background stop"), "{text}");
-            assert!(text.contains("changes are saved and go out after"), "{text}");
+            assert!(
+                text.contains("changes are saved and go out after"),
+                "{text}"
+            );
         }
     }
 
