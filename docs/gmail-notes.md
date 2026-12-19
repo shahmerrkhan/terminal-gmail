@@ -12,7 +12,7 @@ Results from one real run against a throwaway Gmail account. Shapes and counts o
 | COMPRESS=DEFLATE | yes |
 | X-GM-EXT-1 | yes |
 
-QRESYNC was not on the list we recorded, which matches the plan's assumption that it is unavailable.
+QRESYNC was not on the list we recorded, which matches the assumption that it is unavailable.
 
 ## Folders
 
@@ -97,13 +97,13 @@ Counts only. No addresses, no real IDs, no mail content.
 - Information only, not used for matching: 5 of 5 matched mails have the same number in the mbox separator line as the IMAP message ID.
 - Not confirmed: spam and trash label text (none in this export), and a mismatch on a real mailbox (every mail matched).
 
-## What this means for the plan's assumptions
+## What this means for the earlier assumptions
 
 - **Open question 1 is answered.** Label changes do move MODSEQ, and removing the Inbox label archives the message as expected (it stays in All Mail).
 - **Step 8 (finding removed mail by comparing ID lists, no QRESYNC):** still the right approach. CONDSTORE is available, so modseq can tell sync which messages changed. Removals still need the ID-list comparison. Because modseq is one counter for the whole account, one saved value is enough, not one per folder.
 - **Step 10:** MOVE and UIDPLUS are advertised, so they can be used. A label change is visible in modseq, so sync can notice changes made elsewhere. Writes must be verified by reading back, since a refused STORE is hidden by the library.
 - **Step 13:** COMPRESS=DEFLATE is available. Open question 2 (does Gmail count compressed or uncompressed bytes) is not answered by this run, so we keep counting uncompressed.
-- No result contradicts the plan lines read for this note.
+- No result contradicts the assumptions checked in this note.
 - Not answered: open questions 2 to 5.
 
 ## Step 7b-1 notes (before the real run)

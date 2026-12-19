@@ -23,7 +23,7 @@ Undo is one `UPDATE ... WHERE state = 'queued' AND send_after > now`. The sender
 
 When a message is sent, `raw` and the file contents are emptied in the same transaction. A deleted draft keeps its files for 14 days (restore needs them), then is purged. No full `VACUUM` is run behind your back: freed pages are reused by later drafts, so the file stops growing without shrinking.
 
-## Small decisions taken while building (added to the plan's S1 to S30)
+## Small decisions taken while building (numbered S31 to S38)
 
 - S31 The SMTP client is written out in `src/smtp.rs` instead of using `lettre`'s sender, because `lettre` reports one error for a whole send and cannot say whether a drop was before or after the body (you chose this when asked). `lettre` builds the message bytes only.
 - S32 A draft is saved on every key, not after a pause. A stale second window is stopped by a `revision` number on the row: its save is refused and it becomes read-only.
@@ -31,7 +31,7 @@ When a message is sent, `raw` and the file contents are emptied in the same tran
 - S34 Keys: `C` write, `R` reply, `A` reply all, `F` forward, `O` Drafts and Outbox, `u` undo right after sending. In the writing screen: `Ctrl-S` send, `Esc` save and close, `Ctrl-O` attach, `Ctrl-U` remove the last file, `Ctrl-D` delete.
 - S35 Replying to a message you sent yourself goes to the people it went to.
 - S36 The hidden copy is started after the window has ended (so the writer lock is free), only in keyring mode; with a passphrase the quit line says it will go out next time tmail opens.
-- S37 A login refusal by Gmail makes that message "needs your attention" (not retried), as the plan's table says.
+- S37 A login refusal by Gmail makes that message "needs your attention" (not retried).
 - S38 The 24 hour give-up counts queued and unsure messages; since queued mail is held after an hour, in practice it applies to unsure ones.
 
 ## Not tested here
