@@ -32,6 +32,8 @@ pub enum Who {
     /// `tmail watch`.
     Watch,
     Import,
+    /// `tmail background run`: the hidden copy that downloads with no window.
+    Background,
 }
 
 impl Who {
@@ -40,14 +42,17 @@ impl Who {
             Self::Sync => "app",
             Self::Watch => "watch",
             Self::Import => "import",
+            Self::Background => "background",
         }
     }
 
-    fn name(self) -> &'static str {
+    /// How the holder is named in a message.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Sync => "Another tmail window",
             Self::Watch => "`tmail watch`",
             Self::Import => "A Takeout import",
+            Self::Background => "The background download",
         }
     }
 }
@@ -84,6 +89,13 @@ impl std::fmt::Display for LockError {
                 h.pid,
                 pid = h.pid
             ),
+            Some(h) if h.who == Who::Background => write!(
+                f,
+                "{} (process {}) is using the mailbox. Your changes are saved and go out after \
+                 it ends. To end it now, run: tmail background stop",
+                h.who.name(),
+                h.pid
+            ),
             _ => {
                 match holder {
                     Some(h) => write!(f, "{} (process {})", h.who.name(), h.pid)?,
@@ -113,7 +125,7 @@ fn read_holder(dir: &Path) -> Option<Holder> {
         .ok()?;
     let (pid, word) = text.trim().split_once(' ')?;
     let pid: u32 = pid.parse().ok().filter(|p| *p > 1)?;
-    let who = [Who::Sync, Who::Watch, Who::Import]
+    let who = [Who::Sync, Who::Watch, Who::Import, Who::Background]
         .into_iter()
         .find(|w| w.word() == word)?;
     // `None`: that process is gone (only Linux can tell).
@@ -136,6 +148,37 @@ fn write_note(dir: &Path, note: &str) -> io::Result<()> {
     options
         .open(dir.join(NOTE_FILE))?
         .write_all(note.as_bytes())
+}
+
+/// What a look at the lock found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    Free,
+    /// Someone holds it. `None`: the note does not say who.
+    Busy(Option<Holder>),
+}
+
+/// Looks at the lock without keeping it and without writing the note, so a
+/// look never changes who is named as the holder. For a moment the lock is
+/// held by this look itself, so a second look at the same time can read
+/// `Busy`; callers that need the truth take the lock with `acquire`.
+pub fn probe(dir: &Path) -> Result<Probe, LockError> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(false)
+        .open(dir.join(LOCK_FILE))
+    {
+        Ok(file) => file,
+        // No lock file yet: nobody has ever held it.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Probe::Free),
+        Err(e) => return Err(LockError::Io(e.kind())),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Probe::Free),
+        Err(TryLockError::WouldBlock) => Ok(Probe::Busy(read_holder(dir))),
+        Err(TryLockError::Error(e)) => Err(LockError::Io(e.kind())),
+    }
 }
 
 /// Held while this program writes mail. Dropping it frees the lock.
@@ -224,6 +267,41 @@ mod tests {
             }
         );
         drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_message_for_the_background_download_says_how_to_stop_it() {
+        for asker in [Who::Sync, Who::Watch, Who::Import] {
+            let text = busy(asker, Who::Background, false);
+            assert!(
+                text.starts_with("The background download (process 4321)"),
+                "{text}"
+            );
+            assert!(text.contains("tmail background stop"), "{text}");
+            assert!(
+                text.contains("changes are saved and go out after"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_background_holder_is_read_back_from_the_note() {
+        let dir = std::env::temp_dir().join(format!("tg-lock-bg-{}", std::process::id()));
+        let held = WriterLock::acquire(&dir, Who::Background).unwrap();
+        let refused = WriterLock::acquire(&dir, Who::Sync).unwrap_err();
+        let LockError::Busy { holder, .. } = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(holder.unwrap().who, Who::Background);
+        assert_eq!(probe(&dir).unwrap(), Probe::Busy(holder));
+        drop(held);
+        assert_eq!(probe(&dir).unwrap(), Probe::Free);
+        // A look never makes the lock file or changes the note.
+        let empty = std::env::temp_dir().join(format!("tg-lock-none-{}", std::process::id()));
+        assert_eq!(probe(&empty).unwrap(), Probe::Free);
+        assert!(!empty.join(LOCK_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
