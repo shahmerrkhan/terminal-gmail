@@ -1,97 +1,71 @@
 # tmail
 
-A full-screen Gmail app for the terminal, written in Rust. For checking mail while coding without opening a browser. You start it by typing `tmail`.
+A full-screen Gmail app for the terminal, written in Rust. It is for checking mail while you code, without opening a browser. You start it by typing `tmail`.
 
-> **Early test version (0.1.0).** You can read, write, reply and forward mail, but sending has not been tested on real Gmail yet (the checks are listed in `docs/manual-checks.md`). The first start is a guided setup screen (see "First start" below). Use a throwaway Gmail account while it is this young.
+> **Early software (0.1.0).** It has only been tried on a throwaway Gmail account, and sending has not been checked on a real one. Use a throwaway or test account first, not your main mail. Nothing is sent anywhere except to Gmail. Real-account checks are listed in `docs/manual-checks.md`.
 
 ## What works today
 
 - Connects over IMAP with a Gmail app password, with a guided first-run setup
+- Keeps your mail on your computer in an encrypted database, so you can read it offline
 - Optional passphrase lock, and a Settings page
-- Keeps mail in an encrypted database on your computer, with the key in your system keyring
-- Imports a Google Takeout export
-- Keeps up to date (it listens for changes from Gmail)
-- Stays within Gmail's daily download limit and carries on later
-- Keeps the first download going with the window closed (`tmail background start`)
 - Inbox with tabs, a sidebar and labels
 - Reads whole conversations, and shows a link's real address before opening it
 - Opens attachments in your usual app (only safe file types)
-- Reports spam, and has a Trash view where you can restore mail
-- Writes new mail, replies, replies to all and forwards (with files), keeps drafts safe, and sends through Gmail with a 10 second undo
+- Mark read or unread, star, archive, trash, report spam and change labels, each with undo
+- A Trash view where you can restore mail
+- Writes new mail, replies, replies to all and forwards (with files). Drafts are saved on every key. Sending goes through Gmail with a 10 second undo.
+- Keeps up to date (it listens for changes from Gmail)
+- Stays within Gmail's daily download limit and carries on later
+- Keeps the first download going with the window closed (`tmail background start`)
+- Imports a Google Takeout export, so mail you already have does not need downloading again
+- Fast: with 20,000 made-up emails the inbox shows in about 17 ms and scrolling takes 1 to 2 ms. These numbers are from `docs/speed.md`. They were measured on made-up mail, not yet on a real account.
 
-## Not built yet
+## Planned (not in the program yet)
 
 - Instant offline search
 - A focus view for coding, with your own rules
-- Keeping mail up to date after the first download while the app is closed (the background download ends when the first download is complete)
 
-## 1. Pick the right download
+Neither of these works today. There is no search and no focus view in this version.
 
-Go to the **Releases** page of this project on GitHub and open the newest release. Download **one** file for your computer, plus `SHA256SUMS.txt`.
+One more thing that is missing: mail is not kept up to date while the app is closed after the first download. The background download ends when the first download is complete.
 
-| Your computer | Download |
-|---|---|
-| Linux (64-bit, Intel or AMD) | `tmail-<version>-x86_64-unknown-linux-gnu.tar.gz` |
-| Mac with an Intel chip | `tmail-<version>-x86_64-apple-darwin.tar.gz` |
-| Mac with an Apple chip (M1, M2, M3 and newer) | `tmail-<version>-aarch64-apple-darwin.tar.gz` |
-| Windows (64-bit) | `tmail-<version>-x86_64-pc-windows-msvc.zip` |
+## Install
 
-Not sure which Mac you have? Apple menu, then **About This Mac**. "Chip: Apple M…" means Apple chip; "Processor: Intel…" means Intel.
+There is no release yet, so you build tmail from source. Prebuilt downloads for Linux, Mac and Windows will come with the first release.
 
-Linux note: the program is built to run on fairly old Linux versions, but it is only tested on recent ones. It does not work on 32-bit systems or on Linux with the musl C library (for example Alpine).
-
-## 2. Check the download (recommended)
-
-`SHA256SUMS.txt` lists a fingerprint for every download. If the fingerprint of your file is different, the file is damaged or was changed: do not use it.
-
-- **Linux:** in the folder with both files, run
-  `sha256sum --check --ignore-missing SHA256SUMS.txt`
-  and look for `OK` next to your file.
-- **Mac:** run `shasum -a 256 <your file>` and compare the long code with the line for your file in `SHA256SUMS.txt`.
-- **Windows (PowerShell):** run `Get-FileHash <your file> -Algorithm SHA256` and compare the `Hash` with the line for your file in `SHA256SUMS.txt`. Capital or small letters do not matter.
-
-This protects against a broken or tampered download. It does not prove who made the file: the downloads are not signed (see step 4).
-
-## 3. Unpack and install
-
-You will use the **terminal** (Terminal on Mac and Linux, PowerShell or Windows Terminal on Windows).
-
-### Linux and Mac
+You need Rust 1.89 or newer (from <https://rustup.rs>). Linux also needs a C compiler and Perl. On Windows you need the Visual Studio C++ build tools and Perl (Strawberry Perl works), because the database library builds its own OpenSSL.
 
 ```bash
-tar -xzf tmail-<version>-<system>.tar.gz
-cd tmail-<version>-<system>
-mkdir -p ~/.local/bin
-cp tmail ~/.local/bin/
+git clone https://github.com/shahmerrkhan/terminal-gmail
+cd terminal-gmail
+cargo install --path . --locked
 ```
 
-Then open a new terminal window and type `tmail`. If it says "command not found", add `~/.local/bin` to your PATH, or just run it from the unpacked folder with `./tmail`.
+This puts `tmail` in `~/.cargo/bin` (on Windows, `%USERPROFILE%\.cargo\bin`). The Rust installer normally adds that folder to your PATH. Open a new terminal and type `tmail`.
 
-### Windows
-
-1. Right-click the `.zip`, choose **Extract All**, and extract it.
-2. Open PowerShell in the extracted folder and run `.\tmail.exe`.
-3. To type just `tmail` from anywhere, move `tmail.exe` to a folder of your own (for example `C:\Users\<you>\bin`) and add that folder to your PATH: Start menu, search "Edit environment variables for your account", select **Path**, **Edit**, **New**, and paste the folder.
+The package, the keyring name and the data folder keep the name `terminal-gmail`. Only the command is `tmail`.
 
 Use **Windows Terminal** if you can. The old console window works, but the mouse may behave differently.
 
-## 4. The first-open warning (the downloads are not signed)
+## Get a Gmail app password
 
-Signing a program needs a paid developer certificate, and this project does not have one yet. So your system will warn you the first time. This is expected. If you do not trust the file, do not open it, and check it as in step 2 first.
+tmail logs in with an app password, not your normal Gmail password. An app password is a 16 letter code that works for one app only, and you can delete it at any time.
 
-- **Mac:** you may see "tmail cannot be opened because the developer cannot be verified". Do one of these:
-  - Open **System Settings, Privacy & Security**, scroll down, and press **Open Anyway** next to the message about `tmail`. Then run `tmail` again.
-  - Or, in the terminal, remove the download mark: `xattr -d com.apple.quarantine ~/.local/bin/tmail` (use the place where you put it).
-- **Windows:** you may see a blue "Windows protected your PC" box. Press **More info**, then **Run anyway**. You can also right-click the `.zip` before extracting, choose **Properties**, tick **Unblock**, and press OK. Or in PowerShell: `Unblock-File .\tmail.exe`.
-- **Linux:** there is no warning. If the file will not start, make sure it can run: `chmod +x tmail`.
+1. Turn on 2-Step Verification for your Google account if it is not on yet: <https://myaccount.google.com/security>.
+2. Open <https://myaccount.google.com/apppasswords>, give the app a name such as "tmail" and press Create.
+3. Google shows 16 letters. Copy them. You will not see them again.
+4. Make sure IMAP is on in Gmail's settings (Settings, See all settings, Forwarding and POP/IMAP).
 
-## 5. First start
+If you do not see "App passwords", the usual reasons are that 2-Step Verification is off, or that your account is a work or school account whose administrator turned it off. The setup screen explains this too (press `h`).
+
+## First start
 
 Type `tmail`. The first time, a setup screen guides you. Nothing is saved until the login works, and `Ctrl-C` leaves with "Nothing was saved". Esc goes back a step.
 
 1. **Welcome.**
 2. **Your Gmail address.**
-3. **Make an app password.** Turn on 2-Step Verification for your Google account if it is not on, open <https://myaccount.google.com/apppasswords>, make a new app password and note the 16 letters. Press `h` on that page if you cannot see "App passwords": it lists the usual reasons (2-Step Verification off, a work or school account whose administrator turned it off, IMAP off in Gmail's settings).
+3. **Make an app password.** See "Get a Gmail app password" above. Press `h` on that page if you cannot see "App passwords".
 4. **Type the app password.** Nothing you type is shown. Pasting works, spaces do not matter.
 5. **Passphrase lock (optional).** Ask for a passphrase every time tmail opens? Recommended on a shared computer. See "Passphrase lock" below.
 6. **Login check.** If Gmail refuses the password you are asked for the password again; the address stays filled in.
@@ -105,6 +79,29 @@ An app password works only for this kind of app, and you can delete it any time 
 Your mail is kept in an encrypted database on your computer. The first download of a large mailbox takes a while, because Gmail limits how much can be downloaded per day. tmail stops at the limit, tells you when it will carry on, and carries on by itself. It downloads the newest mail first (newest to arrive, so mail that was imported later can appear near the top).
 
 Press `?` inside the app to see the keys. Press `q` to quit. You can also click with the mouse, in terminals that support it.
+
+## Keys
+
+Press `?` in the app for the full list. The main ones:
+
+| Where | Key | What it does |
+|---|---|---|
+| List | `j` `k` | Next, previous conversation |
+| List | `Enter` | Open the conversation |
+| List | `Tab`, `Shift-Tab` | Next, previous tab |
+| List | `h` | Go to the sidebar (`l` there goes back) |
+| List or conversation | `e` `#` `!` | Archive, trash, report spam |
+| List or conversation | `s` `l` | Star, change labels |
+| List or conversation | `I` `U` | Mark read, unread (Shift) |
+| List or conversation | `z` `m` | Undo, restore from Trash |
+| List or conversation | `C` `R` `A` `F` `O` | Write, reply, reply all, forward, Drafts and Outbox |
+| Conversation | `n` `p` | Next, previous message |
+| Conversation | `o` | Open or close a message |
+| Conversation | `a` and a number | Open an attachment |
+| Conversation | `w` | Open in Gmail |
+| Conversation | `u` or `Esc` | Back to the list |
+| Anywhere | `S` | Settings (Shift-s) |
+| Anywhere | `r`, `?`, `q` | Connect now, help, quit |
 
 ## Settings
 
@@ -145,6 +142,7 @@ In the writing screen: `Tab` moves between the fields, `Ctrl-S` sends, `Esc` sav
 - **Offline.** Sending without internet just waits. If you quit with mail waiting, a hidden copy of tmail sends it when you are online and then stops (not with a passphrase: then it goes out next time you open tmail).
 - **Old mail is not sent by surprise.** A message that has waited more than an hour is **held**: nothing goes out until you press `s` for "send now", `x` to delete it or `e` to edit it.
 - **If tmail cannot tell whether a message went out** (the connection dropped while it was being sent), it asks Gmail by the message's own number. If Gmail does not show it, tmail says "Possibly sent": check Gmail's Sent folder, then choose "mark as sent", "send again" (this may make a duplicate) or "edit". It never sends it again by itself.
+- **Plain text only.** Messages are sent as plain text.
 - **Bcc** addresses are only used to deliver the message; they are never written into the message itself.
 - Drafts stay on your computer. They are not saved to Gmail's Drafts folder and do not show on your phone.
 
@@ -189,33 +187,26 @@ When you open an attachment, a plain copy is written to a private folder so your
 
 ## Remove everything
 
-1. Delete the `tmail` program (and `tmail.exe`, or the unpacked folder).
+1. Delete the `tmail` program: `cargo uninstall terminal-gmail` (or delete the file yourself).
 2. Delete the data folder from the table above.
 3. Delete the keyring entry named `terminal-gmail`: Keychain Access on Mac, Credential Manager on Windows, "Passwords and Keys" or KWallet on Linux.
 4. Delete the app password on <https://myaccount.google.com/apppasswords>.
 
 ## When something goes wrong
 
-- **"command not found" or "not recognized":** the program is not on your PATH. Run it from the folder where you unpacked it (`./tmail` or `.\tmail.exe`), or see step 3.
-- **A warning when opening the file:** see step 4.
+- **"command not found" or "not recognized":** the program is not on your PATH. Add `~/.cargo/bin` (Windows: `%USERPROFILE%\.cargo\bin`) to your PATH, or run it by its full path.
 - **"must run in the foreground":** start `tmail` in its own terminal window, not with `&` or in the background.
 - **A message that another tmail is using the mailbox:** only one tmail writes to your mail at a time. Close the other window, or wait.
 - **The screen looks broken or the mouse does nothing:** try a newer terminal (Windows Terminal, iTerm2, or your Linux desktop's own terminal). The keyboard always works.
 - **The terminal is left in a strange state after a crash:** type `reset` and press Enter (Mac and Linux), or close the window.
 - **The log file:** see "Where your files are". It holds no mail text.
-- **Wrong password or Gmail refuses to log in:** make a new app password (step 5). IMAP must be allowed on your account.
+- **Wrong password or Gmail refuses to log in:** make a new app password (see "Get a Gmail app password"). IMAP must be allowed on your account.
 
-## Build from source (for developers)
+## Feedback and contributing
 
-You need Rust 1.89 or newer. On Windows you also need the Visual Studio C++ build tools and Perl (Strawberry Perl works), because the database library builds its own OpenSSL. Linux also needs a C compiler and Perl.
+Feedback and contributions are welcome. To report a problem or ask for something, open an issue: <https://github.com/shahmerrkhan/terminal-gmail/issues>. Say what you did, what you expected and what happened. If you attach the log file, read it first (see "Where your files are"). **Never paste your app password, and never paste the text of your mail, into an issue.**
 
-```bash
-git clone https://github.com/shahmerrkhan/terminal-gmail
-cd terminal-gmail
-cargo build --release
-```
-
-The program is `target/release/tmail`. The package, the keyring name and the data folder keep the name `terminal-gmail`; only the command is `tmail`.
+Pull requests are welcome. For a big change, open an issue first so we can talk about it.
 
 Tests use a fake mail server and never touch a real mailbox:
 
