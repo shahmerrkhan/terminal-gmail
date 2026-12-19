@@ -330,13 +330,13 @@ async fn labels_and_categories_follow_the_server_without_changing_mail() {
         })
         .await;
         assert!(label(&w.reader(), a, EMPTY).is_empty());
-        assert!(
-            w.passes
-                .lock()
-                .unwrap()
+        // The store is written before the pass is reported: wait for the pass.
+        w.until("the rename reported", |_, passes| {
+            passes
                 .iter()
-                .any(|p| { p.full_check == Some(FullReason::LabelsChanged) && p.labels_changed })
-        );
+                .any(|p| p.full_check == Some(FullReason::LabelsChanged) && p.labels_changed)
+        })
+        .await;
 
         // A move between tabs, without any change number moving.
         w.state.lock().unwrap().by_uid(12).categories = vec!["forums"];
