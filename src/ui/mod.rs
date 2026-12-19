@@ -9,6 +9,7 @@ pub mod actions;
 pub mod app;
 pub mod labels;
 pub mod list;
+pub mod onboarding;
 pub mod reader;
 pub mod setup;
 pub mod sidebar;
