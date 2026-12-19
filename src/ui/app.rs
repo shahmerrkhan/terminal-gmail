@@ -1123,6 +1123,18 @@ impl App {
         self.refresh(src);
     }
 
+    /// Nothing is open on top of the list: no reader, picker, help or
+    /// failure box, compose or Outbox screen. Only then do the keys of the pages before the inbox
+    /// (like `S`) apply.
+    pub fn is_plain_list(&self) -> bool {
+        self.failed.is_none()
+            && self.picker.is_none()
+            && !self.help
+            && self.reader.is_none()
+            && self.compose.is_none()
+            && self.outbox.is_none()
+    }
+
     /// A link or attachment number is being typed.
     fn typing(&self) -> bool {
         self.reader
@@ -2028,6 +2040,29 @@ pub(crate) mod tests {
 
     fn press(app: &mut App, src: &Fake, input: Input) -> Action {
         app.handle(input, Instant::now(), src)
+    }
+
+    #[test]
+    fn ui_app_is_not_a_plain_list_while_compose_or_the_outbox_is_open() {
+        let dir = std::env::temp_dir().join(format!("tg-plain-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = crate::secrets::key_from_passphrase("k").unwrap();
+        let store = Store::open(&dir.join("mail.db"), &key).unwrap();
+        let account = store.add_account("me@gmail.com").unwrap();
+        let src = Fake::new(3);
+        let mut app = app(&src, 11);
+        assert!(app.is_plain_list());
+        app.outbox = Some(OutboxScreen::open(&store, account).unwrap());
+        assert!(!app.is_plain_list());
+        app.outbox = None;
+        let id = store.outbox_create(account, &Draft::blank(), 100).unwrap();
+        app.compose = Compose::open(&store, id).unwrap();
+        assert!(app.compose.is_some());
+        assert!(!app.is_plain_list());
+        app.compose = None;
+        assert!(app.is_plain_list());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

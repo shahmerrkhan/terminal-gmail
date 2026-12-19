@@ -71,10 +71,91 @@ Step 19 sends real mail and upgrades the real database to version 13. None of th
 ### M19-11 Passphrase mode
 
 - [ ] With the step 18 passphrase lock: send, quit, and see "Will send next time you open tmail". Reopen with the passphrase and it goes out.
+- [ ] With the lock off and mail waiting in the outbox, turn the passphrase lock on (Settings, `l`). The window restarts, the outbox is still there, and the mail goes out. Nothing sends from a hidden copy while the lock changes.
 
 ### M19-12 Small windows
 
 - [ ] A narrow window (under 60 columns) and a resize while writing: nothing is lost and nothing panics.
+
+## Step 18: onboarding, passphrase lock, settings (real machines)
+
+Use the throwaway account and a copy of its data folder. Never write mail text, an address, a password, a passphrase or a key anywhere: counts and wording only. Risky ones first. A "clean user" means an empty data folder (set `TERMINAL_GMAIL_DATA_DIR` to a new folder, and for the keyring a new user or `tmail`'s test keyring variable on a debug build).
+
+### M18-0 (risky: re-encrypts a database) Set, change and remove the passphrase lock
+
+Affects: the lock (`src/store/rekey.rs`, `src/passlock.rs`). Back up the throwaway data folder first (copy it while no tmail runs).
+
+- [ ] In Settings (`S`) press `l`, type a passphrase twice. The window closes and reopens. Expected: "The passphrase lock is on."; `key.mode` now says `passphrase`; `mail.db.old` is gone after the reopen (the next open succeeded); the app password is no longer in the keyring (check with the system's keyring viewer: the account slot is empty).
+- [ ] Quit and start `tmail`: it asks for the passphrase; the inbox is the same.
+- [ ] Press `c`, type the old and then a new passphrase twice: same checks, the old passphrase no longer opens it.
+- [ ] Press `x`, type the passphrase: "The passphrase lock is off.", `key.mode` says `keyring`, the app password is back in the keyring, the inbox is the same.
+- [ ] With a background download running (`tmail background start` first, then `S` is read-only for it): the change is refused with the stop hint and nothing changed.
+- [ ] Fill a small test partition so that free space is under the size of `mail.db`: it says how much is needed and changes nothing. Write down the message.
+
+### M18-1 (risky: sends real login attempts) Wrong app password three times, then the right one
+
+Affects: setup step 6.
+
+- [ ] Type a wrong app password three times. Expected: a plain message each time, the address stays filled in, no lockout. Stop after three: Google throttles repeated logins. Then the right one works.
+
+### M18-2 Fresh first run without a lock
+
+- [ ] Clean user, follow only the wizard: address, guide, app password, "Not now", loading, welcome, inbox. Note every place where the words of the guide do not match Google's current page ("App passwords" wording, the 2-Step Verification step).
+- [ ] The log (`terminal-gmail.log`) has step names and counts only: no address, no password.
+
+### M18-3 Fresh first run with a lock
+
+- [ ] Choose the lock, quit, reopen: it asks for the passphrase. Three wrong ones end the program cleanly with "Nothing was changed". The right one opens.
+- [ ] After three wrong ones, type `delete` at "start again": only the local copy goes (check the folder: the log stays), Gmail is untouched, the next start is the setup again.
+
+### M18-4 Account where "App passwords" is missing
+
+- [ ] With 2-Step Verification off, press `h` on the guide page: its words match what Google shows.
+
+### M18-5 IMAP turned off in the account
+
+- [ ] The message after the login check is understandable and offers a retry or back.
+
+### M18-6 Loading screen with a big mailbox
+
+- [ ] Time from the password to "Ready" (about 200 conversations readable, or 1,000 messages saved). Compare the top of the inbox with the web: it may differ, because the download order is by arrival. Press `b`: the window closes and `tmail background status` agrees. Write counts and times only into `docs/speed.md`.
+- [ ] The daily-limit wait message shows on the loading page (use the test limit variables), not a bar that stands still.
+
+### M18-7 Mac
+
+- [ ] First run with and without the lock, in Terminal.app and iTerm2: does the Keychain ask? With the lock it should not ask for the database key.
+
+### M18-8 Windows
+
+- [ ] First run in Windows Terminal and in the old console: hidden typing works, the window fits. Set, change and remove the lock: the renames succeed (no "file in use"; if one is seen, write the message).
+
+### M18-9 A shown secret is not left behind
+
+- [ ] Show the app password and the passphrase in Settings, quit. On Linux, Mac and Windows: nothing in the terminal's scrollback; nothing in `terminal-gmail.log` (open and read it).
+
+### M18-10 Needs attention (login refused)
+
+- [ ] Revoke the app password on the Google page while a background download runs. Open `tmail`: the banner says Gmail refused the saved login. `A`, then `p`: type a new one, it is tested, the download resumes without re-downloading stored mail (the budget ledger does not grow for stored mail).
+
+### M18-11 Disk full banner
+
+- [ ] Linux, with a tiny test partition: the banner says the disk is full; `A` then `r` restarts after space was freed. On Mac and Windows, read the code path (`src/ui/attention.rs`).
+
+### M18-12 Existing user upgrade
+
+- [ ] Open an install made by step 17 with the step 18 build: no setup, no welcome page, same inbox. (If its first download was not finished, the loading page shows until the newest mail is readable.)
+
+### M18-13 No keyring (bare VM)
+
+- [ ] The setup goes straight to a required passphrase, with no yes/no question and no second question after.
+
+### M18-14 Close the window during loading
+
+- [ ] Press Ctrl-C on the loading page, start again: it resumes, nothing is downloaded twice (compare the MB figure), and nothing was saved if the login had not worked.
+
+### M18-15 Welcome page waits
+
+- [ ] Leave the welcome page for two minutes: it is still there until Enter.
 
 ## Step 17: background download (real machines)
 

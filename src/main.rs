@@ -15,15 +15,18 @@ use terminal_gmail::imap::connect::{
 };
 use terminal_gmail::import;
 use terminal_gmail::lock::{LockError, Who, WriterLock};
+use terminal_gmail::passlock;
 use terminal_gmail::secrets::{
-    self, AccountKey, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring,
+    self, AccountKey, AppPassword, DbKey, KeyStore, LockMode, Passphrase, SecretsError,
+    SystemKeyring,
 };
-use terminal_gmail::store::Store;
+use terminal_gmail::store::{Store, StoreError, rekey};
 use terminal_gmail::sync::budget::{
     Budget, Limits, Status, SystemClock, WaitReason, format_clock, format_wait,
 };
 use terminal_gmail::sync::runner::{Control, SyncStatus};
 use terminal_gmail::sync::{self, Pacing, Progress, Reconnect, Wait};
+use terminal_gmail::ui::onboarding;
 use terminal_gmail::{logging, ui, ui::setup};
 
 /// Where the app keeps its files. The variable is for manual tests, so they
@@ -194,7 +197,7 @@ fn run(command: Command) -> ExitCode {
         log::warn!("attachments: {failed} old copies could not be removed");
     }
     let result = match command {
-        Command::App => start(&dir),
+        Command::App => run_app(&dir),
         Command::Diagnose { write } => run_diagnose(&dir, write),
         Command::DiagnoseChanges { seconds } => run_diagnose_changes(&dir, seconds),
         Command::DiagnoseLabels => run_diagnose_labels(&dir),
@@ -239,21 +242,44 @@ struct SavedLogin {
 type Account = (Store, KeyMode, Option<SavedLogin>);
 
 fn open_account(dir: &Path) -> Result<Account, String> {
-    open_account_with_key(dir).map(|(store, mode, saved, _key)| (store, mode, saved))
+    open_account_with_key(dir, None).map(|o| (o.store, o.mode, o.saved))
 }
 
 /// Like `open_account`, and also gives the database key (the screen opens a
-/// second connection and the sync thread a third).
-fn open_account_with_key(
-    dir: &Path,
-) -> Result<(Store, KeyMode, Option<SavedLogin>, DbKey), String> {
+/// second connection and the sync thread a third) and, with a passphrase
+/// lock, the passphrase for this session (memory only).
+fn open_account_with_key(dir: &Path, given: Option<&Passphrase>) -> Result<Opened, String> {
     let db_path = dir.join("mail.db");
-    let (key, mode) = open_key(!db_path.exists())?;
-    // A running hidden copy of an older build is stopped before the upgrade.
-    if let Some(line) = background::stop_old_copy_before_upgrade(dir, &key) {
-        println!("{line}");
+    // A lock change that was interrupted is finished or undone first.
+    if let Err(error) = rekey::recover(dir) {
+        log::warn!("lock change recovery failed: {error}");
+        return Err(
+            "A change of the passphrase lock was interrupted and could not be \
+                    finished. Nothing was lost: see README, \"Passphrase lock\"."
+                .into(),
+        );
     }
-    let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
+    // A passphrase from the first-run setup makes the lock: the file says so
+    // before the database is made under that key.
+    if given.is_some() {
+        secrets::write_lock_mode(dir, LockMode::Passphrase).map_err(|e| e.to_string())?;
+    }
+    let lock = secrets::read_lock_mode(dir).map_err(|e| e.to_string())?;
+    let (store, key, mode, passphrase) = match (lock, given) {
+        (LockMode::Passphrase, Some(given)) => {
+            let key = given.key().map_err(|e| e.to_string())?;
+            let store = open_store(&db_path, &key).map_err(|e| e.to_string())?;
+            (store, key, KeyMode::Passphrase, Some(given.clone()))
+        }
+        (LockMode::Passphrase, None) => open_with_lock(&db_path)?,
+        (LockMode::Keyring, _) => {
+            let (key, mode, passphrase) = open_key(!db_path.exists())?;
+            let store = open_store(&db_path, &key).map_err(|e| e.to_string())?;
+            (store, key, mode, passphrase)
+        }
+    };
+    // The kept copy from a lock change is no longer needed.
+    rekey::finish_after_open(dir);
     let saved = match store.first_account_email().map_err(|e| e.to_string())? {
         None => None,
         Some(address) => {
@@ -264,7 +290,104 @@ fn open_account_with_key(
             })
         }
     };
-    Ok((store, mode, saved, key))
+    Ok(Opened {
+        store,
+        mode,
+        saved,
+        key,
+        passphrase,
+    })
+}
+
+/// `Store::open`, after a running hidden copy of an older build is stopped
+/// (it would fail at its next open once the database is upgraded).
+fn open_store(db_path: &Path, key: &DbKey) -> Result<Store, StoreError> {
+    if let Some(line) = db_path
+        .parent()
+        .and_then(|dir| background::stop_old_copy_before_upgrade(dir, key))
+    {
+        println!("{line}");
+    }
+    Store::open(db_path, key)
+}
+
+/// The database key, and the lock's passphrase if there is one (memory only).
+struct Session {
+    key: DbKey,
+    passphrase: Option<Passphrase>,
+    /// The guided setup just ran: the welcome page follows the loading page.
+    first_run: bool,
+}
+
+/// Everything `open_account_with_key` found.
+struct Opened {
+    store: Store,
+    mode: KeyMode,
+    saved: Option<SavedLogin>,
+    key: DbKey,
+    passphrase: Option<Passphrase>,
+}
+
+/// The lock is on: ask for the passphrase (three tries, then stop with no
+/// change). Never says which part was wrong beyond "did not open".
+fn open_with_lock(db_path: &Path) -> Result<(Store, DbKey, KeyMode, Option<Passphrase>), String> {
+    for attempt in 1..=LOCK_TRIES {
+        let typed = setup::read_hidden("Passphrase: ")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Cancelled.".to_string())?;
+        let Ok(passphrase) = Passphrase::new(&typed) else {
+            println!("That passphrase did not open your saved mail.");
+            continue;
+        };
+        let key = passphrase.key().map_err(|e| e.to_string())?;
+        match open_store(db_path, &key) {
+            Ok(store) => return Ok((store, key, KeyMode::Passphrase, Some(passphrase))),
+            Err(StoreError::WrongKey) => {
+                log::info!("lock: wrong passphrase, try {attempt}");
+                println!("That passphrase did not open your saved mail.");
+            }
+            Err(other) => return Err(other.to_string()),
+        }
+    }
+    // Three wrong tries. Nothing was changed. A forgotten passphrase cannot
+    // be recovered, but the mail can be downloaded again.
+    println!("Three wrong passphrases. Nothing was changed.");
+    println!(
+        "If you forgot it, the saved mail cannot be opened again, but it can be downloaded \
+         again (that counts against Gmail's daily download limit). Starting again deletes \
+         only the copy on this computer; nothing in Gmail changes."
+    );
+    let answer = setup::read_line("Type delete to start again, or press Enter to quit: ")
+        .map_err(|e| e.to_string())?;
+    if answer.as_deref() == Some("delete") {
+        let dir = db_path.parent().unwrap_or(Path::new("."));
+        passlock::delete_local_copy(dir).map_err(|e| format!("Could not delete it: {e}"))?;
+        log::info!("lock: the local copy was deleted after a forgotten passphrase");
+        return Err("The local copy was deleted. Start tmail again to set up.".into());
+    }
+    Err("Nothing was changed.".into())
+}
+
+/// Wrong passphrases allowed at the prompt before the program ends.
+const LOCK_TRIES: u32 = 3;
+
+/// The guided first-run setup. `None` means the person quit.
+fn run_first_run() -> Result<Option<onboarding::Outcome>, String> {
+    // Only reads: nothing is made in the keyring if the setup is cancelled.
+    let keyring = !matches!(
+        SystemKeyring::database_key().load(),
+        Err(SecretsError::KeyringUnavailable)
+    );
+    let check: onboarding::CheckFn = Arc::new(|address, password| {
+        let runtime = new_runtime().map_err(|_| ImapError::Other)?;
+        let counter = ByteCounter::new();
+        runtime.block_on(async {
+            let mut session = connect_gmail_counted(address, password, &counter).await?;
+            logout(&mut session).await;
+            Ok(())
+        })
+    });
+    onboarding::run(keyring, check).map_err(|e| format!("Could not use the terminal: {e}"))
 }
 
 fn new_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -274,7 +397,26 @@ fn new_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("Could not start: {e}"))
 }
 
-fn start(dir: &Path) -> Result<(), String> {
+/// The app: the window, opened again as often as a change asks for.
+fn run_app(dir: &Path) -> Result<(), String> {
+    let mut carry = None;
+    loop {
+        match start(dir, carry.take())? {
+            Next::Done => return Ok(()),
+            Next::Restart(passphrase) => carry = passphrase,
+        }
+    }
+}
+
+/// What to do after the window closes.
+enum Next {
+    Done,
+    /// Open the window again (a lock change or a new app password was done).
+    /// Carries the passphrase of the session, so it is not asked again.
+    Restart(Option<Passphrase>),
+}
+
+fn start(dir: &Path, restart_with: Option<Passphrase>) -> Result<Next, String> {
     // The three test-only variables change the download limits. Wrong values
     // stop the start, so a typo cannot silently mean "no limit".
     let limits = Limits::from_environment()?;
@@ -287,49 +429,84 @@ fn start(dir: &Path) -> Result<(), String> {
     if std::io::stdin().is_terminal() && !ui::in_foreground() {
         return Err("tmail must run in the foreground (without `&`).".into());
     }
-    let (store, mode, saved, key) = open_account_with_key(dir)?;
     // The screen needs a real terminal. Without one (a pipe, a script) the
     // app keeps its old text behaviour.
     let screen = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    // The first run on a terminal is the guided setup. It runs before the
+    // database is made, so the database is made under the right key.
+    let mut early_writer = None;
+    let mut fresh: Option<onboarding::Outcome> = None;
+    if screen && !dir.join("mail.db").exists() {
+        // A hidden copy of an earlier install may hold the lock: say so now,
+        // not after the questions.
+        early_writer = Some(WriterLock::acquire(dir, Who::Sync).map_err(|e| e.to_string())?);
+        match run_first_run()? {
+            Some(outcome) => fresh = Some(outcome),
+            None => {
+                println!("Setup cancelled. Nothing was saved.");
+                return Ok(Next::Done);
+            }
+        }
+    }
+    let given = fresh
+        .as_ref()
+        .and_then(|o| o.passphrase.clone())
+        .or(restart_with);
+    if let Some(outcome) = &fresh
+        && outcome.passphrase.is_none()
+    {
+        // A lock file left by an earlier, cancelled setup must not apply.
+        let _ = std::fs::remove_file(dir.join(secrets::KEY_MODE_FILE));
+    }
+    let Opened {
+        store,
+        mode,
+        mut saved,
+        key,
+        passphrase,
+    } = open_account_with_key(dir, given.as_ref())?;
+    let first_run = fresh.is_some();
+    let mut just_logged_in = None;
+    if let Some(outcome) = fresh {
+        // The login worked in the wizard: save it now.
+        store
+            .ensure_account(&outcome.address)
+            .map_err(|e| e.to_string())?;
+        save_password(mode, &store, &outcome.address, &outcome.password)?;
+        just_logged_in = Some((outcome.address, outcome.password));
+        saved = None;
+    }
     // One writer at a time: a Takeout import must not run while this does.
     // With a screen, a busy lock only means waiting before syncing.
-    let writer = match WriterLock::acquire(dir, Who::Sync) {
-        Ok(lock) => Some(lock),
-        Err(LockError::Busy { .. }) if screen && saved.is_some() => None,
-        Err(error) => return Err(error.to_string()),
+    let writer = match early_writer {
+        Some(lock) => Some(lock),
+        None => match WriterLock::acquire(dir, Who::Sync) {
+            Ok(lock) => Some(lock),
+            Err(LockError::Busy { .. }) if screen && saved.is_some() => None,
+            Err(error) => return Err(error.to_string()),
+        },
     };
     // A saved login with a second password to try needs the plain-text login
     // once (it repairs the slot); everything else with a saved login opens
     // the screen at once, with or without a network.
     let go_straight = screen && saved.as_ref().is_some_and(|login| login.fallback.is_none());
-    let (address, password) = if go_straight {
+    let (address, password) = if let Some(login) = just_logged_in {
+        login
+    } else if go_straight {
         let login = saved.expect("checked above");
         (login.address, login.password)
     } else {
         match text_login(dir, &store, mode, saved, limits.clone(), screen)? {
             Some(login) => login,
-            None => return Ok(()),
+            None => return Ok(Next::Done),
         }
     };
-    let result = open_screen(dir, store, key.clone(), address, password, limits, writer);
-    // The window has ended and let go of the writer lock. Mail still waiting
-    // goes out through the hidden copy, or next time tmail opens.
-    if result.is_ok() {
-        match background::after_quit(dir, &key) {
-            background::Outgoing::Nothing => {}
-            background::Outgoing::Started(n) => println!(
-                "{n} message{} still waiting to send. A background copy will send {} when you are online, then stop.",
-                if n == 1 { " is" } else { "s are" },
-                if n == 1 { "it" } else { "them" }
-            ),
-            background::Outgoing::NextTime(n) => println!(
-                "{n} message{} still waiting to send. {} will go out next time you open tmail.",
-                if n == 1 { " is" } else { "s are" },
-                if n == 1 { "It" } else { "They" }
-            ),
-        }
-    }
-    result
+    let keys = Session {
+        key,
+        passphrase,
+        first_run,
+    };
+    open_screen(dir, store, keys, address, password, limits, writer)
 }
 
 /// The first-run questions and the login check, in plain text. With
@@ -421,12 +598,24 @@ fn text_login(
 fn open_screen(
     dir: &Path,
     store: Store,
-    key: DbKey,
+    keys: Session,
     address: String,
     password: AppPassword,
     limits: Limits,
     writer: Option<WriterLock>,
-) -> Result<(), String> {
+) -> Result<Next, String> {
+    let Session {
+        key,
+        passphrase,
+        first_run,
+    } = keys;
+    let settings_address = address.clone();
+    let settings_password = password.clone();
+    let replace_address = address.clone();
+    let replace_key = key.clone();
+    let lock_address = address.clone();
+    let lock_password = password.clone();
+    let lock_key = key.clone();
     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
     let downloaded = store
         .sync_progress(account_id)
@@ -540,7 +729,34 @@ fn open_screen(
         sync_tx,
     )
     .map_err(thread_error)?;
-    let result = ui::run(
+    let extras = ui::Extras {
+        loading: !downloaded,
+        welcome: first_run,
+        data_dir: Some(dir.to_path_buf()),
+        settings: Some(ui::settings::Facts {
+            address: settings_address,
+            app_password: settings_password,
+            passphrase: passphrase.clone(),
+            // Only needed to remove a lock: looked up only when there is one.
+            keyring: passphrase.is_none()
+                || !matches!(
+                    SystemKeyring::database_key().load(),
+                    Err(SecretsError::KeyringUnavailable)
+                ),
+            folder: dir.to_path_buf(),
+        }),
+        replace_password: Some(replace_password(
+            dir,
+            replace_address,
+            replace_key,
+            if passphrase.is_some() {
+                KeyMode::Passphrase
+            } else {
+                KeyMode::Keyring
+            },
+        )),
+    };
+    let result = ui::run_with(
         ui::ScreenArgs {
             reader,
             account_id,
@@ -553,6 +769,7 @@ fn open_screen(
             copies,
             trash,
         },
+        extras,
         &from_threads,
     );
     // Give the sync thread a moment to log out; never wait for a stalled one.
@@ -561,7 +778,109 @@ fn open_screen(
     while !handle.is_finished() && std::time::Instant::now() < end {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    result
+    match result? {
+        ui::Exit::Quit => {
+            // The window has ended and let go of the writer lock. Mail still
+            // waiting goes out through the hidden copy, or next time tmail
+            // opens. Only a real quit: a lock change or a restart must not
+            // start a copy that would hold the database.
+            match background::after_quit(dir, &lock_key) {
+                background::Outgoing::Nothing => {}
+                background::Outgoing::Started(n) => println!(
+                    "{n} message{} still waiting to send. A background copy will send {} when you are online, then stop.",
+                    if n == 1 { " is" } else { "s are" },
+                    if n == 1 { "it" } else { "them" }
+                ),
+                background::Outgoing::NextTime(n) => println!(
+                    "{n} message{} still waiting to send. {} will go out next time you open tmail.",
+                    if n == 1 { " is" } else { "s are" },
+                    if n == 1 { "It" } else { "They" }
+                ),
+            }
+            Ok(Next::Done)
+        }
+        // `b` on the loading page: the window's sync thread has ended and let
+        // go of the writer lock, so the hidden copy can take over.
+        ui::Exit::Background => {
+            hand_over_to_background(dir, passphrase.as_ref())?;
+            Ok(Next::Done)
+        }
+        ui::Exit::Restart => {
+            println!("The new app password works and is saved.");
+            Ok(Next::Restart(passphrase))
+        }
+        ui::Exit::Lock(change) => {
+            // The other parts of the window close their own handles on the
+            // database a moment after the screen ends.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if background::stop_before_lock_change(dir) {
+                println!("Stopped the background copy so the lock can be changed.");
+            }
+            let database_slot = SystemKeyring::database_key();
+            let app_slot = AccountKey::new(&lock_address)
+                .map(|account| SystemKeyring::app_password(&account))
+                .map_err(|e| e.to_string())?;
+            let ctx = passlock::Context {
+                dir,
+                address: &lock_address,
+                app_password: &lock_password,
+                current_key: &lock_key,
+                database_key_slot: &database_slot,
+                app_password_slot: &app_slot,
+            };
+            match passlock::apply(&ctx, &change) {
+                Ok(()) => {
+                    let (next, said) = match change {
+                        passlock::LockChange::Set(p) => (Some(p), "The passphrase lock is on."),
+                        passlock::LockChange::Change(p) => (Some(p), "The passphrase was changed."),
+                        passlock::LockChange::Remove => (None, "The passphrase lock is off."),
+                    };
+                    println!("{said}");
+                    Ok(Next::Restart(next))
+                }
+                Err(message) => {
+                    // Nothing was changed. Say why, then go back.
+                    println!("{message}");
+                    println!("Press Enter to go back.");
+                    let _ = setup::read_line("");
+                    Ok(Next::Restart(passphrase))
+                }
+            }
+        }
+    }
+}
+
+/// Tests a new app password with Gmail and, only if it works, saves it where
+/// the old one was kept. Never logs the password.
+fn replace_password(dir: &Path, address: String, key: DbKey, mode: KeyMode) -> ui::ReplaceFn {
+    let db_path = dir.join("mail.db");
+    Arc::new(move |password: &AppPassword| {
+        let runtime = new_runtime()?;
+        let counter = ByteCounter::new();
+        runtime
+            .block_on(async {
+                let mut session = connect_gmail_counted(&address, password, &counter).await?;
+                logout(&mut session).await;
+                Ok::<(), ImapError>(())
+            })
+            .map_err(|e| e.to_string())?;
+        let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
+        save_password(mode, &store, &address, password)
+    })
+}
+
+/// Starts the hidden download with the same checks as `tmail background
+/// start`. The passphrase of this session (if there is a lock) goes to it
+/// through the pipe, never by command line or environment.
+fn hand_over_to_background(dir: &Path, passphrase: Option<&Passphrase>) -> Result<(), String> {
+    let settings = background::Settings::from_environment(dir)?;
+    let mut give = || Ok(passphrase.map(|p| p.expose().to_string()));
+    let mut input = background::StartInput {
+        has_terminal: true,
+        read_passphrase: &mut give,
+    };
+    println!("{}", background::start(&settings, &mut input)?);
+    Ok(())
 }
 
 /// When the program started (set first thing in `main`).
@@ -743,14 +1062,15 @@ fn describe(summary: &sync::Summary) -> String {
     text
 }
 
-fn open_key(first_run: bool) -> Result<(DbKey, KeyMode), String> {
+fn open_key(first_run: bool) -> Result<(DbKey, KeyMode, Option<Passphrase>), String> {
     match secrets::key_from_keyring(&SystemKeyring::database_key()) {
-        Ok(key) => Ok((key, KeyMode::Keyring)),
+        Ok(key) => Ok((key, KeyMode::Keyring, None)),
         Err(SecretsError::KeyringUnavailable) => {
             println!("No system keyring was found, so a passphrase will protect your mail.");
-            let passphrase = ask_passphrase(first_run)?;
-            let key = secrets::key_from_passphrase(&passphrase).map_err(|e| e.to_string())?;
-            Ok((key, KeyMode::Passphrase))
+            let typed = ask_passphrase(first_run)?;
+            let passphrase = Passphrase::new(&typed).map_err(|e| e.to_string())?;
+            let key = passphrase.key().map_err(|e| e.to_string())?;
+            Ok((key, KeyMode::Passphrase, Some(passphrase)))
         }
         Err(error) => Err(error.to_string()),
     }

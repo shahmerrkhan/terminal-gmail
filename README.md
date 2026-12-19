@@ -2,11 +2,12 @@
 
 A full-screen Gmail app for the terminal, written in Rust. For checking mail while coding without opening a browser. You start it by typing `tmail`.
 
-> **Early test version (0.1.0).** You can read, write, reply and forward mail, but sending has not been tested on real Gmail yet (the checks are listed in `docs/manual-checks.md`). The guided way to connect your Gmail account is a later piece of work: for now the first start asks for a Gmail app password in a few plain steps (see "First start" below). Use a throwaway Gmail account while it is this young.
+> **Early test version (0.1.0).** You can read, write, reply and forward mail, but sending has not been tested on real Gmail yet (the checks are listed in `docs/manual-checks.md`). The first start is a guided setup screen (see "First start" below). Use a throwaway Gmail account while it is this young.
 
 ## What works today
 
-- Connects over IMAP with a Gmail app password
+- Connects over IMAP with a Gmail app password, with a guided first-run setup
+- Optional passphrase lock, and a Settings page
 - Keeps mail in an encrypted database on your computer, with the key in your system keyring
 - Imports a Google Takeout export
 - Keeps up to date (it listens for changes from Gmail)
@@ -21,7 +22,6 @@ A full-screen Gmail app for the terminal, written in Rust. For checking mail whi
 ## Not built yet
 
 - Instant offline search
-- A guided way to connect Gmail
 - A focus view for coding, with your own rules
 - Keeping mail up to date after the first download while the app is closed (the background download ends when the first download is complete)
 
@@ -87,21 +87,48 @@ Signing a program needs a paid developer certificate, and this project does not 
 
 ## 5. First start
 
-Type `tmail`. The first time, it shows a short guide:
+Type `tmail`. The first time, a setup screen guides you. Nothing is saved until the login works, and `Ctrl-C` leaves with "Nothing was saved". Esc goes back a step.
 
-1. Turn on 2-Step Verification for your Google account, if it is not on.
-2. Open <https://myaccount.google.com/apppasswords> and make a new app password. Google shows 16 letters.
-3. Type or paste them into tmail. Nothing you type is shown.
+1. **Welcome.**
+2. **Your Gmail address.**
+3. **Make an app password.** Turn on 2-Step Verification for your Google account if it is not on, open <https://myaccount.google.com/apppasswords>, make a new app password and note the 16 letters. Press `h` on that page if you cannot see "App passwords": it lists the usual reasons (2-Step Verification off, a work or school account whose administrator turned it off, IMAP off in Gmail's settings).
+4. **Type the app password.** Nothing you type is shown. Pasting works, spaces do not matter.
+5. **Passphrase lock (optional).** Ask for a passphrase every time tmail opens? Recommended on a shared computer. See "Passphrase lock" below.
+6. **Login check.** If Gmail refuses the password you are asked for the password again; the address stays filled in.
+
+Then a loading page shows the newest mail being saved. When about 200 conversations are readable, a short welcome page waits for Enter (it never closes by itself) and your inbox opens. **The rest of your mail keeps downloading** after that, and the bottom line shows how far. On the loading page, `b` keeps downloading in the background and closes the window (see "Download with the window closed").
+
+The screen needs a window of at least 80 x 24; if it is smaller the setup says so. Without a terminal (a pipe or a script) the old plain-text questions are used.
 
 An app password works only for this kind of app, and you can delete it any time on the same Google page. **Never put the app password anywhere except this prompt.** Do not send it to anyone, and do not paste it into a chat, an issue or a bug report.
 
-Your mail is then downloaded and kept in an encrypted database on your computer. The first download of a large mailbox takes a while, because Gmail limits how much can be downloaded per day. tmail stops at the limit, tells you when it will carry on, and carries on by itself.
+Your mail is kept in an encrypted database on your computer. The first download of a large mailbox takes a while, because Gmail limits how much can be downloaded per day. tmail stops at the limit, tells you when it will carry on, and carries on by itself. It downloads the newest mail first (newest to arrive, so mail that was imported later can appear near the top).
 
 Press `?` inside the app to see the keys. Press `q` to quit. You can also click with the mouse, in terminals that support it.
 
+## Settings
+
+Press `S` (Shift-s) in the inbox.
+
+- **App password:** shown as `************`. `v` shows it for 15 seconds (it is hidden again when you leave the page). With a passphrase lock, it asks for the passphrase first; without one, it shows a line that anyone looking at your screen can read it. `p` types a new one; it is tested with Gmail before it replaces the saved one. It is never copied to the clipboard.
+- **Passphrase lock:** turn it on (`l`), change it (`c`) or remove it (`x`). `w` shows the passphrase for this session.
+- **Background download:** its status; `s` starts it (this closes the window, because only one program writes to your mail), `t` stops it.
+- **Where your data is:** the folder to back up or delete.
+
+If the background download stopped for a reason you can fix, a line above the list says so (for example "Gmail refused the saved login") and `A` opens a small box with the fix: a new app password (tested first) or a restart.
+
+### Passphrase lock
+
+With the lock on, the key to your database is made from your passphrase, so even someone who has your computer login cannot open your mail, and your app password is stored only inside the encrypted database (not in the keyring). tmail asks for the passphrase every time it opens (three tries, then it ends and changes nothing). A small file `key.mode` in your data folder says whether the lock is on; installs from before the lock have no such file and work as they did.
+
+- Turning it on, changing it and removing it copy the database under the new key, check the copy, and only then swap it in. The old file is kept until the next successful open. It needs free disk space about the size of your database, and it stops with a message if a background download is running (`tmail background stop` first).
+- **If you forget the passphrase, your saved mail cannot be opened again (it can be downloaded again).** After three wrong tries tmail offers "start again": type `delete` and it deletes only the copy on this computer (nothing in Gmail changes). Downloading again counts against Gmail's daily limit.
+- On a computer with no keyring, a passphrase is required and the lock cannot be removed.
+- **On Windows**, file permissions are not enforced as on Linux and Mac, so `key.mode` (which holds one word, `keyring` or `passphrase`, never a secret) relies on your Windows account's own protection of your user folder.
+
 ### The system keyring
 
-tmail keeps the key to your database (and your app password) in your system's keyring:
+tmail keeps the key to your database (and your app password) in your system's keyring (unless you turned on the passphrase lock, which replaces the keyring for both):
 
 - **Mac:** the Keychain. Because the program is not signed, macOS may ask for permission again after you install a new version. Choose to allow it.
 - **Windows:** Credential Manager. No prompt.
