@@ -222,3 +222,12 @@ The fake server's Trash (tests/fake_imap/mod.rs) is built on guesses. Nothing he
 - The open web address for a conversation in Trash is `#trash/<thread id in hex>`.
 - A purged message is simply gone from Trash (not marked `\Deleted`).
 - The quoted word `INBOX` is the right name for the Inbox folder in `UID MOVE`.
+
+## Sending (step 19, GUESSES until the manual checks are run)
+
+Nothing here has been seen on real Gmail yet. Write the real shapes next to each line after M19-1 and M19-4a (shapes only, never addresses or text).
+
+- SMTP: `smtp.gmail.com`, port 465, TLS from the first byte, login with `AUTH PLAIN` and the app password. GUESS: greeting `220`, `EHLO` lists `AUTH` , login `235 2.7.0 Accepted`, `250` after each address, `354` after `DATA`, `250 2.0.0 OK <number> - gsmtp` after the end marker. A refused login is a `535` or `534`.
+- GUESS: Gmail saves its own copy in Sent when a message is sent over SMTP, so tmail uploads nothing by IMAP. The copy reaches All Mail through normal sync.
+- GUESS: Gmail keeps the client's own `Message-ID` header, so `UID SEARCH X-GM-RAW "rfc822msgid:<id>"` on All Mail (found by `\All`) finds the message. Checked by M19-4a. Until then a "not found" only leads to "possibly sent" and a question, never a resend.
+- GUESS: the daily sending limit shows as a reply carrying `5.4.5`; tmail then shows the word "limit".

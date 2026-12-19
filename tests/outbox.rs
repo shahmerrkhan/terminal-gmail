@@ -33,6 +33,39 @@ const ADDRESS: &str = "me@gmail.com";
 const SECRET: &str = "zqxjvkwpmbtnrhgf";
 const START: i64 = 1_796_000_000;
 
+/// Every log line of the whole test process, so a test can look through them.
+struct Capture;
+static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static CAPTURE: Capture = Capture;
+
+impl log::Log for Capture {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        LINES
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", record.level(), record.args()));
+    }
+    fn flush(&self) {}
+}
+
+fn capture_logs() {
+    let _ = log::set_logger(&CAPTURE);
+    log::set_max_level(log::LevelFilter::Debug);
+}
+
+thread_local! {
+    /// How long the client waits for the fake SMTP server, on this test's thread.
+    static REPLY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(3000) };
+}
+
+/// The test makes the server stall: a short wait ends it.
+fn stalling_server() {
+    REPLY_MS.with(|c| c.set(100));
+}
+
 type TestStream = Counted<DuplexStream>;
 type Connecting = Pin<Box<dyn Future<Output = Result<Session<TestStream>, ImapError>> + Send>>;
 type Sending = Pin<Box<dyn Future<Output = Report>>>;
@@ -63,6 +96,7 @@ fn open_store(dir: &std::path::Path) -> Store {
 }
 
 fn rig(name: &str) -> Rig {
+    capture_logs();
     let dir = std::env::temp_dir().join(format!("tg-outbox-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -138,10 +172,13 @@ fn worker_on(
                     phase: Phase::Connect,
                 };
             }
+            // Long enough for a slow machine, short only when a test makes the
+            // server stall on purpose.
+            let wait = Duration::from_millis(REPLY_MS.with(std::cell::Cell::get));
             let quick = Timeouts {
-                connect: Duration::from_millis(100),
-                reply: Duration::from_millis(100),
-                body: Duration::from_millis(100),
+                connect: wait,
+                reply: wait,
+                body: wait,
             };
             let stream = smtp.connect();
             deliver(
@@ -366,6 +403,7 @@ fn outbox_an_unsure_message_found_in_gmail_is_marked_sent_without_a_second_send(
 #[test]
 fn outbox_an_unsure_message_while_offline_stays_unsure_and_is_never_resent_blind() {
     let mut rig = rig("offline");
+    stalling_server();
     rig.smtp.fault(Step::Final, Fault::Stall);
     let (id, message_id) = rig.queue("hi");
     rig.after(UNDO_SECS);
@@ -540,4 +578,211 @@ fn outbox_a_bad_app_password_fails_the_message_with_our_own_words() {
     let row = rig.store.outbox_get(id).unwrap().unwrap();
     assert_eq!(row.error_word, "login-refused");
     assert!(!format!("{row:?}").contains(SECRET));
+}
+
+#[test]
+fn outbox_logs_hold_no_password_address_subject_or_body_even_over_failed_sends() {
+    let mut rig = rig("logs");
+    let draft = Draft {
+        to_list: "echo-me@example.test".into(),
+        cc_list: "cc-me@example.test".into(),
+        bcc_list: "bcc-me@example.test".into(),
+        subject: "Zebra-Quartz-7731 plans".into(),
+        body: "Papaya-Mango-4402 secret words".into(),
+        ..Draft::blank()
+    };
+    let send = |rig: &mut Rig, fault: Option<(Step, Fault)>, wait: i64| {
+        rig.smtp.clear_faults();
+        if let Some((step, fault)) = fault {
+            rig.smtp.fault(step, fault);
+        }
+        let id = rig
+            .store
+            .outbox_create(rig.account, &draft, rig.now())
+            .unwrap();
+        let message_id = compose::new_message_id(ADDRESS, [id as u8; 16]);
+        let built =
+            compose::build(ADDRESS, &draft, &[] as &[File], &message_id, rig.now()).unwrap();
+        rig.store
+            .outbox_queue(
+                id,
+                &message_id,
+                &built.date_header,
+                &built.raw,
+                rig.now(),
+                UNDO_SECS,
+            )
+            .unwrap()
+            .unwrap();
+        rig.after(UNDO_SECS);
+        for _ in 0..wait {
+            rig.after(15);
+        }
+        id
+    };
+    // A good send, a refusal that echoes the address, a refused login, a drop
+    // in the middle of the body, a drop after it, and an unsure check.
+    send(&mut rig, None, 0);
+    send(
+        &mut rig,
+        Some((
+            Step::RcptTo,
+            Fault::Reply("550 5.1.1 <{rcpt}> no such user Zebra-Quartz-7731".into()),
+        )),
+        0,
+    );
+    send(
+        &mut rig,
+        Some((
+            Step::Auth,
+            Fault::Reply("535 5.7.8 bad echo-me@example.test".into()),
+        )),
+        0,
+    );
+    send(&mut rig, Some((Step::Body, Fault::Drop)), 0);
+    send(&mut rig, Some((Step::Final, Fault::Drop)), 12);
+    rig.offline.store(true, Ordering::SeqCst);
+    send(&mut rig, None, 3);
+    let log = LINES.lock().unwrap().join("\n");
+    assert!(log.contains("outbox:"), "the test looked at real log lines");
+    for secret in [
+        SECRET,
+        "example.test",
+        "Zebra-Quartz",
+        "Papaya-Mango",
+        "gmail.com",
+        "echo-me",
+        "bcc-me",
+    ] {
+        assert!(!log.contains(secret), "the log holds {secret:?}");
+    }
+    // The rows hold only our own words.
+    for row in rig
+        .store
+        .outbox_list(
+            rig.account,
+            &[
+                State::Failed,
+                State::Queued,
+                State::MaybeSent,
+                State::Unsure,
+            ],
+        )
+        .unwrap()
+    {
+        assert!(
+            row.error_word.len() < 20 && !row.error_word.contains(' '),
+            "{}",
+            row.error_word
+        );
+    }
+}
+
+#[test]
+fn outbox_mail_unsure_for_a_day_makes_the_copy_give_up_and_stays_queued() {
+    let mut rig = rig("giveup");
+    stalling_server();
+    rig.smtp.fault(Step::Final, Fault::Stall);
+    let (id, _) = rig.queue("hi");
+    rig.after(UNDO_SECS);
+    assert_eq!(rig.state(id), State::Unsure);
+    rig.offline.store(true, Ordering::SeqCst);
+    assert!(!rig.worker.should_give_up());
+    rig.after(24 * 3600 + 1);
+    assert!(rig.worker.should_give_up());
+    assert_eq!(rig.state(id), State::Unsure, "nothing is thrown away");
+}
+
+/// A small seeded generator (xorshift), so a failing point can be replayed.
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+#[test]
+fn outbox_fifty_crash_points_never_lose_or_double_a_message() {
+    const SEED: u64 = 0x5eed_1234_abcd_0001;
+    let mut random = Seeded(SEED);
+    let steps = [
+        Step::Greeting,
+        Step::Ehlo,
+        Step::Auth,
+        Step::MailFrom,
+        Step::RcptTo,
+        Step::Data,
+        Step::Body,
+        Step::Final,
+    ];
+    for point in 0..50 {
+        let mut rig = rig(&format!("crash{point}"));
+        let step = steps[random.next(8) as usize];
+        let fault = match random.next(4) {
+            0 => Fault::Drop,
+            1 => Fault::Stall,
+            2 => Fault::Reply("451 4.3.0 later".into()),
+            _ => Fault::Reply("550 5.1.1 no".into()),
+        };
+        let bad_connections = random.next(3) as usize + 1;
+        REPLY_MS.with(|c| c.set(if fault == Fault::Stall { 100 } else { 3000 }));
+        rig.smtp.fault(step, fault.clone());
+        rig.smtp.faulty_for(bad_connections);
+        let gmail_shows_it = random.next(2) == 0;
+        let crash_at = random.next(6);
+        let die_after_claim = random.next(3) == 0;
+        let (id, message_id) = rig.queue("hi");
+        let mut shown = false;
+        for pass in 0..40 {
+            rig.after(if pass < 3 { 5 } else { 20 });
+            if gmail_shows_it && !shown && rig.smtp.complete_bodies() >= 1 {
+                rig.gmail.lock().unwrap().add_sent_copy(&message_id);
+                shown = true;
+            }
+            if pass == crash_at {
+                if die_after_claim && rig.state(id) == State::Queued {
+                    // The process dies right after it took the message.
+                    let _ = rig.store.outbox_claim_next(rig.account, rig.now());
+                }
+                // The sender is gone; a new one starts on the same database.
+                rig.worker = worker_on(
+                    &rig.dir,
+                    rig.account,
+                    &rig.clock,
+                    &rig.control,
+                    &rig.smtp,
+                    &rig.gmail,
+                    &rig.offline,
+                );
+            }
+        }
+        let note = format!("point {point}, seed {SEED:#x}, step {step:?}, fault {fault:?}");
+        let state = rig.state(id);
+        let bodies = rig.smtp.complete_bodies();
+        let final_4xx =
+            step == Step::Final && matches!(&fault, Fault::Reply(r) if r.starts_with('4'));
+        let most = if final_4xx { bad_connections + 1 } else { 1 };
+        assert!(bodies <= most, "a message went out {bodies} times: {note}");
+        assert!(
+            matches!(state, State::Sent | State::MaybeSent | State::Failed),
+            "stuck in {state:?}: {note}"
+        );
+        if state == State::Sent {
+            assert!(
+                bodies >= 1,
+                "marked sent but never reached the server: {note}"
+            );
+        }
+        assert!(rig.store.outbox_get(id).unwrap().is_some(), "lost: {note}");
+        if state == State::Sent {
+            assert!(
+                !rig.store.outbox_get(id).unwrap().unwrap().has_raw,
+                "{note}"
+            );
+        }
+    }
 }
