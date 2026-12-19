@@ -242,10 +242,13 @@ Status: **built on branch `step-16`, not pushed.** Linux `cargo fmt --check`, `c
 
 ### Step 17. Background program
 
-- **Files:** to be decided when the step is planned.
-- **Change:** a separate program that keeps downloading with the terminal closed, using the same budget, back-off and resume as step 7a.
-- **Could break:** two programs downloading at once and spending the cap twice; the database key without a terminal.
-- **Check:** to be decided when the step is planned.
+Status: **built on branch `step-17`, not pushed.** Linux `cargo fmt --check`, `clippy -D warnings` and `cargo test` pass, and a release build has none of the new test hooks in it. Not yet done: CI green on all three systems (needs the push) and the real-machine checks in `docs/manual-checks.md` (M17-0 to M17-7). The Mac and Windows code could not be compiled locally.
+
+- **Files:** `src/background.rs` (new, the whole feature, no screen code), `tests/background.rs` (new), `src/main.rs` (the `background start | stop | status` commands and the hidden `background run`), `src/lock.rs` (`Who::Background`, `probe`, the stop hint in the busy message), `src/platform.rs` (`spawn_detached`), `src/lib.rs`, `README.md`, `docs/manual-checks.md`, `docs/step-17-notes.md`. No new crate. No database change (still version 12). `vendor/async-imap`, `src/imap/*`, `src/store/*` and `src/sync/*` are untouched: the hidden copy reuses `initial_sync`, `Pacing` and `Budget` as they are.
+- **Change:** `tmail background start` checks everything in front of you (the lock, the key or passphrase, a saved login), then starts a hidden copy of the same program that keeps doing the first download into the same encrypted `mail.db`, with the same daily budget, back-off and resume as the window. It ends by itself when the first download is complete. `status` says what it is doing; `stop` ends it after the current batch. One database and one budget ledger, so nothing is downloaded or counted twice.
+- **Decisions:** keyring mode needs nothing from you (the copy reads the saved key itself). With no keyring, `start` asks for the passphrase once, checks it by opening the database, and hands it to the copy once through the copy's stdin pipe: never in a command line, environment variable, file or log, and kept only in the copy's memory. No keyring and no terminal: `start` refuses. The stop request and the status are two small private files next to `writer.lock`; the lock is the only truth about who runs. Only an authentication refusal, a full disk or a missing passphrase ends a run on its own; a dropped connection reconnects with a growing wait.
+- **Could break:** two programs downloading at once (the lock and the single ledger prevent it); the database key without a terminal (keyring mode reads it itself, passphrase mode gets it over the pipe); a launcher's job object killing the copy on Windows; the Mac Keychain dialog (shown at `start`, in front of you); the Linux Secret Service going away at logout.
+- **Check:** `tests/background.rs` runs the real `tmail` as the hidden copy against the Gmail-like fake (start twice, window holds the lock, stop and resume, stale files, a killed copy, the daily limit, a refused login, a dropped connection, a full disk, passphrase and keyring modes, `/proc` and files free of secrets, a new session that ignores SIGHUP, private file modes). CI on all three systems (needs a push). The real-machine checks M17-0 to M17-7.
 
 ## Measuring speed
 
