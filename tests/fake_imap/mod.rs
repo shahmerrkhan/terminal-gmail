@@ -658,6 +658,19 @@ impl GmailState {
         }
     }
 
+    /// Gmail's own copy of a sent message arriving in All Mail (step 19).
+    pub fn add_sent_copy(&mut self, message_id: &str) {
+        let top = self.messages.iter().map(|m| m.all_uid).max().unwrap_or(0) + 1;
+        let id = 3_000_000 + u64::from(top);
+        let mut m = GmailMessage::simple(top, id, id);
+        for (name, value) in &mut m.headers {
+            if name == "Message-ID" {
+                *value = message_id.to_string();
+            }
+        }
+        self.messages.push(m);
+    }
+
     /// The message with this UID in All Mail.
     pub fn by_uid(&mut self, uid: u32) -> &mut GmailMessage {
         self.messages.iter_mut().find(|m| m.all_uid == uid).unwrap()
@@ -1024,6 +1037,21 @@ fn search(rest: &str, options: &GmailOptions, st: &GmailState, folder: FakeFolde
             .filter(|(u, _)| in_set(arg, *u, max))
             .map(|(u, _)| *u)
             .collect(),
+        // GUESS (step 19, checked by M19-4a): `rfc822msgid:` finds a message by
+        // its Message-ID header, with or without the angle brackets.
+        "X-GM-RAW" if arg.trim_matches('"').starts_with("rfc822msgid:") => {
+            let wanted = arg
+                .trim_matches('"')
+                .trim_start_matches("rfc822msgid:")
+                .trim_matches(|c| c == '<' || c == '>')
+                .to_string();
+            keep(&|m| {
+                m.headers.iter().any(|(n, v)| {
+                    n.eq_ignore_ascii_case("message-id")
+                        && v.trim().trim_matches(|c| c == '<' || c == '>') == wanted
+                })
+            })
+        }
         "X-GM-RAW" => {
             let word = arg
                 .trim_matches('"')

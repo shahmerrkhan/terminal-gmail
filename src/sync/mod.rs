@@ -8,6 +8,7 @@ pub mod categories;
 pub mod idle;
 pub mod incremental;
 pub mod initial;
+pub mod outbox;
 pub mod pacing;
 pub mod runner;
 pub mod trash;
