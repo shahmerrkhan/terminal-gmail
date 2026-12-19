@@ -325,6 +325,7 @@ async fn initial_sync_resumes_after_being_cut_off_with_no_duplicates() {
         asked.iter().all(|u| *u < 84),
         "re-downloaded a stored message"
     );
+    drop(store);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -692,6 +693,7 @@ async fn initial_sync_an_empty_mailbox_is_complete() {
     assert_eq!(summary.listed, 0);
     assert!(summary.complete());
     assert!(store.sync_progress(account).unwrap().unwrap().complete);
+    drop(store);
     fs::remove_dir_all(dir).unwrap();
 }
 
