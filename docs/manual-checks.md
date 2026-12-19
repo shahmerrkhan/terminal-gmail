@@ -51,6 +51,7 @@ On each system, on a clean user (or a virtual machine), use only the README, fro
 - [ ] Open an attachment: the copy is under `~/Library/Application Support/terminal-gmail/open-tmp/` and is removed on quit.
 - [ ] The folder of copies and the data folder are only readable by you (`ls -ld` shows `drwx------` for the copies folder).
 - [ ] Close the Terminal window while tmail runs: the lock is freed (start `tmail` again).
+- [ ] macOS: end a running `tmail watch` from outside with `kill -STOP <pid>`, then start `tmail` again. Only the plain "busy" message shows (the "suspended" hint with the `kill -CONT` line is Linux only: macOS cannot read another process's state). Then `kill -CONT <pid>` and `kill <pid>`. Also checks the hang-up watch: close the Terminal window with the red button and confirm no `tmail` process is left spinning (`ps`, `top`).
 
 ## Before the first real run of the step 14b build
 
