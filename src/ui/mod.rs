@@ -8,10 +8,14 @@
 pub mod actions;
 pub mod app;
 pub mod attention;
+pub mod compose;
+pub mod edit;
+pub mod filepick;
 pub mod labels;
 pub mod list;
 pub mod loading;
 pub mod onboarding;
+pub mod outbox;
 pub mod reader;
 pub mod settings;
 pub mod setup;
@@ -328,6 +332,15 @@ impl Carry<'_> {
                 },
             ),
             Action::OpenFile { message, section } => self.open(app, message, &section),
+            Action::OutboxWake => self.control.wake_outbox(),
+            Action::FetchForForward { message, section } => self.send(
+                app,
+                Request::Fetch {
+                    message,
+                    section,
+                    cancel: crate::sync::attachments::Cancel::default(),
+                },
+            ),
             Action::None => {}
         }
         true
@@ -529,7 +542,8 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
         // second.
         let waiting = reader
             .waiting_changes(account_id)
-            .is_ok_and(|(count, _)| count > 0);
+            .is_ok_and(|(count, _)| count > 0)
+            || reader.outbox_counts(account_id).is_ok_and(|c| c.unsent > 0);
         let wait = if matches!(front, Front::Loading(_)) {
             REFRESH_EVERY
         } else if matches!(front, Front::Settings(_)) {
@@ -781,6 +795,9 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             app.refresh(&src);
             pending = false;
             last_refresh = Instant::now();
+        }
+        for (message, section) in app.take_forward_downloads() {
+            carry.act(&mut app, Action::FetchForForward { message, section });
         }
         for message in app.take_wanted_lists() {
             carry.send(&mut app, Request::List { message });

@@ -35,6 +35,8 @@ use crate::lock::{Holder, LockError, Probe, Who, WriterLock, probe};
 use crate::secrets::{self, AccountKey, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring};
 use crate::store::{Store, StoreError};
 use crate::sync::budget::{Limits, SystemClock, WaitReason, format_clock, format_wait};
+use crate::sync::outbox::{Settings as OutboxSettings, Worker as OutboxWorker};
+use crate::sync::runner::Control;
 use crate::sync::{self, Pacing, Progress, Reconnect, SyncError, Wait};
 
 /// What the hidden copy is doing, for `status`.
@@ -80,6 +82,8 @@ pub const TEST_DISK_FULL_VARIABLE: &str = "TERMINAL_GMAIL_TEST_DISK_FULL_AFTER";
 pub enum State {
     Starting,
     Downloading,
+    /// Sending the person's mail (the first download is done).
+    Sending,
     Waiting,
     Finished,
     Stopped,
@@ -91,6 +95,7 @@ impl State {
         match self {
             Self::Starting => "starting",
             Self::Downloading => "downloading",
+            Self::Sending => "sending",
             Self::Waiting => "waiting",
             Self::Finished => "finished",
             Self::Stopped => "stopped",
@@ -102,6 +107,7 @@ impl State {
         [
             Self::Starting,
             Self::Downloading,
+            Self::Sending,
             Self::Waiting,
             Self::Finished,
             Self::Stopped,
@@ -113,7 +119,10 @@ impl State {
 
     /// The copy is meant to be running in this state.
     fn is_active(self) -> bool {
-        matches!(self, Self::Starting | Self::Downloading | Self::Waiting)
+        matches!(
+            self,
+            Self::Starting | Self::Downloading | Self::Sending | Self::Waiting
+        )
     }
 }
 
@@ -151,6 +160,8 @@ pub enum ErrorWord {
     NoKeyringSession,
     DiskFull,
     LockBusy,
+    /// Mail kept failing to leave for a day; it stays queued.
+    SendGaveUp,
     Other,
 }
 
@@ -162,6 +173,7 @@ impl ErrorWord {
             Self::NoKeyringSession => "no-keyring-session",
             Self::DiskFull => "disk-full",
             Self::LockBusy => "lock-busy",
+            Self::SendGaveUp => "send-gave-up",
             Self::Other => "other",
         }
     }
@@ -173,6 +185,7 @@ impl ErrorWord {
             Self::NoKeyringSession,
             Self::DiskFull,
             Self::LockBusy,
+            Self::SendGaveUp,
             Self::Other,
         ]
         .into_iter()
@@ -199,6 +212,10 @@ impl ErrorWord {
                  continues where it left off."
             }
             Self::LockBusy => "Another tmail run was using the mailbox.",
+            Self::SendGaveUp => {
+                "Mail could not be sent for a whole day, so the background copy gave up. The \
+                 messages stay queued; open `tmail` to see them (press O)."
+            }
             Self::Other => {
                 "It stopped because of an error. Details are in the log file. Run `tmail \
                  background start` to try again."
@@ -224,12 +241,16 @@ pub struct StatusFile {
     pub error: Option<ErrorWord>,
     /// Unix seconds when it was written.
     pub at: i64,
+    /// Messages queued, sending or being checked.
+    pub unsent: u32,
+    /// Messages that wait for the person's answer (held or possibly sent).
+    pub held: u32,
 }
 
 impl StatusFile {
     pub fn render(&self) -> String {
         format!(
-            "state {}\npid {}\nsaved {}\ntotal {}\nretry {}\nwhy {}\nerror {}\nat {}\n",
+            "state {}\npid {}\nsaved {}\ntotal {}\nretry {}\nwhy {}\nerror {}\nat {}\nunsent {}\nheld {}\n",
             self.state.word(),
             self.pid,
             self.saved,
@@ -237,7 +258,9 @@ impl StatusFile {
             self.retry_at.unwrap_or(0),
             self.why.map_or("none", WaitWhy::word),
             self.error.map_or("none", ErrorWord::word),
-            self.at
+            self.at,
+            self.unsent,
+            self.held
         )
     }
 
@@ -245,6 +268,7 @@ impl StatusFile {
     pub fn parse(text: &str) -> Option<Self> {
         let (mut state, mut pid, mut saved, mut total) = (None, None, None, None);
         let (mut retry, mut why, mut error, mut at) = (0i64, None, None, 0i64);
+        let (mut unsent, mut held) = (0u32, 0u32);
         for line in text.lines() {
             let Some((key, value)) = line.split_once(' ') else {
                 continue;
@@ -258,6 +282,8 @@ impl StatusFile {
                 "why" => why = WaitWhy::from_word(value),
                 "error" => error = ErrorWord::from_word(value),
                 "at" => at = value.parse().ok()?,
+                "unsent" => unsent = value.parse().unwrap_or(0),
+                "held" => held = value.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -270,6 +296,8 @@ impl StatusFile {
             why,
             error,
             at,
+            unsent,
+            held,
         })
     }
 }
@@ -408,8 +436,16 @@ pub fn status_text(file: Option<&StatusFile>, lock: &Probe, now: i64) -> String 
                 n(file.saved),
                 n(file.total.max(file.saved))
             );
-            match (file.state, file.retry_at) {
+            let mut mail = String::new();
+            if file.unsent > 0 && file.state != State::Sending {
+                mail.push_str(&format!(" Sending: {} unsent.", n(file.unsent)));
+            }
+            if file.held > 0 {
+                mail.push_str(&format!(" {} waiting for your OK.", n(file.held)));
+            }
+            let text = match (file.state, file.retry_at) {
                 (State::Starting, _) => format!("Starting (process {}).", holder.pid),
+                (State::Sending, _) => format!("Sending: {} unsent.", n(file.unsent)),
                 (State::Waiting, Some(until)) if until > now => {
                     let why = match file.why {
                         Some(WaitWhy::Offline) => "no connection to Gmail",
@@ -423,7 +459,8 @@ pub fn status_text(file: Option<&StatusFile>, lock: &Probe, now: i64) -> String 
                     )
                 }
                 _ => format!("Downloading: {counts}. Daily limit not reached."),
-            }
+            };
+            format!("{text}{mail}")
         }
         Probe::Busy(other) => format!(
             "The background download is not running. {} is using the mailbox.",
@@ -442,6 +479,10 @@ pub fn status_text(file: Option<&StatusFile>, lock: &Probe, now: i64) -> String 
                     state if state.is_active() => format!(
                         "It stopped unexpectedly after {counts}. Details are in the log file. \
                          Run `tmail background start` to continue."
+                    ),
+                    State::Finished if file.held > 0 => format!(
+                        "Finished. {} waiting for your OK: open `tmail` and press O.",
+                        n(file.held)
                     ),
                     State::Finished => format!(
                         "Finished. The first download is complete: {} emails are saved.",
@@ -939,6 +980,95 @@ fn check_and_spawn(
 }
 
 // ---------------------------------------------------------------------------
+// Outgoing mail and the upgrade (step 19)
+// ---------------------------------------------------------------------------
+
+/// Before the database is upgraded to a layout that a running hidden copy of
+/// an older build does not know, that copy is stopped (it would otherwise fail
+/// at its next open). `Some(line)` when one was stopped. Nothing is written
+/// to the database here.
+pub fn stop_old_copy_before_upgrade(dir: &Path, key: &DbKey) -> Option<String> {
+    let db = dir.join("mail.db");
+    if !db.exists() {
+        return None;
+    }
+    if !matches!(Store::open_reader(&db, key), Err(StoreError::NeedsUpgrade)) {
+        return None;
+    }
+    match probe(dir) {
+        Ok(Probe::Busy(Some(holder))) if holder.who == Who::Background => {
+            match stop(dir, default_stop_wait()) {
+                Ok(_) => {
+                    Some("Stopped the background copy so the database can be upgraded.".into())
+                }
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Before the passphrase lock is changed (the database is copied under a new
+/// key), a running hidden copy is stopped: it holds the writer lock and has
+/// the old key. Mail waiting in the outbox goes with the database and is sent
+/// by the window that opens next. `true` when one was stopped.
+pub fn stop_before_lock_change(dir: &Path) -> bool {
+    match probe(dir) {
+        Ok(Probe::Busy(Some(holder))) if holder.who == Who::Background => {
+            stop(dir, default_stop_wait()).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// How many messages are queued, sending or being checked, read without
+/// writing anything. `None`: the database could not be read.
+pub fn unsent_count(dir: &Path, key: &DbKey) -> Option<u32> {
+    let store = Store::open_reader(&dir.join("mail.db"), key).ok()?;
+    let address = store.first_account_email().ok().flatten()?;
+    let account = store.ensure_account_read_only(&address).ok().flatten()?;
+    store.outbox_counts(account).ok().map(|c| c.unsent)
+}
+
+/// What happened to mail still waiting when the window was closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outgoing {
+    Nothing,
+    /// A background copy was started and will send it, then stop.
+    Started(u32),
+    /// It could not be started; it goes out next time tmail opens.
+    NextTime(u32),
+}
+
+/// Called after the window has ended and let go of the writer lock: if mail is
+/// still waiting, starts the hidden copy (keyring mode only: with a
+/// passphrase there is no way to hand it over without asking again).
+pub fn after_quit(dir: &Path, key: &DbKey) -> Outgoing {
+    let Some(waiting) = unsent_count(dir, key).filter(|n| *n > 0) else {
+        return Outgoing::Nothing;
+    };
+    let Ok(settings) = Settings::from_environment(dir) else {
+        return Outgoing::NextTime(waiting);
+    };
+    let mut ask = || -> Result<Option<String>, String> { Err("no terminal".into()) };
+    // The window's sync thread may take a moment to let the lock go.
+    for _ in 0..10 {
+        let mut input = StartInput {
+            has_terminal: false,
+            read_passphrase: &mut ask,
+        };
+        match start(&settings, &mut input) {
+            Ok(_) => return Outgoing::Started(waiting),
+            Err(_) if matches!(probe(dir), Ok(Probe::Busy(Some(h))) if h.who == Who::Sync) => {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Err(_) => break,
+        }
+    }
+    Outgoing::NextTime(waiting)
+}
+
+// ---------------------------------------------------------------------------
 // stop
 // ---------------------------------------------------------------------------
 
@@ -1048,6 +1178,8 @@ struct Reporter<'a> {
     pid: u32,
     saved: Cell<u32>,
     total: Cell<u32>,
+    unsent: Cell<u32>,
+    held: Cell<u32>,
 }
 
 impl Reporter<'_> {
@@ -1069,6 +1201,8 @@ impl Reporter<'_> {
                 why,
                 error,
                 at: unix_now(),
+                unsent: self.unsent.get(),
+                held: self.held.get(),
             },
         );
     }
@@ -1087,6 +1221,17 @@ impl Reporter<'_> {
             WaitReason::Throttled => WaitWhy::Throttled,
         };
         self.write(State::Waiting, Some(why), Some(wait.until), None);
+    }
+
+    /// What is waiting to be sent. Written alone only when the download is
+    /// done; otherwise the numbers go out with the next download word.
+    fn sending(&self, unsent: u32, held: u32, alone: bool) {
+        let changed = self.unsent.get() != unsent || self.held.get() != held;
+        self.unsent.set(unsent);
+        self.held.set(held);
+        if alone && changed {
+            self.write(State::Sending, None, None, None);
+        }
     }
 
     fn offline(&self, seconds: u64) {
@@ -1361,10 +1506,13 @@ pub fn run(dir: &Path, keyring: &Keyring, stdin: impl Read + Send + 'static) -> 
         pid,
         saved: Cell::new(0),
         total: Cell::new(0),
+        unsent: Cell::new(0),
+        held: Cell::new(0),
     };
     report.write(State::Starting, None, None, None);
     log::info!("background: started, process {pid}");
-    let end = run_locked(dir, keyring, stdin, &report);
+    let mut lock = Some(lock);
+    let end = run_locked(dir, keyring, stdin, &report, &mut lock);
     // The last word goes in before the lock is let go, so whoever sees the
     // lock free also sees how it ended.
     report.end(end);
@@ -1379,6 +1527,7 @@ fn run_locked(
     keyring: &Keyring,
     stdin: impl Read + Send + 'static,
     report: &Reporter<'_>,
+    lock: &mut Option<WriterLock>,
 ) -> End {
     let limits = match Limits::from_environment() {
         Ok(limits) => limits,
@@ -1450,6 +1599,11 @@ fn run_locked(
     if let Ok(saved) = store.account_message_count(account_id) {
         report.saved.set(saved);
     }
+    let download_done = store
+        .sync_progress(account_id)
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.complete);
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1461,11 +1615,173 @@ fn run_locked(
         .ok()
         .filter(|a| a.starts_with("127.0.0.1:"))
     {
+        let login = (address.clone(), password.clone());
         let connect = test_connector(to, address, password, fallback);
-        return runtime.block_on(drive(dir, &store, account_id, limits, report, connect));
+        return runtime.block_on(work(
+            dir,
+            &store,
+            &key,
+            account_id,
+            limits,
+            report,
+            connect,
+            login,
+            download_done,
+            lock,
+        ));
     }
+    let login = (address.clone(), password.clone());
     let connect = gmail_connector(address, password, fallback);
-    runtime.block_on(drive(dir, &store, account_id, limits, report, connect))
+    runtime.block_on(work(
+        dir,
+        &store,
+        &key,
+        account_id,
+        limits,
+        report,
+        connect,
+        login,
+        download_done,
+        lock,
+    ))
+}
+
+/// After the writer lock is let go once the outbox is empty, mail may have
+/// been queued by a window that saw the lock still held. So: count; if
+/// anything is unsent, carry on. If not, say how the copy ended, let go of the
+/// lock, and count again. A row that appeared in between is sent by taking
+/// the lock back; if a window already took it, that window sends. `true`: the
+/// copy may end. `finish` writes the last status word; `between` is called
+/// after the lock is let go (tests queue a row there).
+fn may_exit(
+    dir: &Path,
+    store: &Store,
+    account_id: i64,
+    lock: &mut Option<WriterLock>,
+    finish: &dyn Fn(),
+    between: &dyn Fn(),
+) -> bool {
+    let busy = || {
+        store
+            .outbox_counts(account_id)
+            .map_or(true, |counts| counts.unsent > 0)
+    };
+    if busy() {
+        return false;
+    }
+    finish();
+    drop(lock.take());
+    between();
+    if !busy() {
+        return true;
+    }
+    match WriterLock::acquire(dir, Who::Background) {
+        Ok(again) => {
+            *lock = Some(again);
+            false
+        }
+        // A window took it, and sends.
+        Err(_) => true,
+    }
+}
+
+/// The first download (unless it is done) and the sending of the person's
+/// mail, side by side. The copy ends when the download has finished and
+/// nothing is left to send, when it is stopped, or after a day of mail that
+/// keeps failing (which stays queued).
+#[allow(clippy::too_many_arguments)]
+async fn work<S: Secure>(
+    dir: &Path,
+    store: &Store,
+    key: &DbKey,
+    account_id: i64,
+    limits: Limits,
+    report: &Reporter<'_>,
+    connect: impl Fn(ByteCounter) -> Connecting<S> + Clone + 'static,
+    login: (String, AppPassword),
+    download_done: bool,
+    lock: &mut Option<WriterLock>,
+) -> End {
+    let pid = report.pid;
+    let sender_store = match Store::open(&dir.join("mail.db"), key) {
+        Ok(store) => store,
+        Err(_) => return End::Error(ErrorWord::Other),
+    };
+    let control = Control::new();
+    control.set_writer();
+    let again = connect.clone();
+    let (address, password) = login;
+    let mut worker = OutboxWorker::new(
+        sender_store,
+        account_id,
+        Arc::new(SystemClock),
+        control,
+        OutboxSettings::default(),
+        move || again(ByteCounter::new()),
+        move |envelope, raw| {
+            let (address, password) = (address.clone(), password.clone());
+            async move {
+                crate::smtp::send_to_gmail(
+                    &address,
+                    &password,
+                    &envelope,
+                    &raw,
+                    crate::smtp::Timeouts::default(),
+                )
+                .await
+            }
+        },
+    );
+    let sending = async {
+        loop {
+            if stop_requested(dir, pid) {
+                return End::Stopped;
+            }
+            worker.tick().await;
+            let counts = store.outbox_counts(account_id).unwrap_or_default();
+            report.sending(
+                counts.unsent,
+                counts.held + counts.maybe_sent,
+                download_done,
+            );
+            if worker.should_give_up() {
+                log::warn!("background: mail kept failing for a day, giving up");
+                return End::Error(ErrorWord::SendGaveUp);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let finishing = async {
+        let end = if download_done {
+            End::Finished
+        } else {
+            drive(dir, store, account_id, limits, report, connect).await
+        };
+        if end != End::Finished {
+            return end;
+        }
+        loop {
+            if stop_requested(dir, pid) {
+                return End::Stopped;
+            }
+            let done = may_exit(
+                dir,
+                store,
+                account_id,
+                lock,
+                &|| report.end(End::Finished),
+                &|| {},
+            );
+            if done {
+                return End::Finished;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    tokio::select! {
+        end = finishing => end,
+        end = sending => end,
+    }
 }
 
 #[cfg(test)]
@@ -1501,6 +1817,8 @@ mod tests {
             why: None,
             error: None,
             at: 1_000,
+            unsent: 0,
+            held: 0,
         }
     }
 
@@ -1798,5 +2116,196 @@ mod tests {
         let mut sent = Vec::new();
         send_passphrase(&mut sent, "abc").unwrap();
         assert_eq!(sent, b"abc\n");
+    }
+
+    fn exit_env(name: &str) -> (PathBuf, Store, i64) {
+        let dir = temp(name);
+        let store = Store::open(
+            &dir.join("mail.db"),
+            &secrets::key_from_passphrase("k").unwrap(),
+        )
+        .unwrap();
+        let account = store.add_account("me@gmail.com").unwrap();
+        (dir, store, account)
+    }
+
+    fn queue_one(store: &Store, account: i64) {
+        use crate::store::outbox::{Draft, UNDO_SECS};
+        let id = store
+            .outbox_create(
+                account,
+                &Draft {
+                    to_list: "a@example.test".into(),
+                    ..Draft::blank()
+                },
+                1000,
+            )
+            .unwrap();
+        store
+            .outbox_queue(id, "<a@x>", "D", b"RAW", 1000, UNDO_SECS)
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn background_exit_an_empty_outbox_ends_the_copy_after_the_last_word_and_the_lock_is_let_go() {
+        let (dir, store, account) = exit_env("exit-empty");
+        let mut lock = Some(WriterLock::acquire(&dir, Who::Background).unwrap());
+        let said = Cell::new(0);
+        let done = may_exit(
+            &dir,
+            &store,
+            account,
+            &mut lock,
+            &|| said.set(said.get() + 1),
+            &|| {},
+        );
+        assert!(done);
+        assert!(lock.is_none(), "the lock was let go");
+        assert_eq!(said.get(), 1, "the last word was written first");
+        assert!(matches!(probe(&dir), Ok(Probe::Free)));
+    }
+
+    #[test]
+    fn background_exit_unsent_mail_keeps_the_copy_and_the_lock() {
+        let (dir, store, account) = exit_env("exit-busy");
+        queue_one(&store, account);
+        let mut lock = Some(WriterLock::acquire(&dir, Who::Background).unwrap());
+        let said = Cell::new(0);
+        assert!(!may_exit(
+            &dir,
+            &store,
+            account,
+            &mut lock,
+            &|| said.set(1),
+            &|| {}
+        ));
+        assert!(lock.is_some());
+        assert_eq!(said.get(), 0);
+    }
+
+    #[test]
+    fn background_exit_a_message_queued_after_the_lock_was_let_go_is_not_stranded() {
+        let (dir, store, account) = exit_env("exit-race");
+        let mut lock = Some(WriterLock::acquire(&dir, Who::Background).unwrap());
+        // A window queues a message after the copy's first count and after
+        // its lock release, and has not yet started its own sender.
+        let done = may_exit(&dir, &store, account, &mut lock, &|| {}, &|| {
+            queue_one(&store, account)
+        });
+        assert!(!done, "the copy takes the lock back and sends it");
+        assert!(lock.is_some());
+        assert!(matches!(
+            probe(&dir),
+            Ok(Probe::Busy(Some(Holder {
+                who: Who::Background,
+                ..
+            })))
+        ));
+    }
+
+    #[test]
+    fn background_exit_a_window_that_took_the_lock_does_the_sending() {
+        let (dir, store, account) = exit_env("exit-window");
+        let mut lock = Some(WriterLock::acquire(&dir, Who::Background).unwrap());
+        let window = Cell::new(None);
+        let done = may_exit(&dir, &store, account, &mut lock, &|| {}, &|| {
+            queue_one(&store, account);
+            window.set(Some(WriterLock::acquire(&dir, Who::Sync).unwrap()));
+        });
+        assert!(done, "the window holds the lock and sends");
+        assert!(lock.is_none());
+        assert!(window.take().is_some());
+    }
+
+    #[test]
+    fn background_status_shows_unsent_and_waiting_counts_and_old_files_still_parse() {
+        let sending = StatusFile {
+            unsent: 2,
+            held: 1,
+            ..file(State::Sending)
+        };
+        assert_eq!(StatusFile::parse(&sending.render()), Some(sending.clone()));
+        let text = status_text(Some(&sending), &holder(Who::Background), 1_100);
+        assert_eq!(text, "Sending: 2 unsent. 1 waiting for your OK.");
+        let downloading = StatusFile {
+            unsent: 3,
+            ..file(State::Downloading)
+        };
+        let text = status_text(Some(&downloading), &holder(Who::Background), 1_100);
+        assert!(text.contains("Sending: 3 unsent."), "{text}");
+        // A status file from before step 19 has no such lines.
+        let old =
+            "state downloading\npid 4821\nsaved 1\ntotal 2\nretry 0\nwhy none\nerror none\nat 5\n";
+        let parsed = StatusFile::parse(old).unwrap();
+        assert_eq!((parsed.unsent, parsed.held), (0, 0));
+    }
+
+    #[test]
+    fn background_upgrade_a_running_old_copy_is_stopped_before_the_database_is_upgraded() {
+        let dir = temp("upgrade-stop");
+        let key = secrets::key_from_passphrase("k").unwrap();
+        drop(Store::open(&dir.join("mail.db"), &key).unwrap());
+        // Nothing to do while the database is current.
+        assert_eq!(stop_old_copy_before_upgrade(&dir, &key), None);
+        // Make the database look like version 12, with an old copy running.
+        {
+            let conn = rusqlite::Connection::open(dir.join("mail.db")).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = {};", key.pragma_literal()))
+                .unwrap();
+            conn.pragma_update(None, "user_version", 12).unwrap();
+        }
+        let lock = WriterLock::acquire(&dir, Who::Background).unwrap();
+        let watcher_dir = dir.clone();
+        let watcher = std::thread::spawn(move || {
+            // The "old copy": it ends when a stop request names its process.
+            let pid = std::process::id();
+            for _ in 0..400 {
+                if stop_requested(&watcher_dir, pid) {
+                    drop(lock);
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        });
+        let said = stop_old_copy_before_upgrade(&dir, &key);
+        assert_eq!(
+            said.as_deref(),
+            Some("Stopped the background copy so the database can be upgraded.")
+        );
+        assert!(watcher.join().unwrap());
+        // `status` and `stop` work from the files and never open the database.
+        assert!(!status(&dir).is_empty());
+    }
+
+    #[test]
+    fn background_upgrade_nothing_is_stopped_when_no_copy_runs_or_the_database_is_current() {
+        let dir = temp("upgrade-none");
+        let key = secrets::key_from_passphrase("k").unwrap();
+        assert_eq!(
+            stop_old_copy_before_upgrade(&dir, &key),
+            None,
+            "no database yet"
+        );
+        drop(Store::open(&dir.join("mail.db"), &key).unwrap());
+        let _lock = WriterLock::acquire(&dir, Who::Background).unwrap();
+        assert_eq!(
+            stop_old_copy_before_upgrade(&dir, &key),
+            None,
+            "already version 13"
+        );
+    }
+
+    #[test]
+    fn background_after_quit_with_nothing_waiting_does_nothing() {
+        let (dir, store, account) = exit_env("after-quit");
+        let key = secrets::key_from_passphrase("k").unwrap();
+        drop(store);
+        assert_eq!(unsent_count(&dir, &key), Some(0));
+        assert_eq!(after_quit(&dir, &key), Outgoing::Nothing);
+        let store = Store::open(&dir.join("mail.db"), &key).unwrap();
+        queue_one(&store, account);
+        assert_eq!(unsent_count(&dir, &key), Some(1));
     }
 }

@@ -147,6 +147,24 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer, now: i64, zone: Zone) {
         return;
     }
     let list_height = area.height - 1;
+    if let Some(compose) = app.compose() {
+        compose.render(Rect::new(area.x, area.y, area.width, list_height), buf);
+        draw_status(
+            app,
+            Rect::new(area.x, area.y + list_height, area.width, 1),
+            buf,
+        );
+        return;
+    }
+    if let Some(screen) = app.outbox_screen() {
+        screen.render(Rect::new(area.x, area.y, area.width, list_height), buf, now);
+        draw_status(
+            app,
+            Rect::new(area.x, area.y + list_height, area.width, 1),
+            buf,
+        );
+        return;
+    }
     let beside = app.sidebar_width().min(area.width);
     let body = Rect::new(area.x, area.y, area.width, list_height);
     if beside == 0 && app.sidebar_focused() {
@@ -220,7 +238,20 @@ fn draw_status(app: &App, line: Rect, buf: &mut Buffer) {
     buf.set_style(line, style);
     let text = match &app.hint {
         Some(hint) => hint.clone(),
-        None => status_text(&app.status, app.error.as_deref()),
+        None => {
+            let mut text = status_text(&app.status, app.error.as_deref());
+            let counts = app.unsent();
+            if counts.unsent > 0 {
+                text.push_str(&format!("  |  {} unsent (O)", counts.unsent));
+            }
+            if counts.held + counts.maybe_sent + counts.failed > 0 {
+                text.push_str(&format!(
+                    "  |  {} need your answer (O)",
+                    counts.held + counts.maybe_sent + counts.failed
+                ));
+            }
+            text
+        }
     };
     let w = usize::from(line.width).saturating_sub(2);
     buf.set_stringn(line.x + 1, line.y, cut(&display_clean(&text), w), w, style);
@@ -339,17 +370,17 @@ const HELP: [&str; 17] = [
     "  e # ! s l  archive trash spam star label",
     "  I, U (Shift)  read, unread",
     "  z, m          undo, restore (Trash)",
+    "  C R A F O  write, reply, reply all, forward, outbox",
     "  Tab, S-Tab    next, previous tab",
     "  h, l          to the sidebar and back",
     "  Esc, S        back to the Inbox, Settings (S: Shift)",
     "  r, ?, q       connect now, help, quit",
     "Mouse: the wheel scrolls, a click selects.",
     "Hold Shift to select text with the mouse.",
-    "",
     "Press any key to close.",
 ];
 
-const READER_HELP: [&str; 21] = [
+const READER_HELP: [&str; 22] = [
     "Keys, reading",
     "  u, Esc        back to the list",
     "  j, k          older, newer conversation",
@@ -358,6 +389,7 @@ const READER_HELP: [&str; 21] = [
     "  ;, :          open all, close all",
     "  e # ! s l  archive trash spam star label",
     "  I, U, z, m  read, unread, undo, restore",
+    "  R A F C O  reply, reply all, forward, write, outbox",
     "  Up, Down      scroll",
     "  Space, PgUp   next, previous screen",
     "  g, G          top, bottom",

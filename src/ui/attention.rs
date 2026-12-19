@@ -84,6 +84,9 @@ pub fn assess(file: Option<&StatusFile>, lock: &Probe) -> Option<Kind> {
     let file = file?;
     match file.state {
         State::Finished | State::Stopped => None,
+        // The hidden copy was sending mail (step 19). The window sends what is
+        // left itself and the Outbox screen shows it: not a download problem.
+        State::Sending => None,
         State::Starting | State::Downloading | State::Waiting => Some(Kind::NotRunning),
         State::Error => match file.error.unwrap_or(ErrorWord::Other) {
             ErrorWord::LoginRefused => Some(Kind::LoginRefused),
@@ -91,6 +94,8 @@ pub fn assess(file: Option<&StatusFile>, lock: &Probe) -> Option<Kind> {
             ErrorWord::NoPassphrase => Some(Kind::NeedsPassphrase),
             // Another run held the lock: it is not an error of the download.
             ErrorWord::LockBusy => None,
+            // The copy gave up on a message: the Outbox screen says so.
+            ErrorWord::SendGaveUp => None,
             ErrorWord::NoKeyringSession | ErrorWord::Other => Some(Kind::Stopped),
         },
     }
@@ -158,6 +163,8 @@ mod tests {
             why: None,
             error,
             at: 1,
+            held: 0,
+            unsent: 0,
         }
     }
 

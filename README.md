@@ -2,7 +2,7 @@
 
 A full-screen Gmail app for the terminal, written in Rust. For checking mail while coding without opening a browser. You start it by typing `tmail`.
 
-> **Early test version (0.1.0).** You can read mail, but you cannot send or reply yet, and it has not been fully tested on real Gmail. The first start is a guided setup screen (see "First start" below). Use a throwaway Gmail account while it is this young.
+> **Early test version (0.1.0).** You can read, write, reply and forward mail, but sending has not been tested on real Gmail yet (the checks are listed in `docs/manual-checks.md`). The first start is a guided setup screen (see "First start" below). Use a throwaway Gmail account while it is this young.
 
 ## What works today
 
@@ -17,10 +17,10 @@ A full-screen Gmail app for the terminal, written in Rust. For checking mail whi
 - Reads whole conversations, and shows a link's real address before opening it
 - Opens attachments in your usual app (only safe file types)
 - Reports spam, and has a Trash view where you can restore mail
+- Writes new mail, replies, replies to all and forwards (with files), keeps drafts safe, and sends through Gmail with a 10 second undo
 
 ## Not built yet
 
-- Sending and replying
 - Instant offline search
 - A focus view for coding, with your own rules
 - Keeping mail up to date after the first download while the app is closed (the background download ends when the first download is complete)
@@ -133,6 +133,20 @@ tmail keeps the key to your database (and your app password) in your system's ke
 - **Mac:** the Keychain. Because the program is not signed, macOS may ask for permission again after you install a new version. Choose to allow it.
 - **Windows:** Credential Manager. No prompt.
 - **Linux:** the Secret Service (GNOME Keyring or KWallet). If there is none running, for example on a bare server, tmail says so and asks for a **passphrase** each time it starts. If you forget that passphrase, the saved mail cannot be opened again (it can be downloaded again).
+
+## Writing mail
+
+Keys on the list or in a conversation: `C` writes a new message, `R` replies, `A` replies to everyone, `F` forwards (the original's files go along). `O` opens **Drafts and Outbox**.
+
+In the writing screen: `Tab` moves between the fields, `Ctrl-S` sends, `Esc` saves and closes, `Ctrl-O` attaches a file (a small folder browser; `.` shows hidden files), `Ctrl-U` removes the last file, `Ctrl-D` deletes the draft.
+
+- **A draft is never lost.** Every key you type is saved in the encrypted database before the next one is read. Closing the terminal, `Ctrl-C` or a power cut loses at most the key you were pressing. A deleted draft is kept for 14 days under `O`.
+- **Undo.** After you send, tmail waits 10 seconds. Press `u` (or `O`, then `u`) to take it back as a draft.
+- **Offline.** Sending without internet just waits. If you quit with mail waiting, a hidden copy of tmail sends it when you are online and then stops (not with a passphrase: then it goes out next time you open tmail).
+- **Old mail is not sent by surprise.** A message that has waited more than an hour is **held**: nothing goes out until you press `s` for "send now", `x` to delete it or `e` to edit it.
+- **If tmail cannot tell whether a message went out** (the connection dropped while it was being sent), it asks Gmail by the message's own number. If Gmail does not show it, tmail says "Possibly sent": check Gmail's Sent folder, then choose "mark as sent", "send again" (this may make a duplicate) or "edit". It never sends it again by itself.
+- **Bcc** addresses are only used to deliver the message; they are never written into the message itself.
+- Drafts stay on your computer. They are not saved to Gmail's Drafts folder and do not show on your phone.
 
 ## Download with the window closed
 

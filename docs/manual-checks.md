@@ -2,6 +2,81 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## Step 19: send and reply (real Gmail, real machines)
+
+Step 19 sends real mail and upgrades the real database to version 13. None of these steps is run automatically and nothing in the tests touches real Gmail. Use the throwaway account and a second address of yours. Write down counts and times only, never mail text, addresses of other people, a password or a passphrase. Risky ones first; each says which part of the build it checks.
+
+### M19-0 (risky: opens your real database and upgrades it to version 13) Back up first
+
+- [ ] Before the first start of the step 19 build, **back up your data folder**: close every tmail window, run `tmail background stop`, then copy the whole folder (it holds `mail.db`, the lock and status files) somewhere safe. Do this once, before anything else here.
+- [ ] Start the new build. If a background copy of the old build was running, the new build stops it and says "Stopped the background copy so the database can be upgraded". Check old mail, labels, the queue of changes and the Trash list are all still there.
+- [ ] Start the **old** build once against the upgraded database: it must refuse with a message that says the database is version 13 and changes nothing (copy the folder before and after: same size, same modified time of `mail.db`).
+- [ ] `tmail background status` still works on the upgraded folder. *Affects: migration 13.*
+
+### M19-4a (risky: a real Gmail search, read only; run before any real send) Does the Message-ID search work?
+
+- [ ] On a mail that is already in the mailbox, take its `Message-ID` from the saved copy and run the search the sender uses: `UID SEARCH X-GM-RAW "rfc822msgid:<that id without the angle brackets>"` on All Mail (found by `\All`). Write down **only the count** (it should be 1) and the shape of the reply (one `* SEARCH` line, then OK). Also try it with the angle brackets, and write down which forms work.
+- [ ] Second half, right after the first real send in M19-1: Gmail kept the exact `Message-ID` that tmail made (count 1 for that id).
+- [ ] If either fails, change the unsure check before trusting it. Until then a wrong answer cannot cause a duplicate: "not found" only leads to "Possibly sent", never to a resend. This also checks the shape that `tests/fake_imap` returns for that search. *Affects: the whole unsure check in `src/sync/outbox.rs`.*
+
+### M19-1 (risky: sends real mail) First send
+
+- [ ] Write a new message with `C` to your own second address, with a Urdu subject and body. It says "Sending in 10 s. Press u to undo." and arrives once. One copy in Sent, no extra copy in All Mail made by tmail. `From` is the account.
+- [ ] Compare the real SMTP replies with what `tests/fake_smtp` says (the shapes: the greeting, `235` after login, `250` after the end marker). Write the shapes into `gmail-notes.md`, never text with addresses.
+- [ ] Wrong app password (throwaway account): the message goes to "Needs your attention: Gmail refused the login" and is not retried.
+
+### M19-2 (risky: sends real mail) Reply, reply all, forward
+
+- [ ] `R` on a message from another address: the reply lands in the same conversation in Gmail on the web, `In-Reply-To` and `References` are right, the quoted text is there. `A`: you are not in Cc.
+- [ ] A message that has a different `Reply-To`: the compose screen shows the line "(To is the sender's Reply-To address, not their From address)" and send asks once more.
+- [ ] `F` on a mail whose attachment was never opened: the file is fetched once (look at Gmail's download count before and after), then sent, and the receiver gets the file. *Affects: reply and forward text, pending attachments.*
+
+### M19-3 (risky: the duplicate-send window) Kill during sending
+
+- [ ] Press send, then at once pull the power or kill the process during sending, 5 times. After the restart each message either arrives once and is marked sent, or shows "Possibly sent" and nothing is resent until you choose. Write down how often each happened and whether a duplicate came from your own "send again". Include a kill during the body (use a large attachment) and a kill just after it. *Affects: the phase rule, the unsure check.*
+
+### M19-4 (risky) Bcc
+
+- [ ] Send to yourself with a second address in Bcc. The Bcc address receives it. On the To address the received headers show no Bcc line and no Bcc address anywhere. Counts and header presence only.
+- [ ] A message with only Bcc arrives with `To: undisclosed-recipients:;`.
+
+### M19-5 (risky) A message that waited more than an hour
+
+- [ ] Wi-Fi off, send, leave it for over an hour (or run a build with a shorter test constant), Wi-Fi on, open tmail: the message is "Held, it waited over an hour" and nothing went out. `s` sends it, `x` deletes it, `e` makes it a draft.
+
+### M19-6 Quit with mail waiting (the hidden copy sends)
+
+- [ ] Wi-Fi off, write a reply, send, quit tmail. The quit line says a background copy will send it. `tmail background status` shows "N unsent". Wi-Fi on **within the hour**: the mail goes out without opening tmail, and the hidden copy then ends (the process is gone).
+- [ ] A held or "possibly sent" message does not keep the copy alive: `status` says "N waiting for your OK" and the copy ends.
+- [ ] `tmail background stop` while a message waits: the message stays queued and goes out the next time tmail runs (if it is still under an hour old).
+- [ ] The same with the window left open while Wi-Fi comes back: the window sends it.
+
+### M19-7 Draft safety
+
+- [ ] Type half a reply, then press Ctrl-C; type another and close the terminal window; type another and `kill` the process. On each restart the draft is in the Outbox screen (`O`) with its text.
+
+### M19-8 Undo
+
+- [ ] `u` within 10 seconds takes the message back as a draft; after 10 seconds it says "Already sending, too late to undo".
+
+### M19-9 Attach and the folder browser (each system)
+
+- [ ] Linux, Mac and Windows: Ctrl-O opens the folder browser in your home folder; arrows, Enter, Backspace work; `.` shows hidden files; on Windows the drive letters are listed above the top folder.
+- [ ] A file over 18 MB in total is refused with a plain message before it is read. A file whose name has odd characters is shown safely and arrives with a safe name.
+
+### M19-10 (risky: Gmail's sending limit, not tested for real)
+
+- [ ] Nothing to run. If Gmail ever answers with its sending limit, the message waits and the word "limit" shows; note it in `gmail-notes.md` if it happens.
+
+### M19-11 Passphrase mode
+
+- [ ] With the step 18 passphrase lock: send, quit, and see "Will send next time you open tmail". Reopen with the passphrase and it goes out.
+- [ ] With the lock off and mail waiting in the outbox, turn the passphrase lock on (Settings, `l`). The window restarts, the outbox is still there, and the mail goes out. Nothing sends from a hidden copy while the lock changes.
+
+### M19-12 Small windows
+
+- [ ] A narrow window (under 60 columns) and a resize while writing: nothing is lost and nothing panics.
+
 ## Step 18: onboarding, passphrase lock, settings (real machines)
 
 Use the throwaway account and a copy of its data folder. Never write mail text, an address, a password, a passphrase or a key anywhere: counts and wording only. Risky ones first. A "clean user" means an empty data folder (set `TERMINAL_GMAIL_DATA_DIR` to a new folder, and for the keyring a new user or `tmail`'s test keyring variable on a debug build).

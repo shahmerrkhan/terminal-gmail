@@ -16,13 +16,16 @@ use crossterm::event::{
 };
 
 use super::actions::{self, Command};
+use super::compose::{Compose, Outcome as ComposeOutcome};
 use super::labels::{Hit, Picker};
+use super::outbox::{OutboxScreen, Outcome as OutboxOutcome};
 use super::reader::{FileChoice, Reader, Target, trash_url, web_url};
 use super::trash::{self, TrashHandle};
 use super::{sidebar, tabs};
 use crate::store::attachments::StoredAttachment;
 use crate::store::conversation::{Body, MessageHead};
 use crate::store::labels::{Category, Label};
+use crate::store::outbox::{Counts, Draft, Kind as MailKind};
 use crate::store::queue::{Change, Failed, Undone};
 use crate::store::threads::{ThreadRow, View};
 use crate::store::{Store, StoreError};
@@ -115,6 +118,10 @@ pub trait RowSource {
     /// The Trash list is the one on screen: its mail is in memory only.
     fn is_trash(&self) -> bool {
         false
+    }
+    /// The database and account that drafts and outgoing mail are kept in.
+    fn outbox_store(&self) -> Option<(&Store, i64)> {
+        None
     }
 }
 
@@ -210,6 +217,9 @@ impl RowSource for StoreSource<'_> {
     fn waiting_restores(&self) -> Result<Vec<(u64, bool)>, StoreError> {
         self.store.waiting_restores(self.account_id)
     }
+    fn outbox_store(&self) -> Option<(&Store, i64)> {
+        Some((self.store, self.account_id))
+    }
 }
 
 /// What the person did.
@@ -237,6 +247,13 @@ pub enum Action {
     },
     /// Open a saved attachment (the person picked it).
     OpenFile {
+        message: u64,
+        section: String,
+    },
+    /// Mail was queued or changed in the outbox: the sender should look now.
+    OutboxWake,
+    /// Download one attachment of a message that is being forwarded.
+    FetchForForward {
         message: u64,
         section: String,
     },
@@ -302,6 +319,17 @@ pub struct App {
     trash: TrashHandle,
     /// What the Trash thread is to be asked.
     trash_requests: Vec<TrashRequest>,
+    /// The compose screen, drawn in place of the list while it is open.
+    compose: Option<Compose>,
+    /// The Drafts and Outbox screen.
+    outbox: Option<OutboxScreen>,
+    /// The message just sent, and the time its undo window ends.
+    undo_send: Option<(i64, i64)>,
+    /// What is waiting in the outbox, for the status line.
+    unsent: Counts,
+    /// Forwarded files already asked for, so each is asked for once.
+    forward_asked: Vec<(u64, String)>,
+    forward_wanted: Vec<(u64, String)>,
 }
 
 impl App {
@@ -340,6 +368,12 @@ impl App {
             failed: None,
             trash: TrashHandle::default(),
             trash_requests: Vec::new(),
+            compose: None,
+            outbox: None,
+            undo_send: None,
+            unsent: Counts::default(),
+            forward_asked: Vec::new(),
+            forward_wanted: Vec::new(),
         }
     }
 
@@ -399,6 +433,24 @@ impl App {
     /// Says whether this run can send changes to Gmail now.
     pub fn set_can_send(&mut self, can_send: bool) {
         self.can_send = can_send;
+    }
+
+    pub fn compose(&self) -> Option<&Compose> {
+        self.compose.as_ref()
+    }
+
+    pub fn outbox_screen(&self) -> Option<&OutboxScreen> {
+        self.outbox.as_ref()
+    }
+
+    /// What is waiting in the outbox, for the status line.
+    pub fn unsent(&self) -> Counts {
+        self.unsent
+    }
+
+    /// The files of a forwarded message that still have to be downloaded.
+    pub fn take_forward_downloads(&mut self) -> Vec<(u64, String)> {
+        std::mem::take(&mut self.forward_wanted)
     }
 
     pub fn picker(&self) -> Option<&Picker> {
@@ -633,6 +685,33 @@ impl App {
 
     /// Reads the label list and which tabs have mail, and leaves a view or a
     /// tab that is gone.
+    fn refresh_outbox(&mut self, src: &dyn RowSource) {
+        let Some((store, account)) = src.outbox_store() else {
+            return;
+        };
+        match store.outbox_counts(account) {
+            Ok(counts) => self.unsent = counts,
+            Err(error) => log::error!("ui: could not count the outbox: {error}"),
+        }
+        if let Some(screen) = &mut self.outbox
+            && let Err(error) = screen.reload(store, account)
+        {
+            log::error!("ui: could not read the outbox: {error}");
+        }
+        let wanted = self
+            .compose
+            .as_mut()
+            .map(|c| c.fill_pending(store, account))
+            .unwrap_or_default();
+        self.want_forwarded(wanted);
+        if self
+            .undo_send
+            .is_some_and(|(_, until)| self.clock.now() > until)
+        {
+            self.undo_send = None;
+        }
+    }
+
     fn refresh_places(&mut self, src: &dyn RowSource) -> Result<(), StoreError> {
         // The cursor stays on its entry when labels come and go.
         let under_cursor = self.side.get(self.cursor).and_then(|e| e.view.clone());
@@ -728,6 +807,7 @@ impl App {
     /// What was selected stays selected; at the very top, the view stays at
     /// the top so new mail shows.
     pub fn refresh(&mut self, src: &dyn RowSource) {
+        self.refresh_outbox(src);
         match src.failed_changes() {
             Ok(failed) => self.failed = failed.into_iter().next(),
             Err(error) => log::error!("ui: could not read the errors: {error}"),
@@ -802,6 +882,12 @@ impl App {
             }
             return Action::None;
         }
+        if self.compose.is_some() {
+            return self.on_compose_key(key, src);
+        }
+        if self.outbox.is_some() {
+            return self.on_outbox_key(key, src);
+        }
         if self.picker.is_some() {
             self.on_picker_key(key, ctrl, src);
             return Action::None;
@@ -831,6 +917,18 @@ impl App {
                     self.refresh(src);
                 }
                 return Action::Retry;
+            }
+            KeyCode::Char(c @ ('C' | 'R' | 'A' | 'F' | 'O'))
+                if !ctrl && (self.reader.is_some() || !self.side_focus) =>
+            {
+                if key.kind == KeyEventKind::Press && !self.typing() {
+                    return self.begin_message(c, src);
+                }
+            }
+            KeyCode::Char('u') if !ctrl && self.reader.is_none() && self.undo_send.is_some() => {
+                if key.kind == KeyEventKind::Press {
+                    self.undo_send(src);
+                }
             }
             KeyCode::Char(c) if !ctrl && (c == 'z' || Command::for_key(c).is_some()) => {
                 // A held key repeating is one press; the sidebar and a number
@@ -862,11 +960,179 @@ impl App {
         Action::None
     }
 
+    /// `C`, `R`, `A`, `F` start a message; `O` opens Drafts and Outbox.
+    fn begin_message(&mut self, key: char, src: &dyn RowSource) -> Action {
+        let Some((store, account)) = src.outbox_store() else {
+            self.hint = Some("Writing mail is not available here.".into());
+            return Action::None;
+        };
+        if key == 'O' {
+            match OutboxScreen::open(store, account) {
+                Ok(screen) => self.outbox = Some(screen),
+                Err(error) => {
+                    log::error!("ui: could not read the outbox: {error}");
+                    self.hint = Some("Could not read the outbox.".into());
+                }
+            }
+            return Action::None;
+        }
+        let now = self.clock.now();
+        let kind = match key {
+            'R' => MailKind::Reply,
+            'A' => MailKind::ReplyAll,
+            'F' => MailKind::Forward,
+            _ => MailKind::New,
+        };
+        let mut forwarded = None;
+        let draft = if kind == MailKind::New {
+            Draft::blank()
+        } else {
+            let Some(thread) = self.target_thread() else {
+                return Action::None;
+            };
+            let newest = src
+                .conversation(thread)
+                .ok()
+                .and_then(|heads| heads.last().map(|h| h.gm_msgid));
+            let original = newest.and_then(|id| store.compose_original(account, id).ok().flatten());
+            let Some(original) = original else {
+                self.hint = Some("That message is not saved here yet.".into());
+                return Action::None;
+            };
+            match kind {
+                MailKind::Forward => {
+                    forwarded = Some(original.gm_msgid);
+                    crate::compose::forward(&original)
+                }
+                MailKind::ReplyAll => crate::compose::reply(&original, true, &self.own_address),
+                _ => crate::compose::reply(&original, false, &self.own_address),
+            }
+        };
+        match Compose::start(store, account, &draft, now) {
+            Ok(mut compose) => {
+                if let Some(message) = forwarded {
+                    compose.add_forwarded(store, account, message);
+                    self.want_forwarded(compose.fill_pending(store, account));
+                }
+                self.compose = Some(compose);
+            }
+            Err(error) => {
+                log::error!("ui: could not start a draft: {error}");
+                self.hint = Some("Could not start a draft.".into());
+            }
+        }
+        Action::None
+    }
+
+    /// Remembers which forwarded files still need downloading, once each.
+    fn want_forwarded(&mut self, wanted: Vec<(u64, String)>) {
+        for item in wanted {
+            if !self.forward_asked.contains(&item) {
+                self.forward_asked.push(item.clone());
+                self.forward_wanted.push(item);
+            }
+        }
+    }
+
+    fn on_compose_key(&mut self, key: KeyEvent, src: &dyn RowSource) -> Action {
+        let (Some((store, account)), Some(compose)) = (src.outbox_store(), self.compose.as_mut())
+        else {
+            self.compose = None;
+            return Action::None;
+        };
+        let now = self.clock.now();
+        match compose.on_key(key, store, account, now) {
+            ComposeOutcome::Nothing => Action::None,
+            ComposeOutcome::Closed { kept } => {
+                self.compose = None;
+                if kept {
+                    self.hint = Some("Saved as a draft. Press O for Drafts and Outbox.".into());
+                }
+                self.refresh(src);
+                Action::None
+            }
+            ComposeOutcome::Discarded => {
+                self.compose = None;
+                self.hint = Some("Draft deleted. It is kept for 14 days under O.".into());
+                self.refresh(src);
+                Action::None
+            }
+            ComposeOutcome::Queued { id } => {
+                self.compose = None;
+                self.undo_send = Some((id, now + crate::store::outbox::UNDO_SECS));
+                self.hint = Some(if self.reader.is_some() {
+                    "Sending in 10 s. Press O, then u, to undo.".into()
+                } else {
+                    "Sending in 10 s. Press u to undo.".into()
+                });
+                self.refresh(src);
+                Action::OutboxWake
+            }
+        }
+    }
+
+    fn on_outbox_key(&mut self, key: KeyEvent, src: &dyn RowSource) -> Action {
+        let (Some((store, account)), Some(screen)) = (src.outbox_store(), self.outbox.as_mut())
+        else {
+            self.outbox = None;
+            return Action::None;
+        };
+        let now = self.clock.now();
+        match screen.on_key(key, store, account, now) {
+            OutboxOutcome::Nothing => Action::None,
+            OutboxOutcome::Close => {
+                self.outbox = None;
+                self.refresh(src);
+                Action::None
+            }
+            OutboxOutcome::Wake => {
+                self.refresh(src);
+                Action::OutboxWake
+            }
+            OutboxOutcome::Edit(id) => {
+                match Compose::open(store, id) {
+                    Ok(Some(mut compose)) => {
+                        self.want_forwarded(compose.fill_pending(store, account));
+                        self.outbox = None;
+                        self.compose = Some(compose);
+                    }
+                    _ => self.hint = Some("That draft cannot be opened.".into()),
+                }
+                Action::None
+            }
+        }
+    }
+
+    /// `u` right after sending: takes the message back if it is still queued.
+    fn undo_send(&mut self, src: &dyn RowSource) {
+        let Some((id, _)) = self.undo_send.take() else {
+            return;
+        };
+        let Some((store, _)) = src.outbox_store() else {
+            return;
+        };
+        let now = self.clock.now();
+        self.hint = Some(match store.outbox_undo(id, now) {
+            Ok(true) => "Taken back. It is a draft again (press O).".into(),
+            Ok(false) => "Already sending, too late to undo.".into(),
+            Err(error) => {
+                log::error!("ui: undo of a send failed: {error}");
+                "Could not undo.".into()
+            }
+        });
+        self.refresh(src);
+    }
+
     /// Nothing is open on top of the list: no reader, picker, help or
-    /// failure box. Only then do the keys of the pages before the inbox
+    /// failure box, compose or Outbox screen. Only then do the keys of the pages before the inbox
     /// (like `S`) apply.
     pub fn is_plain_list(&self) -> bool {
-        self.failed.is_none() && self.picker.is_none() && !self.help && self.reader.is_none()
+        self.failed.is_none()
+            && self.picker.is_none()
+            && !self.help
+            && self.reader.is_none()
+            && self.compose.is_none()
+            && self.outbox.is_none()
     }
 
     /// A link or attachment number is being typed.
@@ -1774,6 +2040,29 @@ pub(crate) mod tests {
 
     fn press(app: &mut App, src: &Fake, input: Input) -> Action {
         app.handle(input, Instant::now(), src)
+    }
+
+    #[test]
+    fn ui_app_is_not_a_plain_list_while_compose_or_the_outbox_is_open() {
+        let dir = std::env::temp_dir().join(format!("tg-plain-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = crate::secrets::key_from_passphrase("k").unwrap();
+        let store = Store::open(&dir.join("mail.db"), &key).unwrap();
+        let account = store.add_account("me@gmail.com").unwrap();
+        let src = Fake::new(3);
+        let mut app = app(&src, 11);
+        assert!(app.is_plain_list());
+        app.outbox = Some(OutboxScreen::open(&store, account).unwrap());
+        assert!(!app.is_plain_list());
+        app.outbox = None;
+        let id = store.outbox_create(account, &Draft::blank(), 100).unwrap();
+        app.compose = Compose::open(&store, id).unwrap();
+        assert!(app.compose.is_some());
+        assert!(!app.is_plain_list());
+        app.compose = None;
+        assert!(app.is_plain_list());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

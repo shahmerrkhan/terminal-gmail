@@ -268,13 +268,13 @@ fn open_account_with_key(dir: &Path, given: Option<&Passphrase>) -> Result<Opene
     let (store, key, mode, passphrase) = match (lock, given) {
         (LockMode::Passphrase, Some(given)) => {
             let key = given.key().map_err(|e| e.to_string())?;
-            let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
+            let store = open_store(&db_path, &key).map_err(|e| e.to_string())?;
             (store, key, KeyMode::Passphrase, Some(given.clone()))
         }
         (LockMode::Passphrase, None) => open_with_lock(&db_path)?,
         (LockMode::Keyring, _) => {
             let (key, mode, passphrase) = open_key(!db_path.exists())?;
-            let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
+            let store = open_store(&db_path, &key).map_err(|e| e.to_string())?;
             (store, key, mode, passphrase)
         }
     };
@@ -297,6 +297,18 @@ fn open_account_with_key(dir: &Path, given: Option<&Passphrase>) -> Result<Opene
         key,
         passphrase,
     })
+}
+
+/// `Store::open`, after a running hidden copy of an older build is stopped
+/// (it would fail at its next open once the database is upgraded).
+fn open_store(db_path: &Path, key: &DbKey) -> Result<Store, StoreError> {
+    if let Some(line) = db_path
+        .parent()
+        .and_then(|dir| background::stop_old_copy_before_upgrade(dir, key))
+    {
+        println!("{line}");
+    }
+    Store::open(db_path, key)
 }
 
 /// The database key, and the lock's passphrase if there is one (memory only).
@@ -328,7 +340,7 @@ fn open_with_lock(db_path: &Path) -> Result<(Store, DbKey, KeyMode, Option<Passp
             continue;
         };
         let key = passphrase.key().map_err(|e| e.to_string())?;
-        match Store::open(db_path, &key) {
+        match open_store(db_path, &key) {
             Ok(store) => return Ok((store, key, KeyMode::Passphrase, Some(passphrase))),
             Err(StoreError::WrongKey) => {
                 log::info!("lock: wrong passphrase, try {attempt}");
@@ -683,6 +695,24 @@ fn open_screen(
     )
     .map_err(thread_error)?;
 
+    sync::outbox::spawn(
+        sync::outbox::Spawn {
+            db_path: db_path.clone(),
+            key: key.clone(),
+            address: address.clone(),
+            password: password.clone(),
+            account_id,
+            control: control.clone(),
+        },
+        {
+            let changed = sync_tx.clone();
+            move || {
+                let _ = changed.send(sync::runner::SyncMsg::Changed);
+            }
+        },
+    )
+    .map_err(thread_error)?;
+
     let handle = sync::runner::spawn(
         sync::runner::Spawn {
             db_path,
@@ -749,7 +779,26 @@ fn open_screen(
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     match result? {
-        ui::Exit::Quit => Ok(Next::Done),
+        ui::Exit::Quit => {
+            // The window has ended and let go of the writer lock. Mail still
+            // waiting goes out through the hidden copy, or next time tmail
+            // opens. Only a real quit: a lock change or a restart must not
+            // start a copy that would hold the database.
+            match background::after_quit(dir, &lock_key) {
+                background::Outgoing::Nothing => {}
+                background::Outgoing::Started(n) => println!(
+                    "{n} message{} still waiting to send. A background copy will send {} when you are online, then stop.",
+                    if n == 1 { " is" } else { "s are" },
+                    if n == 1 { "it" } else { "them" }
+                ),
+                background::Outgoing::NextTime(n) => println!(
+                    "{n} message{} still waiting to send. {} will go out next time you open tmail.",
+                    if n == 1 { " is" } else { "s are" },
+                    if n == 1 { "It" } else { "They" }
+                ),
+            }
+            Ok(Next::Done)
+        }
         // `b` on the loading page: the window's sync thread has ended and let
         // go of the writer lock, so the hidden copy can take over.
         ui::Exit::Background => {
@@ -764,6 +813,9 @@ fn open_screen(
             // The other parts of the window close their own handles on the
             // database a moment after the screen ends.
             std::thread::sleep(std::time::Duration::from_millis(300));
+            if background::stop_before_lock_change(dir) {
+                println!("Stopped the background copy so the lock can be changed.");
+            }
             let database_slot = SystemKeyring::database_key();
             let app_slot = AccountKey::new(&lock_address)
                 .map(|account| SystemKeyring::app_password(&account))
