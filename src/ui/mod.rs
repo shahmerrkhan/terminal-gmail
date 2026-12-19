@@ -9,6 +9,7 @@ pub mod actions;
 pub mod app;
 pub mod labels;
 pub mod list;
+pub mod loading;
 pub mod onboarding;
 pub mod reader;
 pub mod setup;
@@ -356,9 +357,45 @@ impl Carry<'_> {
     }
 }
 
+/// What the screen is told besides [`ScreenArgs`].
+#[derive(Default)]
+pub struct Extras {
+    /// Start with the loading page, until the newest mail is readable.
+    pub loading: bool,
+    /// Show the welcome page after the loading page (first run only).
+    pub welcome: bool,
+    /// The data folder: a small file here remembers that the welcome page
+    /// was seen.
+    pub data_dir: Option<PathBuf>,
+}
+
+/// How the screen ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Quit,
+    /// `b` on the loading page: the person wants the download to go on in
+    /// the background. The caller starts it after the sync thread has ended.
+    Background,
+}
+
+/// The file that says the welcome page was seen.
+pub const WELCOME_SEEN_FILE: &str = "onboarding.done";
+
+/// What is in front: the inbox, or a page before it.
+enum Front {
+    Inbox,
+    Loading(loading::Loading),
+    Welcome,
+}
+
 /// Shows the inbox until the user quits. Gives the terminal back before it
 /// returns, whatever happens.
 pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
+    run_with(args, Extras::default(), rx).map(|_| ())
+}
+
+/// [`run`] with the pages that come before the inbox on the first start.
+pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<Exit, String> {
     let ScreenArgs {
         reader,
         account_id,
@@ -383,6 +420,16 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         copies,
     };
     let mut app = App::new(&address, downloaded);
+    let welcome_file = extras.data_dir.as_ref().map(|d| d.join(WELCOME_SEEN_FILE));
+    let show_welcome =
+        extras.loading && extras.welcome && welcome_file.as_ref().is_some_and(|f| !f.exists());
+    let mut front = if extras.loading {
+        let mut page = loading::Loading::new();
+        page.on_status(status.clone());
+        Front::Loading(page)
+    } else {
+        Front::Inbox
+    };
     let base = StoreSource {
         store: &reader,
         account_id,
@@ -415,7 +462,13 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         screen
             .draw(|frame| {
                 let area = frame.area();
-                list::render(&app, area, frame.buffer_mut(), now, list::Zone::Local);
+                match &front {
+                    Front::Inbox => {
+                        list::render(&app, area, frame.buffer_mut(), now, list::Zone::Local);
+                    }
+                    Front::Loading(page) => page.render(area, frame.buffer_mut()),
+                    Front::Welcome => loading::render_welcome(area, frame.buffer_mut()),
+                }
             })
             .map_err(|e| format!("Could not draw the screen: {e}"))?;
         if first_frame {
@@ -431,7 +484,9 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         let waiting = reader
             .waiting_changes(account_id)
             .is_ok_and(|(count, _)| count > 0);
-        let wait = if pending {
+        let wait = if matches!(front, Front::Loading(_)) {
+            REFRESH_EVERY
+        } else if pending {
             REFRESH_EVERY.saturating_sub(last_refresh.elapsed())
         } else if waiting {
             LOOK_EVERY
@@ -458,20 +513,67 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
             match msg {
                 Msg::Quit => {
                     control.quit();
-                    return Ok(());
+                    return Ok(Exit::Quit);
+                }
+                Msg::Input(Event::Key(key)) if !matches!(front, Front::Inbox) => {
+                    let ctrl = key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL);
+                    let code = key.code;
+                    if key.kind == crossterm::event::KeyEventKind::Release {
+                        continue;
+                    }
+                    if ctrl && matches!(code, crossterm::event::KeyCode::Char('c' | 'd')) {
+                        control.quit();
+                        return Ok(Exit::Quit);
+                    }
+                    match &mut front {
+                        Front::Loading(page) => {
+                            if let crossterm::event::KeyCode::Char(c) = code {
+                                match page.key(c) {
+                                    loading::LoadKey::Background => {
+                                        control.quit();
+                                        return Ok(Exit::Background);
+                                    }
+                                    loading::LoadKey::Quit => {
+                                        control.quit();
+                                        return Ok(Exit::Quit);
+                                    }
+                                    loading::LoadKey::Retry => {
+                                        let action =
+                                            app.handle(Input::Key(key), Instant::now(), &src);
+                                        carry.act(&mut app, action);
+                                    }
+                                    loading::LoadKey::None => {}
+                                }
+                            }
+                        }
+                        Front::Welcome => {
+                            if code == crossterm::event::KeyCode::Enter {
+                                if let Some(file) = &welcome_file {
+                                    let _ = crate::background::write_private(file, b"seen");
+                                }
+                                front = Front::Inbox;
+                            }
+                        }
+                        Front::Inbox => {}
+                    }
                 }
                 Msg::Input(Event::Key(key)) => {
                     let action = app.handle(Input::Key(key), Instant::now(), &src);
                     if !carry.act(&mut app, action) {
                         control.quit();
-                        return Ok(());
+                        return Ok(Exit::Quit);
                     }
+                }
+                Msg::Input(Event::Mouse(mouse)) if !matches!(front, Front::Inbox) => {
+                    let _ = mouse;
                 }
                 Msg::Input(Event::Mouse(mouse)) => {
                     let action = app.handle(Input::Mouse(mouse), Instant::now(), &src);
                     if !carry.act(&mut app, action) {
                         control.quit();
-                        return Ok(());
+                        return Ok(Exit::Quit);
                     }
                 }
                 Msg::Attachment(event) => {
@@ -481,7 +583,12 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
                 }
                 Msg::Trash(event) => app.on_trash(event, &src),
                 Msg::Input(_) => {}
-                Msg::Sync(SyncMsg::Status(status)) => app.set_status(status),
+                Msg::Sync(SyncMsg::Status(status)) => {
+                    if let Front::Loading(page) = &mut front {
+                        page.on_status(status.clone());
+                    }
+                    app.set_status(status);
+                }
                 Msg::Sync(SyncMsg::Changed) => pending = true,
                 Msg::Sync(SyncMsg::Restored(msgid)) => app.on_restored(msgid, &src),
                 Msg::Sync(SyncMsg::Ended) => {
@@ -491,6 +598,23 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
                         ));
                     }
                 }
+            }
+        }
+        // The loading page asks the database the inbox's own question. When
+        // enough comes back, the page is done.
+        if let Front::Loading(page) = &mut front {
+            if (pending || !page.is_ready()) && last_refresh.elapsed() >= REFRESH_EVERY {
+                page.on_inbox_count(reader.inbox_count(account_id).unwrap_or(0));
+            }
+            if page.is_ready() {
+                app.refresh(&src);
+                pending = false;
+                last_refresh = Instant::now();
+                front = if show_welcome {
+                    Front::Welcome
+                } else {
+                    Front::Inbox
+                };
             }
         }
         if pending && last_refresh.elapsed() >= REFRESH_EVERY {
@@ -508,7 +632,7 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         }
     }
     control.quit();
-    Ok(())
+    Ok(Exit::Quit)
 }
 
 /// Hands an address to the system's browser (or mail program). The address
