@@ -657,6 +657,57 @@ impl Store {
         Ok(u32::try_from(discarded + sent).unwrap_or(0))
     }
 
+    /// The stored message a reply or forward starts from. The text is the
+    /// plain part, or the readable version of the HTML part.
+    pub fn compose_original(
+        &self,
+        account_id: i64,
+        gm_msgid: u64,
+    ) -> Result<Option<crate::compose::Original>, StoreError> {
+        let id = super::messages::gmail_id_to_i64(gm_msgid).map_err(|_| StoreError::IdTooBig)?;
+        let found = self
+            .conn
+            .query_row(
+                "SELECT gm_thrid, from_addr, reply_to, to_addr, cc_addr, subject, date_header,
+                        message_id_header, refs, body_text, body_html
+                   FROM messages WHERE account_id = ?1 AND gm_msgid = ?2",
+                params![account_id, id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(found.map(
+            |(thrid, from, reply_to, to, cc, subject, date, message_id, refs, text, html)| {
+                crate::compose::Original {
+                    gm_msgid,
+                    gm_thrid: super::messages::gmail_id_from_i64(thrid).unwrap_or(0),
+                    from,
+                    reply_to,
+                    to,
+                    cc,
+                    subject,
+                    date,
+                    message_id,
+                    references: refs,
+                    body: crate::compose::readable(&text, &html),
+                }
+            },
+        ))
+    }
+
     // ---- attached files ----
 
     /// Adds a file (its bytes copied into the draft). `data` is `None` for a
@@ -1075,5 +1126,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!store.outbox_remove_file(id, b).unwrap());
+    }
+
+    #[test]
+    fn outbox_original_for_a_reply_is_read_from_the_stored_message() {
+        let (store, account) = store();
+        store.put_message(account, 7, 70, "Hi").unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET from_addr = 'A <a@x.test>', message_id_header = '<m@x>',
+                     body_html = '<p>Hello <b>there</b></p>' WHERE gm_msgid = 7",
+                [],
+            )
+            .unwrap();
+        let o = store.compose_original(account, 7).unwrap().unwrap();
+        assert_eq!((o.gm_thrid, o.message_id.as_str()), (70, "<m@x>"));
+        assert!(
+            o.body.contains("Hello") && !o.body.contains("<p>"),
+            "{:?}",
+            o.body
+        );
+        assert!(store.compose_original(account, 8).unwrap().is_none());
     }
 }
