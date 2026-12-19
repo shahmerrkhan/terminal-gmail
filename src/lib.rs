@@ -14,6 +14,7 @@ pub mod mime;
 pub mod platform;
 pub mod render;
 pub mod secrets;
+pub mod smtp;
 pub mod store;
 pub mod sync;
 pub mod ui;
