@@ -16,9 +16,10 @@ use terminal_gmail::imap::connect::{
 use terminal_gmail::import;
 use terminal_gmail::lock::{LockError, Who, WriterLock};
 use terminal_gmail::secrets::{
-    self, AccountKey, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring,
+    self, AccountKey, AppPassword, DbKey, KeyStore, LockMode, Passphrase, SecretsError,
+    SystemKeyring,
 };
-use terminal_gmail::store::Store;
+use terminal_gmail::store::{Store, StoreError, rekey};
 use terminal_gmail::sync::budget::{
     Budget, Limits, Status, SystemClock, WaitReason, format_clock, format_wait,
 };
@@ -239,17 +240,34 @@ struct SavedLogin {
 type Account = (Store, KeyMode, Option<SavedLogin>);
 
 fn open_account(dir: &Path) -> Result<Account, String> {
-    open_account_with_key(dir).map(|(store, mode, saved, _key)| (store, mode, saved))
+    open_account_with_key(dir).map(|o| (o.store, o.mode, o.saved))
 }
 
 /// Like `open_account`, and also gives the database key (the screen opens a
-/// second connection and the sync thread a third).
-fn open_account_with_key(
-    dir: &Path,
-) -> Result<(Store, KeyMode, Option<SavedLogin>, DbKey), String> {
+/// second connection and the sync thread a third) and, with a passphrase
+/// lock, the passphrase for this session (memory only).
+fn open_account_with_key(dir: &Path) -> Result<Opened, String> {
     let db_path = dir.join("mail.db");
-    let (key, mode) = open_key(!db_path.exists())?;
-    let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
+    // A lock change that was interrupted is finished or undone first.
+    if let Err(error) = rekey::recover(dir) {
+        log::warn!("lock change recovery failed: {error}");
+        return Err(
+            "A change of the passphrase lock was interrupted and could not be \
+                    finished. Nothing was lost: see README, \"Passphrase lock\"."
+                .into(),
+        );
+    }
+    let lock = secrets::read_lock_mode(dir).map_err(|e| e.to_string())?;
+    let (store, key, mode, passphrase) = match lock {
+        LockMode::Passphrase => open_with_lock(&db_path)?,
+        LockMode::Keyring => {
+            let (key, mode, passphrase) = open_key(!db_path.exists())?;
+            let store = Store::open(&db_path, &key).map_err(|e| e.to_string())?;
+            (store, key, mode, passphrase)
+        }
+    };
+    // The kept copy from a lock change is no longer needed.
+    rekey::finish_after_open(dir);
     let saved = match store.first_account_email().map_err(|e| e.to_string())? {
         None => None,
         Some(address) => {
@@ -260,8 +278,60 @@ fn open_account_with_key(
             })
         }
     };
-    Ok((store, mode, saved, key))
+    Ok(Opened {
+        store,
+        mode,
+        saved,
+        key,
+        passphrase,
+    })
 }
+
+/// The database key, and the lock's passphrase if there is one (memory only).
+struct Keys {
+    key: DbKey,
+    passphrase: Option<Passphrase>,
+}
+
+/// Everything `open_account_with_key` found.
+struct Opened {
+    store: Store,
+    mode: KeyMode,
+    saved: Option<SavedLogin>,
+    key: DbKey,
+    passphrase: Option<Passphrase>,
+}
+
+/// The lock is on: ask for the passphrase (three tries, then stop with no
+/// change). Never says which part was wrong beyond "did not open".
+fn open_with_lock(db_path: &Path) -> Result<(Store, DbKey, KeyMode, Option<Passphrase>), String> {
+    for attempt in 1..=LOCK_TRIES {
+        let typed = setup::read_hidden("Passphrase: ")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Cancelled.".to_string())?;
+        let Ok(passphrase) = Passphrase::new(&typed) else {
+            println!("That passphrase did not open your saved mail.");
+            continue;
+        };
+        let key = passphrase.key().map_err(|e| e.to_string())?;
+        match Store::open(db_path, &key) {
+            Ok(store) => return Ok((store, key, KeyMode::Passphrase, Some(passphrase))),
+            Err(StoreError::WrongKey) => {
+                log::info!("lock: wrong passphrase, try {attempt}");
+                println!("That passphrase did not open your saved mail.");
+            }
+            Err(other) => return Err(other.to_string()),
+        }
+    }
+    Err(
+        "Three wrong passphrases. Nothing was changed. If you forgot it, see README, \
+         \"Passphrase lock\"."
+            .into(),
+    )
+}
+
+/// Wrong passphrases allowed at the prompt before the program ends.
+const LOCK_TRIES: u32 = 3;
 
 fn new_runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
@@ -283,7 +353,13 @@ fn start(dir: &Path) -> Result<(), String> {
     if std::io::stdin().is_terminal() && !ui::in_foreground() {
         return Err("tmail must run in the foreground (without `&`).".into());
     }
-    let (store, mode, saved, key) = open_account_with_key(dir)?;
+    let Opened {
+        store,
+        mode,
+        saved,
+        key,
+        passphrase,
+    } = open_account_with_key(dir)?;
     // The screen needs a real terminal. Without one (a pipe, a script) the
     // app keeps its old text behaviour.
     let screen = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
@@ -307,7 +383,8 @@ fn start(dir: &Path) -> Result<(), String> {
             None => return Ok(()),
         }
     };
-    open_screen(dir, store, key, address, password, limits, writer)
+    let keys = Keys { key, passphrase };
+    open_screen(dir, store, keys, address, password, limits, writer)
 }
 
 /// The first-run questions and the login check, in plain text. With
@@ -399,12 +476,16 @@ fn text_login(
 fn open_screen(
     dir: &Path,
     store: Store,
-    key: DbKey,
+    keys: Keys,
     address: String,
     password: AppPassword,
     limits: Limits,
     writer: Option<WriterLock>,
 ) -> Result<(), String> {
+    let Keys {
+        key,
+        passphrase: _passphrase,
+    } = keys;
     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
     let downloaded = store
         .sync_progress(account_id)
@@ -703,14 +784,15 @@ fn describe(summary: &sync::Summary) -> String {
     text
 }
 
-fn open_key(first_run: bool) -> Result<(DbKey, KeyMode), String> {
+fn open_key(first_run: bool) -> Result<(DbKey, KeyMode, Option<Passphrase>), String> {
     match secrets::key_from_keyring(&SystemKeyring::database_key()) {
-        Ok(key) => Ok((key, KeyMode::Keyring)),
+        Ok(key) => Ok((key, KeyMode::Keyring, None)),
         Err(SecretsError::KeyringUnavailable) => {
             println!("No system keyring was found, so a passphrase will protect your mail.");
-            let passphrase = ask_passphrase(first_run)?;
-            let key = secrets::key_from_passphrase(&passphrase).map_err(|e| e.to_string())?;
-            Ok((key, KeyMode::Passphrase))
+            let typed = ask_passphrase(first_run)?;
+            let passphrase = Passphrase::new(&typed).map_err(|e| e.to_string())?;
+            let key = passphrase.key().map_err(|e| e.to_string())?;
+            Ok((key, KeyMode::Passphrase, Some(passphrase)))
         }
         Err(error) => Err(error.to_string()),
     }

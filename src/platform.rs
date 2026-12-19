@@ -279,3 +279,29 @@ pub fn spawn_detached(command: &mut std::process::Command) -> io::Result<std::pr
     }
     command.spawn()
 }
+
+/// Free bytes on the disk that holds `path`, or `None` if this system cannot
+/// say (Windows: not checked; the caller then goes on and relies on the
+/// write error).
+pub fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `c_path` is a valid C string and `stats` is a plain struct
+        // the call fills in.
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stats as *mut libc::statvfs) };
+        if rc != 0 {
+            return None;
+        }
+        // The field types differ between Linux and macOS.
+        #[allow(clippy::unnecessary_cast)]
+        Some((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}

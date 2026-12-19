@@ -11,6 +11,7 @@ pub mod labels;
 pub mod messages;
 pub mod preview;
 pub mod queue;
+pub mod rekey;
 pub mod schema;
 pub mod threads;
 
