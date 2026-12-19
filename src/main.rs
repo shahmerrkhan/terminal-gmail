@@ -299,9 +299,11 @@ fn open_account_with_key(dir: &Path, given: Option<&Passphrase>) -> Result<Opene
 }
 
 /// The database key, and the lock's passphrase if there is one (memory only).
-struct Keys {
+struct Session {
     key: DbKey,
     passphrase: Option<Passphrase>,
+    /// The guided setup just ran: the welcome page follows the loading page.
+    first_run: bool,
 }
 
 /// Everything `open_account_with_key` found.
@@ -416,6 +418,7 @@ fn start(dir: &Path) -> Result<(), String> {
         key,
         passphrase,
     } = open_account_with_key(dir, given.as_ref())?;
+    let first_run = fresh.is_some();
     let mut just_logged_in = None;
     if let Some(outcome) = fresh {
         // The login worked in the wizard: save it now.
@@ -451,7 +454,11 @@ fn start(dir: &Path) -> Result<(), String> {
             None => return Ok(()),
         }
     };
-    let keys = Keys { key, passphrase };
+    let keys = Session {
+        key,
+        passphrase,
+        first_run,
+    };
     open_screen(dir, store, keys, address, password, limits, writer)
 }
 
@@ -544,15 +551,16 @@ fn text_login(
 fn open_screen(
     dir: &Path,
     store: Store,
-    keys: Keys,
+    keys: Session,
     address: String,
     password: AppPassword,
     limits: Limits,
     writer: Option<WriterLock>,
 ) -> Result<(), String> {
-    let Keys {
+    let Session {
         key,
-        passphrase: _passphrase,
+        passphrase,
+        first_run,
     } = keys;
     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
     let downloaded = store
@@ -649,7 +657,7 @@ fn open_screen(
         sync_tx,
     )
     .map_err(thread_error)?;
-    let result = ui::run(
+    let result = ui::run_with(
         ui::ScreenArgs {
             reader,
             account_id,
@@ -662,6 +670,11 @@ fn open_screen(
             copies,
             trash,
         },
+        ui::Extras {
+            loading: !downloaded,
+            welcome: first_run,
+            data_dir: Some(dir.to_path_buf()),
+        },
         &from_threads,
     );
     // Give the sync thread a moment to log out; never wait for a stalled one.
@@ -670,7 +683,26 @@ fn open_screen(
     while !handle.is_finished() && std::time::Instant::now() < end {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    result
+    match result? {
+        ui::Exit::Quit => Ok(()),
+        // `b` on the loading page: the window's sync thread has ended and let
+        // go of the writer lock, so the hidden copy can take over.
+        ui::Exit::Background => hand_over_to_background(dir, passphrase.as_ref()),
+    }
+}
+
+/// Starts the hidden download with the same checks as `tmail background
+/// start`. The passphrase of this session (if there is a lock) goes to it
+/// through the pipe, never by command line or environment.
+fn hand_over_to_background(dir: &Path, passphrase: Option<&Passphrase>) -> Result<(), String> {
+    let settings = background::Settings::from_environment(dir)?;
+    let mut give = || Ok(passphrase.map(|p| p.expose().to_string()));
+    let mut input = background::StartInput {
+        has_terminal: true,
+        read_passphrase: &mut give,
+    };
+    println!("{}", background::start(&settings, &mut input)?);
+    Ok(())
 }
 
 /// When the program started (set first thing in `main`).
