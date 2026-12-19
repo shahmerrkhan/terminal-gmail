@@ -281,8 +281,9 @@ where
         }
         let mut live = self.open().await?;
         let result = apply(&mut live, queued).await;
-        if !matches!(result, Err(Trouble::Later)) && !(restores(&queued.change) && result.is_err())
-        {
+        let unusable =
+            matches!(result, Err(Trouble::Later)) || (restores(&queued.change) && result.is_err());
+        if !unusable {
             self.live = Some(live);
         }
         // A message to be moved that has left All Mail is where it should be.

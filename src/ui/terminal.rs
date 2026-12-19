@@ -20,9 +20,13 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Size;
 
 /// Writes what gives the terminal back (also used by the tests with a plain
-/// buffer).
+/// buffer). Every step is tried even if an earlier one fails (on Windows the
+/// mouse step talks to the console and can fail); the first error is returned.
 pub fn leave_sequences<W: Write>(out: &mut W) -> io::Result<()> {
-    execute!(out, Show, DisableMouseCapture, LeaveAlternateScreen)
+    let show = execute!(out, Show);
+    let mouse = execute!(out, DisableMouseCapture);
+    let screen = execute!(out, LeaveAlternateScreen);
+    show.and(mouse).and(screen)
 }
 
 /// Gives the terminal back as well as it can; every step is tried even if
@@ -95,7 +99,7 @@ pub fn install_panic_hook() {
             // Not `eprintln!`: it panics if the terminal is gone.
             let _ = writeln!(
                 io::stderr(),
-                "terminal-gmail crashed at {place}. The log file has the place; it holds no mail text."
+                "tmail crashed at {place}. The log file has the place; it holds no mail text."
             );
         }
     }));
@@ -108,14 +112,23 @@ mod tests {
     #[test]
     fn ui_screen_leave_sequences_give_everything_back() {
         let mut out = Vec::new();
-        leave_sequences(&mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("\x1b[?25h"), "cursor shown: {text:?}");
-        assert!(
-            text.contains("\x1b[?1049l"),
-            "alternate screen left: {text:?}"
-        );
-        assert!(text.contains("\x1b[?1000l"), "mouse capture off: {text:?}");
+        let result = leave_sequences(&mut out);
+        // On Windows crossterm talks to the console for some of these instead
+        // of writing codes, and a test run has none: the codes are only
+        // checked elsewhere (see docs/manual-checks.md, M16-2).
+        #[cfg(not(windows))]
+        {
+            result.unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("\x1b[?25h"), "cursor shown: {text:?}");
+            assert!(
+                text.contains("\x1b[?1049l"),
+                "alternate screen left: {text:?}"
+            );
+            assert!(text.contains("\x1b[?1000l"), "mouse capture off: {text:?}");
+        }
+        #[cfg(windows)]
+        let _ = (result, out);
     }
 
     #[test]
@@ -161,7 +174,9 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        // The terminal was given back.
+        // The terminal was given back (on Windows crossterm uses the console
+        // for this, not codes, so there is nothing to find in a test run).
+        #[cfg(not(windows))]
         assert!(shown.contains("\x1b[?1049l"), "no restore: {shown:?}");
         // The place is told; the text is not, anywhere.
         assert!(shown.contains("terminal.rs"), "{shown:?}");

@@ -1,4 +1,4 @@
-//! The speed test (`terminal-gmail bench ...`). Release builds only count.
+//! The speed test (`tmail bench ...`). Release builds only count.
 //!
 //! It makes an encrypted fake mailbox in a temporary folder, measures the
 //! inbox screen's code against it (the real queries, the real key handling
@@ -39,14 +39,14 @@ const ADDRESS: &str = "bench@example.test";
 const ACCOUNT: i64 = 1;
 
 pub const HELP: &str = "\
-       terminal-gmail bench generate [N]   Make a fake mailbox of N messages (default 20,000)
+       tmail bench generate [N]   Make a fake mailbox of N messages (default 20,000)
                                            and time it, with and without the summary triggers.
-       terminal-gmail bench startup [N]    Start to first screen, 10 runs.
-       terminal-gmail bench inbox [N]      Open, scroll and refresh, alone and while
+       tmail bench startup [N]    Start to first screen, 10 runs.
+       tmail bench inbox [N]      Open, scroll and refresh, alone and while
                                            mail is being written. Also peak memory.
-       terminal-gmail bench sync [N]       First sync against the fake server (our own work). The
+       tmail bench sync [N]       First sync against the fake server (our own work). The
                                            fake lives in the tests, so this prints the command.
-       terminal-gmail bench all [N]        generate, startup and inbox, then a verdict against the
+       tmail bench all [N]        generate, startup and inbox, then a verdict against the
                                            targets. Not sync: see `bench sync`.";
 
 /// The first-sync speed test needs the fake Gmail server, which only exists
@@ -94,6 +94,37 @@ impl Drop for Work {
     }
 }
 
+/// Returns when Ctrl-C (or, on Unix, SIGTERM) arrives.
+#[cfg(unix)]
+async fn wait_for_stop_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut int), Ok(mut term)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        return;
+    };
+    tokio::select! {
+        _ = int.recv() => {}
+        _ = term.recv() => {}
+    }
+}
+
+/// Returns when Ctrl-C or the console close event arrives.
+#[cfg(windows)]
+async fn wait_for_stop_signal() {
+    let (Ok(mut int), Ok(mut close)) = (
+        tokio::signal::windows::ctrl_c(),
+        tokio::signal::windows::ctrl_close(),
+    ) else {
+        return;
+    };
+    tokio::select! {
+        _ = int.recv() => {}
+        _ = close.recv() => {}
+    }
+}
+
 /// Deletes the work folder if the bench is stopped with Ctrl-C or killed by a
 /// signal that can be caught.
 fn guard_against_signals(dir: PathBuf, used_keyring: Arc<AtomicBool>) {
@@ -106,19 +137,7 @@ fn guard_against_signals(dir: PathBuf, used_keyring: Arc<AtomicBool>) {
             else {
                 return;
             };
-            runtime.block_on(async {
-                use tokio::signal::unix::{SignalKind, signal};
-                let (Ok(mut int), Ok(mut term)) = (
-                    signal(SignalKind::interrupt()),
-                    signal(SignalKind::terminate()),
-                ) else {
-                    return;
-                };
-                tokio::select! {
-                    _ = int.recv() => {}
-                    _ = term.recv() => {}
-                }
-            });
+            runtime.block_on(wait_for_stop_signal());
             let _ = std::fs::remove_dir_all(&dir);
             if used_keyring.load(Ordering::SeqCst) {
                 let _ = SystemKeyring::bench_database_key().delete();
@@ -382,17 +401,6 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<std::io::Sink>>, app: &App, now
     let _ = terminal.draw(|f| list::render(app, f.area(), f.buffer_mut(), now, Zone::Local));
 }
 
-fn peak_memory_mb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
-        })
-        .map_or(0, |kb| kb / 1024)
-}
-
 /// Opens everything the way the program does, up to the first drawn screen.
 /// Returns the app and the time of each step.
 struct Opened {
@@ -553,7 +561,7 @@ struct InboxNumbers {
     scroll: Stats,
     scroll_busy: Stats,
     refresh_busy: Stats,
-    memory_mb: u64,
+    memory_mb: Option<u64>,
     written_per_second: f64,
     tabs: Stats,
 }
@@ -629,9 +637,10 @@ fn inbox_numbers(work: &Work, key: &DbKey, total: u32) -> Result<InboxNumbers, S
     show("  of which drawing", stats(busy.draw.clone()));
     let refresh_busy = stats(busy.refresh.clone());
     show("refresh after 'changed' + draw", refresh_busy);
-    let memory = peak_memory_mb();
+    let memory = crate::platform::peak_memory_mb();
     println!(
-        "Peak memory of this process (including the generator): {memory} MB. Rows held by the screen: {}.",
+        "Peak memory of this process (including the generator): {} MB. Rows held by the screen: {}.",
+        memory.map_or_else(|| "n/a".to_string(), |mb| mb.to_string()),
         o.app.held_rows()
     );
     Ok(InboxNumbers {
@@ -828,7 +837,9 @@ fn verdict(inbox: Option<&InboxNumbers>, startup: Option<&StartupNumbers>) {
         );
         println!(
             "  info    peak memory {} MB; writer made {:.0} messages/s during the busy run",
-            n.memory_mb, n.written_per_second
+            n.memory_mb
+                .map_or_else(|| "n/a".to_string(), |mb| mb.to_string()),
+            n.written_per_second
         );
     }
 }

@@ -1637,7 +1637,7 @@ fn failure_words(failure: Failure, now: i64) -> String {
         Failure::Offline => "Not downloaded yet, and you are offline.".into(),
         Failure::SignIn => "Gmail refused the login, so nothing can be downloaded.".into(),
         Failure::ConnectionLost => "The connection was lost. Nothing was saved.".into(),
-        Failure::Busy => "Another terminal-gmail run is using the mailbox. Try later.".into(),
+        Failure::Busy => "Another tmail run is using the mailbox. Try later.".into(),
         Failure::Budget { until } => format!(
             "Today's download limit is reached. Try again after {}.",
             format_clock(until, now)

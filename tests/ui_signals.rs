@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Bug 3 (step 9): a suspended or closed program must not keep the writer
 //! lock. Each test starts this test binary again as a child that holds the
 //! lock and catches signals the way the screen does, then sends it a signal.
@@ -9,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use terminal_gmail::lock::{LockError, Who, WriterLock};
+#[cfg(target_os = "linux")]
+use terminal_gmail::lock::LockError;
+use terminal_gmail::lock::{Who, WriterLock};
 use terminal_gmail::sync::runner::Control;
 use terminal_gmail::ui;
 
@@ -104,6 +108,9 @@ fn ui_signals_suspend_and_close_end_the_program_and_free_the_lock() {
 }
 
 /// SIGSTOP cannot be caught: the message has to say what is going on.
+/// Linux only: other systems cannot read the state of another process, so
+/// they show the plain "busy" message (see docs/manual-checks.md).
+#[cfg(target_os = "linux")]
 #[test]
 fn ui_signals_a_stopped_holder_is_named_as_suspended() {
     let held = Holding::start("stop");
@@ -138,8 +145,8 @@ fn ui_signals_a_hung_up_terminal_is_noticed() {
             &mut main,
             &mut side,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(opened, 0);
@@ -161,7 +168,7 @@ fn ui_signals_an_error_with_nowhere_to_print_it_does_not_panic() {
     std::fs::create_dir_all(&dir).unwrap();
     let in_the_way = dir.join("file");
     std::fs::write(&in_the_way, b"").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_terminal-gmail"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tmail"))
         .args(["import-check", "/no/such/file"])
         .env("TERMINAL_GMAIL_DATA_DIR", in_the_way.join("data"))
         .stdin(Stdio::null())
