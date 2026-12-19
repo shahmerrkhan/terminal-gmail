@@ -284,6 +284,7 @@ mod tests {
     /// older migrations make again. (`messages_for_threads` is dropped by the
     /// test of migration 6 itself.)
     const UNDO_8: &str = "
+        DROP TABLE outbox_files; DROP TABLE outbox;
         DROP TRIGGER threads_after_insert; DROP TRIGGER threads_after_update;
         DROP TRIGGER threads_after_move; DROP TRIGGER threads_after_delete;
         DROP TABLE attachments; DROP TRIGGER threads_after_category; DROP TABLE gmail_labels; DROP TABLE thread_labels;

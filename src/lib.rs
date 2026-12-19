@@ -3,6 +3,7 @@
 pub mod attachments;
 pub mod background;
 pub mod bench;
+pub mod compose;
 pub mod diagnose;
 pub mod diagnose_changes;
 pub mod diagnose_labels;
@@ -15,6 +16,7 @@ pub mod passlock;
 pub mod platform;
 pub mod render;
 pub mod secrets;
+pub mod smtp;
 pub mod store;
 pub mod sync;
 pub mod ui;

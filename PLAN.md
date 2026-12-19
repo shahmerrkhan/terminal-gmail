@@ -12,7 +12,7 @@ Final decisions at approval:
 
 Log in with a Gmail app password, save mail on your computer, show a Gmail-like full-screen inbox, read emails, and change them (read, star, archive, trash, spam, labels). It works offline, except the Trash view, which needs internet.
 
-Not in this piece: sending and replying, search, the focus view.
+Not in this piece: search, the focus view. (Sending and replying were added in step 19.)
 
 ## Your decisions
 
@@ -259,6 +259,16 @@ Status: **built on branch `step-18`, not pushed.** Linux `cargo fmt --check`, `c
 - **Decisions:** see `docs/step-18-notes.md`. The lock lives in `key.mode` (no schema change). Existing installs are untouched.
 - **Could break:** a lock change losing the database (copy, check, swap, keep the old file, crash recovery); the passphrase leaking (memory only, never a file, argument, environment variable or log); the Windows renames.
 - **Check:** unit tests for the setup, loading, settings and attention state machines and for the lock change with a crash at every step (`cargo test`); CI on all three systems (needs a push); the real-machine checks M18-0 to M18-15.
+
+### Step 19. Send and reply
+
+Status: **built on branch `step-19`, not pushed.** Linux `cargo fmt --check`, `clippy -D warnings` and `cargo test` pass. Not yet done: CI green on all three systems (needs the push) and the real-machine checks M19-0 to M19-12 in `docs/manual-checks.md`. The Mac and Windows code could not be compiled locally.
+
+- **Files:** `src/store/outbox.rs`, `src/compose.rs`, `src/smtp.rs`, `src/sync/outbox.rs`, `src/ui/compose.rs`, `src/ui/edit.rs`, `src/ui/filepick.rs`, `src/ui/outbox.rs` (new); `src/store/schema.rs` (migration 13), `src/background.rs`, `src/ui/app.rs`, `src/ui/list.rs`, `src/ui/mod.rs`, `src/main.rs` (changed); `tests/fake_smtp`, `tests/smtp.rs`, `tests/outbox.rs`, `tests/compose.rs` (new). One new crate, `lettre` (message building only; rustls with `ring`, no OpenSSL, no `aws-lc-rs`). `docs/step-19-notes.md`.
+- **Change:** write, reply, reply all and forward (with files); drafts in the encrypted database, saved on every key; a 10 second undo; sending through `smtp.gmail.com:465` with the app password; the hidden copy of step 17 also sends and ends only when nothing is left to send. Database version 13 (tables `outbox` and `outbox_files`, nothing existing changed).
+- **Decisions:** plain text messages only; drafts stay local (never in Gmail's Drafts, so sync still reads only All Mail); the SMTP conversation is written out in `src/smtp.rs` so a failure can be classified by the phase it happened in (no retry once the body started; no answer then means "unsure", and Gmail is asked by `Message-ID` before anything is resent; a "not found" becomes "possibly sent" and waits for you); mail queued for over an hour is held for your answer; Bcc addresses live only in the database column and the SMTP envelope.
+- **Could break:** a duplicate send (only after your own "send again"); the Bcc header leaking (tested at the bytes); the database upgrade (back up first, M19-0); the sender and the hidden copy both thinking the outbox is empty (the copy recounts after letting go of the lock); Gmail's search by `Message-ID` behaving differently from the fake (M19-4a); Windows and Mac file browser details.
+- **Check:** `tests/smtp.rs` (each phase of the conversation), `tests/outbox.rs` (undo, retry, unsure, held, possibly sent, two senders, logs, 50 crash points), `tests/compose.rs` (the screen), unit tests in the new modules and `src/background.rs`; CI on three systems; the real-machine checks.
 
 ## Measuring speed
 

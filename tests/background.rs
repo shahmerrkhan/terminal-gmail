@@ -484,6 +484,8 @@ fn background_old_files_do_not_stop_or_fake_a_new_copy() {
         why: None,
         error: None,
         at: 1,
+        unsent: 0,
+        held: 0,
     };
     fs::write(folder.dir.join(background::STATUS_FILE), old.render()).unwrap();
     let said = folder.start(&server, FREE).unwrap();

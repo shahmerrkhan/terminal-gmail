@@ -68,6 +68,8 @@ pub struct Control {
     refused: Arc<AtomicBool>,
     /// `r` for the thread that sends changes.
     actions_retry: Arc<AtomicBool>,
+    /// The screen queued mail: the thread that sends it should look now.
+    outbox_wake: Arc<AtomicBool>,
 }
 
 impl Control {
@@ -105,6 +107,15 @@ impl Control {
 
     pub fn is_refused(&self) -> bool {
         self.refused.load(Ordering::SeqCst)
+    }
+
+    /// Asks the outbox sender to look now.
+    pub fn wake_outbox(&self) {
+        self.outbox_wake.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_outbox_wake(&self) -> bool {
+        self.outbox_wake.swap(false, Ordering::SeqCst)
     }
 
     pub(crate) fn take_actions_retry(&self) -> bool {

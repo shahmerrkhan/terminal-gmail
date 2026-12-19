@@ -424,6 +424,46 @@ mod tests {
         assert_eq!(before, after);
     }
 
+    #[test]
+    fn rekey_after_the_upgrade_from_12_to_13_keeps_the_outbox() {
+        use crate::store::outbox::{Draft, State};
+        let dir = temp_dir("v12-v13");
+        let (old, new) = (raw_key(), key_from_passphrase("correct horse").unwrap());
+        // A database as step 18 left it: version 12, no outbox tables.
+        {
+            let mut conn = open_keyed(&dir.join(DB), &old).unwrap();
+            crate::store::schema::migrate_up_to(&mut conn, 12).unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 12);
+        }
+        // Step 19 opens it: version 13, then mail waits in the outbox.
+        let account = {
+            let store = Store::open(&dir.join(DB), &old).unwrap();
+            let account = store.ensure_account("a@example.com").unwrap();
+            for n in 0..2 {
+                let mut draft = Draft::blank();
+                draft.to_list = "b@example.com".into();
+                draft.body = format!("waiting {n}");
+                store.outbox_create(account, &draft, 100 + n).unwrap();
+            }
+            account
+        };
+        change_key(&dir, &old, &new, LockMode::Passphrase).unwrap();
+        let store = Store::open(&dir.join(DB), &new).unwrap();
+        let conn = open_keyed(&dir.join(DB), &new).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, i64::from(crate::store::schema::latest_version()));
+        assert_eq!(version, 13);
+        let rows = store.outbox_list(account, &[State::Draft]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.draft.body == "waiting 0"));
+        assert!(rows.iter().any(|r| r.draft.body == "waiting 1"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn rekey_key_mode_file_is_private() {
