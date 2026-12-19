@@ -600,4 +600,7 @@ impl RowSource for TrashSource<'_> {
     fn is_trash(&self) -> bool {
         self.open()
     }
+    fn outbox_store(&self) -> Option<(&crate::store::Store, i64)> {
+        self.base.outbox_store()
+    }
 }

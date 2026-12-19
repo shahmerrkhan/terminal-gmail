@@ -103,7 +103,7 @@ pub struct Compose {
     body: Editor,
     files: Vec<FileInfo>,
     focus: Focus,
-    scroll: [usize; 5],
+    scroll: std::cell::Cell<[usize; 5]>,
     picker: Option<FilePicker>,
     pending: Option<Pending>,
     notice: Option<String>,
@@ -158,7 +158,7 @@ impl Compose {
             body: Editor::lines().with_text(&draft.body),
             files,
             focus: Focus::To,
-            scroll: [0; 5],
+            scroll: std::cell::Cell::new([0; 5]),
             picker: None,
             pending: None,
             notice: None,
@@ -593,7 +593,7 @@ impl Compose {
         }
     }
 
-    pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
         if area.width < 20 || area.height < 8 {
             buf.set_stringn(
                 area.x,
@@ -625,7 +625,7 @@ impl Compose {
             (Focus::Subject, "Subject:", &self.subject),
         ];
         let mut y = area.y + 1;
-        let mut scrolls = self.scroll;
+        let mut scrolls = self.scroll.get();
         for (i, (focus, label, editor)) in fields.iter().enumerate() {
             let style = if self.focus == *focus { FOCUS } else { LABEL };
             buf.set_stringn(
@@ -681,11 +681,9 @@ impl Compose {
         y += 1;
         let bottom = area.y + area.height - 1;
         let body = Rect::new(area.x + 1, y, area.width - 2, bottom.saturating_sub(y));
-        let mut scroll = self.scroll[4];
         self.body
-            .render(body, buf, self.focus == Focus::Body, &mut scroll);
-        self.scroll = scrolls;
-        self.scroll[4] = scroll;
+            .render(body, buf, self.focus == Focus::Body, &mut scrolls[4]);
+        self.scroll.set(scrolls);
         let (line, style) = match (&self.pending, &self.notice) {
             (Some(Pending::Discard), _) => (
                 "Delete this draft? (kept for 14 days)  Enter or y: delete   Esc: keep".to_string(),
