@@ -8,6 +8,7 @@
 pub mod actions;
 pub mod app;
 pub mod edit;
+pub mod filepick;
 pub mod labels;
 pub mod list;
 pub mod reader;
