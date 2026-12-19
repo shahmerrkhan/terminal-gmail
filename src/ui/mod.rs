@@ -7,13 +7,17 @@
 
 pub mod actions;
 pub mod app;
+pub mod attention;
 pub mod compose;
 pub mod edit;
 pub mod filepick;
 pub mod labels;
 pub mod list;
+pub mod loading;
+pub mod onboarding;
 pub mod outbox;
 pub mod reader;
+pub mod settings;
 pub mod setup;
 pub mod sidebar;
 pub mod status;
@@ -28,8 +32,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
+use ratatui::layout::Rect;
 
 use crate::attachments::{TempCopies, content_matches, safe_ending};
+use crate::secrets::AppPassword;
 use crate::store::Store;
 use crate::sync::attachments::{Event as FileEvent, Request};
 use crate::sync::runner::{Control, SyncMsg, SyncStatus};
@@ -54,6 +60,8 @@ pub enum Msg {
 const REFRESH_EVERY: Duration = Duration::from_millis(100);
 /// How often the database is looked at while changes wait to be sent.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// How often the background download's files are looked at.
+const ATTENTION_EVERY: Duration = Duration::from_secs(5);
 /// The screen wakes up once a minute anyway, so dates stay right.
 const IDLE_WAKE: Duration = Duration::from_secs(60);
 
@@ -368,9 +376,60 @@ impl Carry<'_> {
     }
 }
 
+/// What the screen is told besides [`ScreenArgs`].
+#[derive(Default)]
+pub struct Extras {
+    /// Start with the loading page, until the newest mail is readable.
+    pub loading: bool,
+    /// Show the welcome page after the loading page (first run only).
+    pub welcome: bool,
+    /// The data folder: a small file here remembers that the welcome page
+    /// was seen.
+    pub data_dir: Option<PathBuf>,
+    /// What the Settings page shows. Without it `S` does nothing.
+    pub settings: Option<settings::Facts>,
+    /// Tests a new app password with Gmail and saves it if it works.
+    pub replace_password: Option<ReplaceFn>,
+}
+
+/// Tests an app password with Gmail and saves it. Runs on a helper thread.
+pub type ReplaceFn = std::sync::Arc<dyn Fn(&AppPassword) -> Result<(), String> + Send + Sync>;
+
+/// How the screen ended.
+#[derive(Debug)]
+pub enum Exit {
+    Quit,
+    /// The lock is to be changed: the window closes first, because the files
+    /// cannot be changed while it has them open.
+    Lock(crate::passlock::LockChange),
+    /// A new app password was saved: open the window again so that every
+    /// part uses it.
+    Restart,
+    /// `b` on the loading page: the person wants the download to go on in
+    /// the background. The caller starts it after the sync thread has ended.
+    Background,
+}
+
+/// The file that says the welcome page was seen.
+pub const WELCOME_SEEN_FILE: &str = "onboarding.done";
+
+/// What is in front: the inbox, or a page before it.
+enum Front {
+    Inbox,
+    Loading(loading::Loading),
+    Welcome,
+    Settings(Box<settings::Settings>),
+    Attention(attention::Kind),
+}
+
 /// Shows the inbox until the user quits. Gives the terminal back before it
 /// returns, whatever happens.
 pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
+    run_with(args, Extras::default(), rx).map(|_| ())
+}
+
+/// [`run`] with the pages that come before the inbox on the first start.
+pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<Exit, String> {
     let ScreenArgs {
         reader,
         account_id,
@@ -395,6 +454,16 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         copies,
     };
     let mut app = App::new(&address, downloaded);
+    let welcome_file = extras.data_dir.as_ref().map(|d| d.join(WELCOME_SEEN_FILE));
+    let show_welcome =
+        extras.loading && extras.welcome && welcome_file.as_ref().is_some_and(|f| !f.exists());
+    let mut front = if extras.loading {
+        let mut page = loading::Loading::new();
+        page.on_status(status.clone());
+        Front::Loading(page)
+    } else {
+        Front::Inbox
+    };
     let base = StoreSource {
         store: &reader,
         account_id,
@@ -410,6 +479,10 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
     app.set_width(size.width);
     app.resize(size.height, &src);
 
+    let (replaced_tx, replaced_rx) = mpsc::channel::<Result<(), String>>();
+    let data_dir = extras.data_dir.clone().unwrap_or_default();
+    let mut banner: Option<attention::Kind> = None;
+    let mut last_look: Option<Instant> = None;
     let mut pending = false;
     let mut last_refresh = Instant::now();
     let mut first_frame = true;
@@ -417,6 +490,15 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
     let mut seen_version = version(&reader);
     let mut was_waiting = false;
     loop {
+        // The background download's files, now and then. The lock is the
+        // truth; the file only tells what went wrong.
+        if extras.data_dir.is_some()
+            && matches!(front, Front::Inbox)
+            && last_look.is_none_or(|at| at.elapsed() >= ATTENTION_EVERY)
+        {
+            banner = attention::look(&data_dir);
+            last_look = Some(Instant::now());
+        }
         let now_size = screen.size().map_err(|e| e.to_string())?;
         if now_size != size {
             size = now_size;
@@ -427,7 +509,25 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         screen
             .draw(|frame| {
                 let area = frame.area();
-                list::render(&app, area, frame.buffer_mut(), now, list::Zone::Local);
+                match &front {
+                    Front::Inbox => match banner {
+                        Some(kind) if area.height > 3 => {
+                            let (top, rest) = (
+                                Rect::new(area.x, area.y, area.width, 1),
+                                Rect::new(area.x, area.y + 1, area.width, area.height - 1),
+                            );
+                            attention::render_banner(kind, top, frame.buffer_mut());
+                            list::render(&app, rest, frame.buffer_mut(), now, list::Zone::Local);
+                        }
+                        _ => list::render(&app, area, frame.buffer_mut(), now, list::Zone::Local),
+                    },
+                    Front::Loading(page) => page.render(area, frame.buffer_mut()),
+                    Front::Welcome => loading::render_welcome(area, frame.buffer_mut()),
+                    Front::Settings(page) => page.render(area, frame.buffer_mut()),
+                    Front::Attention(kind) => {
+                        attention::render_dialog(*kind, area, frame.buffer_mut());
+                    }
+                }
             })
             .map_err(|e| format!("Could not draw the screen: {e}"))?;
         if first_frame {
@@ -444,12 +544,21 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
             .waiting_changes(account_id)
             .is_ok_and(|(count, _)| count > 0)
             || reader.outbox_counts(account_id).is_ok_and(|c| c.unsent > 0);
-        let wait = if pending {
+        let wait = if matches!(front, Front::Loading(_)) {
+            REFRESH_EVERY
+        } else if matches!(front, Front::Settings(_)) {
+            Duration::from_millis(250)
+        } else if pending {
             REFRESH_EVERY.saturating_sub(last_refresh.elapsed())
         } else if waiting {
             LOOK_EVERY
         } else {
             IDLE_WAKE
+        };
+        let wait = if extras.data_dir.is_some() {
+            wait.min(ATTENTION_EVERY)
+        } else {
+            wait
         };
         let first = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
@@ -471,20 +580,157 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
             match msg {
                 Msg::Quit => {
                     control.quit();
-                    return Ok(());
+                    return Ok(Exit::Quit);
+                }
+                Msg::Input(Event::Key(key)) if !matches!(front, Front::Inbox) => {
+                    let ctrl = key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL);
+                    let code = key.code;
+                    if key.kind == crossterm::event::KeyEventKind::Release {
+                        continue;
+                    }
+                    if ctrl && matches!(code, crossterm::event::KeyCode::Char('c' | 'd')) {
+                        control.quit();
+                        return Ok(Exit::Quit);
+                    }
+                    match &mut front {
+                        Front::Loading(page) => {
+                            if let crossterm::event::KeyCode::Char(c) = code {
+                                match page.key(c) {
+                                    loading::LoadKey::Background => {
+                                        control.quit();
+                                        return Ok(Exit::Background);
+                                    }
+                                    loading::LoadKey::Quit => {
+                                        control.quit();
+                                        return Ok(Exit::Quit);
+                                    }
+                                    loading::LoadKey::Retry => {
+                                        let action =
+                                            app.handle(Input::Key(key), Instant::now(), &src);
+                                        carry.act(&mut app, action);
+                                    }
+                                    loading::LoadKey::None => {}
+                                }
+                            }
+                        }
+                        Front::Welcome => {
+                            if code == crossterm::event::KeyCode::Enter {
+                                if let Some(file) = &welcome_file {
+                                    let _ = crate::background::write_private(file, b"seen");
+                                }
+                                front = Front::Inbox;
+                            }
+                        }
+                        Front::Settings(page) => match page.handle_key(key, Instant::now()) {
+                            settings::Effect::None => {}
+                            settings::Effect::Close => {
+                                front = Front::Inbox;
+                            }
+                            settings::Effect::Quit => {
+                                control.quit();
+                                return Ok(Exit::Quit);
+                            }
+                            settings::Effect::Lock(change) => {
+                                control.quit();
+                                return Ok(Exit::Lock(change));
+                            }
+                            settings::Effect::StartBackground => {
+                                control.quit();
+                                return Ok(Exit::Background);
+                            }
+                            settings::Effect::StopBackground => {
+                                let line = crate::background::stop(
+                                    &data_dir,
+                                    crate::background::default_stop_wait(),
+                                )
+                                .unwrap_or_else(|e| e);
+                                page.set_background_line(line);
+                            }
+                            settings::Effect::Replace(password) => match &extras.replace_password {
+                                Some(replace) => {
+                                    let replace = std::sync::Arc::clone(replace);
+                                    let done = replaced_tx.clone();
+                                    let started = std::thread::Builder::new()
+                                        .name("replace-password".into())
+                                        .spawn(move || {
+                                            let _ = done.send(replace(&password));
+                                        });
+                                    if started.is_err() {
+                                        page.on_replaced(Err("Could not start the test.".into()));
+                                    }
+                                }
+                                None => page.on_replaced(Err(
+                                    "A new app password cannot be set here.".into(),
+                                )),
+                            },
+                        },
+                        Front::Attention(kind) => match code {
+                            crossterm::event::KeyCode::Char('p') if kind.offers_new_password() => {
+                                if let Some(facts) = extras.settings.clone() {
+                                    let line = crate::background::status(&data_dir);
+                                    front = Front::Settings(Box::new(
+                                        settings::Settings::replace_password_first(facts, line),
+                                    ));
+                                }
+                            }
+                            crossterm::event::KeyCode::Char('r') if kind.offers_restart() => {
+                                control.quit();
+                                return Ok(Exit::Background);
+                            }
+                            crossterm::event::KeyCode::Esc
+                            | crossterm::event::KeyCode::Char('q') => {
+                                front = Front::Inbox;
+                                last_look = None;
+                            }
+                            _ => {}
+                        },
+                        Front::Inbox => {}
+                    }
+                }
+                Msg::Input(Event::Key(key))
+                    if key.code == crossterm::event::KeyCode::Char('A')
+                        && !key
+                            .modifiers
+                            .contains(crossterm::event::KeyModifiers::CONTROL)
+                        && key.kind != crossterm::event::KeyEventKind::Release
+                        && app.is_plain_list()
+                        && banner.is_some() =>
+                {
+                    if let Some(kind) = banner {
+                        front = Front::Attention(kind);
+                    }
+                }
+                Msg::Input(Event::Key(key))
+                    if key.code == crossterm::event::KeyCode::Char('S')
+                        && !key
+                            .modifiers
+                            .contains(crossterm::event::KeyModifiers::CONTROL)
+                        && key.kind != crossterm::event::KeyEventKind::Release
+                        && app.is_plain_list()
+                        && extras.settings.is_some() =>
+                {
+                    if let Some(facts) = extras.settings.clone() {
+                        let line = crate::background::status(&data_dir);
+                        front = Front::Settings(Box::new(settings::Settings::new(facts, line)));
+                    }
                 }
                 Msg::Input(Event::Key(key)) => {
                     let action = app.handle(Input::Key(key), Instant::now(), &src);
                     if !carry.act(&mut app, action) {
                         control.quit();
-                        return Ok(());
+                        return Ok(Exit::Quit);
                     }
+                }
+                Msg::Input(Event::Mouse(mouse)) if !matches!(front, Front::Inbox) => {
+                    let _ = mouse;
                 }
                 Msg::Input(Event::Mouse(mouse)) => {
                     let action = app.handle(Input::Mouse(mouse), Instant::now(), &src);
                     if !carry.act(&mut app, action) {
                         control.quit();
-                        return Ok(());
+                        return Ok(Exit::Quit);
                     }
                 }
                 Msg::Attachment(event) => {
@@ -494,7 +740,12 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
                 }
                 Msg::Trash(event) => app.on_trash(event, &src),
                 Msg::Input(_) => {}
-                Msg::Sync(SyncMsg::Status(status)) => app.set_status(status),
+                Msg::Sync(SyncMsg::Status(status)) => {
+                    if let Front::Loading(page) = &mut front {
+                        page.on_status(status.clone());
+                    }
+                    app.set_status(status);
+                }
                 Msg::Sync(SyncMsg::Changed) => pending = true,
                 Msg::Sync(SyncMsg::Restored(msgid)) => app.on_restored(msgid, &src),
                 Msg::Sync(SyncMsg::Ended) => {
@@ -504,6 +755,40 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
                         ));
                     }
                 }
+            }
+        }
+        // The Settings page: hide a shown secret in time, and take the answer
+        // of the app password test.
+        if let Front::Settings(page) = &mut front {
+            page.tick(Instant::now());
+            if let Ok(result) = replaced_rx.try_recv() {
+                let ok = result.is_ok();
+                page.on_replaced(result);
+                if ok {
+                    control.quit();
+                    return Ok(if page.then_background {
+                        Exit::Background
+                    } else {
+                        Exit::Restart
+                    });
+                }
+            }
+        }
+        // The loading page asks the database the inbox's own question. When
+        // enough comes back, the page is done.
+        if let Front::Loading(page) = &mut front {
+            if (pending || !page.is_ready()) && last_refresh.elapsed() >= REFRESH_EVERY {
+                page.on_inbox_count(reader.inbox_count(account_id).unwrap_or(0));
+            }
+            if page.is_ready() {
+                app.refresh(&src);
+                pending = false;
+                last_refresh = Instant::now();
+                front = if show_welcome {
+                    Front::Welcome
+                } else {
+                    Front::Inbox
+                };
             }
         }
         if pending && last_refresh.elapsed() >= REFRESH_EVERY {
@@ -524,7 +809,7 @@ pub fn run(args: ScreenArgs, rx: &Receiver<Msg>) -> Result<(), String> {
         }
     }
     control.quit();
-    Ok(())
+    Ok(Exit::Quit)
 }
 
 /// Hands an address to the system's browser (or mail program). The address

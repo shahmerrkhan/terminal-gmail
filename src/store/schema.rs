@@ -1037,6 +1037,12 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     migrate_with(conn, MIGRATIONS)
 }
 
+/// A database as an older build left it (tests only).
+#[cfg(test)]
+pub(crate) fn migrate_up_to(conn: &mut Connection, version: usize) -> Result<(), StoreError> {
+    migrate_with(conn, &MIGRATIONS[..version])
+}
+
 fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
     // The triggers call it, so it must be there before any write.
     super::preview::register(conn)?;

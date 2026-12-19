@@ -312,7 +312,7 @@ fn unix_now() -> i64 {
 /// a temporary name, then renamed over the real one, so a reader never sees
 /// half a file. The file is never held open between writes (Windows would then
 /// refuse `status` and `stop` while the copy runs).
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -644,7 +644,13 @@ enum Mode {
 /// The key from the keyring, or `None` if there is no keyring (a passphrase
 /// is needed). Reading it in front of the person, in `start`, is also what
 /// lets the Mac Keychain show its permission dialog while someone is looking.
-fn key_from_keyring(keyring: &Keyring) -> Result<Option<DbKey>, SecretsError> {
+///
+/// A passphrase lock (`key.mode`) means the keyring does not hold the key,
+/// even if there is a keyring: the answer is then `None` as well.
+fn key_from_keyring(dir: &Path, keyring: &Keyring) -> Result<Option<DbKey>, SecretsError> {
+    if secrets::read_lock_mode(dir)? == secrets::LockMode::Passphrase {
+        return Ok(None);
+    }
     match secrets::key_from_keyring(&*keyring.database_key()) {
         Ok(key) => Ok(Some(key)),
         Err(SecretsError::KeyringUnavailable) => Ok(None),
@@ -843,26 +849,27 @@ pub fn start(settings: &Settings, input: &mut StartInput<'_>) -> Result<String, 
         );
     }
     // 3. The key. In keyring mode this reads it once, here.
-    let (key, typed) = match key_from_keyring(&settings.keyring).map_err(|e| e.to_string())? {
-        Some(key) => (key, None),
-        None => {
-            if !input.has_terminal {
-                return Err(
-                    "There is no system keyring, so a passphrase protects your mail, and this \
-                     needs a terminal to ask for it. Run it from a terminal."
+    let (key, typed) =
+        match key_from_keyring(&settings.dir, &settings.keyring).map_err(|e| e.to_string())? {
+            Some(key) => (key, None),
+            None => {
+                if !input.has_terminal {
+                    return Err(
+                    "A passphrase protects your mail (there is no system keyring, or you set a \
+                     lock), and this needs a terminal to ask for it. Run it from a terminal."
                         .to_string(),
                 );
-            }
-            let typed = (input.read_passphrase)()?.ok_or("Cancelled.")?;
-            match secrets::key_from_passphrase(&typed) {
-                Ok(key) => (key, Some(typed)),
-                Err(error) => {
-                    wipe(typed);
-                    return Err(error.to_string());
+                }
+                let typed = (input.read_passphrase)()?.ok_or("Cancelled.")?;
+                match secrets::key_from_passphrase(&typed) {
+                    Ok(key) => (key, Some(typed)),
+                    Err(error) => {
+                        wipe(typed);
+                        return Err(error.to_string());
+                    }
                 }
             }
-        }
-    };
+        };
     let result = check_and_spawn(settings, &key, typed.as_deref(), &db_path);
     if let Some(text) = typed {
         wipe(text);
@@ -998,6 +1005,19 @@ pub fn stop_old_copy_before_upgrade(dir: &Path, key: &DbKey) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+/// Before the passphrase lock is changed (the database is copied under a new
+/// key), a running hidden copy is stopped: it holds the writer lock and has
+/// the old key. Mail waiting in the outbox goes with the database and is sent
+/// by the window that opens next. `true` when one was stopped.
+pub fn stop_before_lock_change(dir: &Path) -> bool {
+    match probe(dir) {
+        Ok(Probe::Busy(Some(holder))) if holder.who == Who::Background => {
+            stop(dir, default_stop_wait()).is_ok()
+        }
+        _ => false,
     }
 }
 
@@ -1516,7 +1536,7 @@ fn run_locked(
             return End::Error(ErrorWord::Other);
         }
     };
-    let (key, mode) = match key_from_keyring(keyring) {
+    let (key, mode) = match key_from_keyring(dir, keyring) {
         Ok(Some(key)) => (key, Mode::Keyring),
         Ok(None) => match read_passphrase(stdin, PASSPHRASE_WAIT) {
             Ok(mut text) => {
@@ -1773,6 +1793,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn background_a_passphrase_lock_means_the_keyring_does_not_hold_the_key() {
+        let dir = temp("lockmode");
+        let keyring = Keyring::Folder(dir.join("keys"));
+        // No key.mode: the keyring gives a key (and makes one).
+        assert!(key_from_keyring(&dir, &keyring).unwrap().is_some());
+        // With the lock on, even a working keyring is not asked: the
+        // passphrase is needed.
+        secrets::write_lock_mode(&dir, secrets::LockMode::Passphrase).unwrap();
+        assert!(key_from_keyring(&dir, &keyring).unwrap().is_none());
     }
 
     fn file(state: State) -> StatusFile {

@@ -373,7 +373,7 @@ const HELP: [&str; 17] = [
     "  C R A F O  write, reply, reply all, forward, outbox",
     "  Tab, S-Tab    next, previous tab",
     "  h, l          to the sidebar and back",
-    "  Esc           back to the Inbox",
+    "  Esc, S        back to the Inbox, Settings (S: Shift)",
     "  r, ?, q       connect now, help, quit",
     "Mouse: the wheel scrolls, a click selects.",
     "Hold Shift to select text with the mouse.",
