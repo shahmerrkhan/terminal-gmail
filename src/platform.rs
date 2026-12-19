@@ -6,6 +6,8 @@
 //! * macOS: the same owner and mode checks and the same signals. There is no
 //!   `/run/user` and no `/proc`, so copies go in the data folder, the peak
 //!   memory comes from `getrusage`, and a holder is never reported stopped.
+//! * Detaching a copy of the program (step 17): a new session on Linux and
+//!   macOS, no console on Windows.
 //! * Windows: no owner or mode checks (it has neither). The per-user local
 //!   app data folder is private enough; this is weaker than on the other two.
 //!
@@ -227,4 +229,53 @@ pub fn peak_memory_mb() -> Option<u64> {
     {
         None
     }
+}
+
+/// Windows process creation flags. `std` has no names for them, and no new
+/// crate is added for three numbers.
+#[cfg(windows)]
+mod creation {
+    /// No console at all for the new program.
+    pub const DETACHED_PROCESS: u32 = 0x0000_0008;
+    /// Ctrl-C and Ctrl-Break in the old console do not reach it.
+    pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    /// No console window appears.
+    pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+}
+
+/// Starts `command` so that it outlives this program and the terminal it was
+/// started from (step 17). The caller sets stdin, stdout and stderr.
+///
+/// * Linux and macOS: a new session (`setsid`), so closing the terminal sends
+///   it no hang-up, and SIGHUP is ignored as well. Ignored signals survive the
+///   exec of the new program.
+/// * Windows: no console and its own process group. A launcher that put this
+///   program in a job object (some terminals, ssh) can still end it, because
+///   breaking away from a job is not guaranteed.
+pub fn spawn_detached(command: &mut std::process::Command) -> io::Result<std::process::Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec only `setsid` and `signal` run. Both
+        // are safe to call there and neither allocates.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(
+            creation::DETACHED_PROCESS
+                | creation::CREATE_NEW_PROCESS_GROUP
+                | creation::CREATE_NO_WINDOW,
+        );
+    }
+    command.spawn()
 }
