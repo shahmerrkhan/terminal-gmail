@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use terminal_gmail::lock::{LockError, Who, WriterLock};
+#[cfg(target_os = "linux")]
+use terminal_gmail::lock::LockError;
+use terminal_gmail::lock::{Who, WriterLock};
 use terminal_gmail::sync::runner::Control;
 use terminal_gmail::ui;
 
