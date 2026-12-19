@@ -791,7 +791,7 @@ fn all(total: u32) -> Result<(), String> {
 }
 
 fn verdict(inbox: Option<&InboxNumbers>, startup: Option<&StartupNumbers>) {
-    println!("\nAgainst the targets in PLAN.md (20,000 emails, release build):");
+    println!("\nAgainst the speed targets (20,000 emails, release build):");
     println!("  note    a cold start right after a reboot is measured by hand: see docs/speed.md");
     let line = |what: &str, value: f64, target: f64| {
         let word = if value < target { "met" } else { "MISSED" };
