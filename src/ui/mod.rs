@@ -12,6 +12,7 @@ pub mod edit;
 pub mod filepick;
 pub mod labels;
 pub mod list;
+pub mod outbox;
 pub mod reader;
 pub mod setup;
 pub mod sidebar;
