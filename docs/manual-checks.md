@@ -2,26 +2,33 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## Rename: `tmail` to `tgm` (real machine, no Gmail needed except for the lock check)
+
+### MR-1 (risky: two versions on one data folder) Old command removed, old background copy still reachable
+
+- [ ] Run `cargo install --path . --locked --force`, then remove the old file `~/.cargo/bin/tmail` (the old version must not open the same data folder: the database has migrations). `which tmail` should find nothing and `tgm --version` should print `tgm 0.1.0`.
+- [ ] If a hidden background copy started by the old `tmail` is still running, `tgm background status` should read its lock and status files, and `tgm background stop` should end it. Check this before any other step here.
+
 ## Step 19: send and reply (real Gmail, real machines)
 
 Step 19 sends real mail and upgrades the real database to version 13. None of these steps is run automatically and nothing in the tests touches real Gmail. Use the throwaway account and a second address of yours. Write down counts and times only, never mail text, addresses of other people, a password or a passphrase. Risky ones first; each says which part of the build it checks.
 
 ### M19-0 (risky: opens your real database and upgrades it to version 13) Back up first
 
-- [ ] Before the first start of the step 19 build, **back up your data folder**: close every tmail window, run `tmail background stop`, then copy the whole folder (it holds `mail.db`, the lock and status files) somewhere safe. Do this once, before anything else here.
+- [ ] Before the first start of the step 19 build, **back up your data folder**: close every tgm window, run `tgm background stop`, then copy the whole folder (it holds `mail.db`, the lock and status files) somewhere safe. Do this once, before anything else here.
 - [ ] Start the new build. If a background copy of the old build was running, the new build stops it and says "Stopped the background copy so the database can be upgraded". Check old mail, labels, the queue of changes and the Trash list are all still there.
 - [ ] Start the **old** build once against the upgraded database: it must refuse with a message that says the database is version 13 and changes nothing (copy the folder before and after: same size, same modified time of `mail.db`).
-- [ ] `tmail background status` still works on the upgraded folder. *Affects: migration 13.*
+- [ ] `tgm background status` still works on the upgraded folder. *Affects: migration 13.*
 
 ### M19-4a (risky: a real Gmail search, read only; run before any real send) Does the Message-ID search work?
 
 - [ ] On a mail that is already in the mailbox, take its `Message-ID` from the saved copy and run the search the sender uses: `UID SEARCH X-GM-RAW "rfc822msgid:<that id without the angle brackets>"` on All Mail (found by `\All`). Write down **only the count** (it should be 1) and the shape of the reply (one `* SEARCH` line, then OK). Also try it with the angle brackets, and write down which forms work.
-- [ ] Second half, right after the first real send in M19-1: Gmail kept the exact `Message-ID` that tmail made (count 1 for that id).
+- [ ] Second half, right after the first real send in M19-1: Gmail kept the exact `Message-ID` that tgm made (count 1 for that id).
 - [ ] If either fails, change the unsure check before trusting it. Until then a wrong answer cannot cause a duplicate: "not found" only leads to "Possibly sent", never to a resend. This also checks the shape that `tests/fake_imap` returns for that search. *Affects: the whole unsure check in `src/sync/outbox.rs`.*
 
 ### M19-1 (risky: sends real mail) First send
 
-- [ ] Write a new message with `C` to your own second address, with a Urdu subject and body. It says "Sending in 10 s. Press u to undo." and arrives once. One copy in Sent, no extra copy in All Mail made by tmail. `From` is the account.
+- [ ] Write a new message with `C` to your own second address, with a Urdu subject and body. It says "Sending in 10 s. Press u to undo." and arrives once. One copy in Sent, no extra copy in All Mail made by tgm. `From` is the account.
 - [ ] Compare the real SMTP replies with what `tests/fake_smtp` says (the shapes: the greeting, `235` after login, `250` after the end marker). Write the shapes into `gmail-notes.md`, never text with addresses.
 - [ ] Wrong app password (throwaway account): the message goes to "Needs your attention: Gmail refused the login" and is not retried.
 
@@ -42,13 +49,13 @@ Step 19 sends real mail and upgrades the real database to version 13. None of th
 
 ### M19-5 (risky) A message that waited more than an hour
 
-- [ ] Wi-Fi off, send, leave it for over an hour (or run a build with a shorter test constant), Wi-Fi on, open tmail: the message is "Held, it waited over an hour" and nothing went out. `s` sends it, `x` deletes it, `e` makes it a draft.
+- [ ] Wi-Fi off, send, leave it for over an hour (or run a build with a shorter test constant), Wi-Fi on, open tgm: the message is "Held, it waited over an hour" and nothing went out. `s` sends it, `x` deletes it, `e` makes it a draft.
 
 ### M19-6 Quit with mail waiting (the hidden copy sends)
 
-- [ ] Wi-Fi off, write a reply, send, quit tmail. The quit line says a background copy will send it. `tmail background status` shows "N unsent". Wi-Fi on **within the hour**: the mail goes out without opening tmail, and the hidden copy then ends (the process is gone).
+- [ ] Wi-Fi off, write a reply, send, quit tgm. The quit line says a background copy will send it. `tgm background status` shows "N unsent". Wi-Fi on **within the hour**: the mail goes out without opening tgm, and the hidden copy then ends (the process is gone).
 - [ ] A held or "possibly sent" message does not keep the copy alive: `status` says "N waiting for your OK" and the copy ends.
-- [ ] `tmail background stop` while a message waits: the message stays queued and goes out the next time tmail runs (if it is still under an hour old).
+- [ ] `tgm background stop` while a message waits: the message stays queued and goes out the next time tgm runs (if it is still under an hour old).
 - [ ] The same with the window left open while Wi-Fi comes back: the window sends it.
 
 ### M19-7 Draft safety
@@ -70,7 +77,7 @@ Step 19 sends real mail and upgrades the real database to version 13. None of th
 
 ### M19-11 Passphrase mode
 
-- [ ] With the step 18 passphrase lock: send, quit, and see "Will send next time you open tmail". Reopen with the passphrase and it goes out.
+- [ ] With the step 18 passphrase lock: send, quit, and see "Will send next time you open tgm". Reopen with the passphrase and it goes out.
 - [ ] With the lock off and mail waiting in the outbox, turn the passphrase lock on (Settings, `l`). The window restarts, the outbox is still there, and the mail goes out. Nothing sends from a hidden copy while the lock changes.
 
 ### M19-12 Small windows
@@ -79,17 +86,17 @@ Step 19 sends real mail and upgrades the real database to version 13. None of th
 
 ## Step 18: onboarding, passphrase lock, settings (real machines)
 
-Use the throwaway account and a copy of its data folder. Never write mail text, an address, a password, a passphrase or a key anywhere: counts and wording only. Risky ones first. A "clean user" means an empty data folder (set `TERMINAL_GMAIL_DATA_DIR` to a new folder, and for the keyring a new user or `tmail`'s test keyring variable on a debug build).
+Use the throwaway account and a copy of its data folder. Never write mail text, an address, a password, a passphrase or a key anywhere: counts and wording only. Risky ones first. A "clean user" means an empty data folder (set `TERMINAL_GMAIL_DATA_DIR` to a new folder, and for the keyring a new user or `tgm`'s test keyring variable on a debug build).
 
 ### M18-0 (risky: re-encrypts a database) Set, change and remove the passphrase lock
 
-Affects: the lock (`src/store/rekey.rs`, `src/passlock.rs`). Back up the throwaway data folder first (copy it while no tmail runs).
+Affects: the lock (`src/store/rekey.rs`, `src/passlock.rs`). Back up the throwaway data folder first (copy it while no tgm runs).
 
 - [ ] In Settings (`S`) press `l`, type a passphrase twice. The window closes and reopens. Expected: "The passphrase lock is on."; `key.mode` now says `passphrase`; `mail.db.old` is gone after the reopen (the next open succeeded); the app password is no longer in the keyring (check with the system's keyring viewer: the account slot is empty).
-- [ ] Quit and start `tmail`: it asks for the passphrase; the inbox is the same.
+- [ ] Quit and start `tgm`: it asks for the passphrase; the inbox is the same.
 - [ ] Press `c`, type the old and then a new passphrase twice: same checks, the old passphrase no longer opens it.
 - [ ] Press `x`, type the passphrase: "The passphrase lock is off.", `key.mode` says `keyring`, the app password is back in the keyring, the inbox is the same.
-- [ ] With a background download running (`tmail background start` first, then `S` is read-only for it): the change is refused with the stop hint and nothing changed.
+- [ ] With a background download running (`tgm background start` first, then `S` is read-only for it): the change is refused with the stop hint and nothing changed.
 - [ ] Fill a small test partition so that free space is under the size of `mail.db`: it says how much is needed and changes nothing. Write down the message.
 
 ### M18-1 (risky: sends real login attempts) Wrong app password three times, then the right one
@@ -118,7 +125,7 @@ Affects: setup step 6.
 
 ### M18-6 Loading screen with a big mailbox
 
-- [ ] Time from the password to "Ready" (about 200 conversations readable, or 1,000 messages saved). Compare the top of the inbox with the web: it may differ, because the download order is by arrival. Press `b`: the window closes and `tmail background status` agrees. Write counts and times only into `docs/speed.md`.
+- [ ] Time from the password to "Ready" (about 200 conversations readable, or 1,000 messages saved). Compare the top of the inbox with the web: it may differ, because the download order is by arrival. Press `b`: the window closes and `tgm background status` agrees. Write counts and times only into `docs/speed.md`.
 - [ ] The daily-limit wait message shows on the loading page (use the test limit variables), not a bar that stands still.
 
 ### M18-7 Mac
@@ -135,7 +142,7 @@ Affects: setup step 6.
 
 ### M18-10 Needs attention (login refused)
 
-- [ ] Revoke the app password on the Google page while a background download runs. Open `tmail`: the banner says Gmail refused the saved login. `A`, then `p`: type a new one, it is tested, the download resumes without re-downloading stored mail (the budget ledger does not grow for stored mail).
+- [ ] Revoke the app password on the Google page while a background download runs. Open `tgm`: the banner says Gmail refused the saved login. `A`, then `p`: type a new one, it is tested, the download resumes without re-downloading stored mail (the budget ledger does not grow for stored mail).
 
 ### M18-11 Disk full banner
 
@@ -159,18 +166,18 @@ Affects: setup step 6.
 
 ## Step 17: background download (real machines)
 
-The hidden copy opens your real encrypted database and downloads in the background. None of these steps is run automatically. Use the throwaway account and counts only in notes; never write mail text, a password, a passphrase or a key anywhere. Risky ones first. The commands are `tmail background start | status | stop` (the hidden `tmail background run` is not typed by hand).
+The hidden copy opens your real encrypted database and downloads in the background. None of these steps is run automatically. Use the throwaway account and counts only in notes; never write mail text, a password, a passphrase or a key anywhere. Risky ones first. The commands are `tgm background start | status | stop` (the hidden `tgm background run` is not typed by hand).
 
 ### M17-0 (risky: opens your real database in the background) Start, status, window refusal, stop, resume
 
-Step 17 code first runs against the real database here. Back up the data folder first (copy it while no tmail runs). Keyring mode, a small mailbox that is not downloaded yet.
+Step 17 code first runs against the real database here. Back up the data folder first (copy it while no tgm runs). Keyring mode, a small mailbox that is not downloaded yet.
 
-- [ ] `tmail background start` prints "Background download started (process N)". Close the terminal.
-- [ ] From a new terminal, `tmail background status` shows `Downloading: X of Y emails`. The number grows when you ask again.
-- [ ] Open `tmail`. It shows the saved mail, says the background download is using the mailbox, says your changes are saved and go out after it ends, and names `tmail background stop`. It does not sync.
-- [ ] `tmail background stop` ends it within about 30 seconds ("Stopped. X of Y emails saved").
-- [ ] `tmail background start` again, then compare the megabytes counted in Gmail's download limit before and after: stored mail was not downloaded twice (write down the MB figure and the number of emails).
-- [ ] When it finishes, `tmail background status` says "Finished", the process is gone (`ps`), and `tmail` opens normally and carries on.
+- [ ] `tgm background start` prints "Background download started (process N)". Close the terminal.
+- [ ] From a new terminal, `tgm background status` shows `Downloading: X of Y emails`. The number grows when you ask again.
+- [ ] Open `tgm`. It shows the saved mail, says the background download is using the mailbox, says your changes are saved and go out after it ends, and names `tgm background stop`. It does not sync.
+- [ ] `tgm background stop` ends it within about 30 seconds ("Stopped. X of Y emails saved").
+- [ ] `tgm background start` again, then compare the megabytes counted in Gmail's download limit before and after: stored mail was not downloaded twice (write down the MB figure and the number of emails).
+- [ ] When it finishes, `tgm background status` says "Finished", the process is gone (`ps`), and `tgm` opens normally and carries on.
 
 ### M17-1 (risky: Gmail's download limit) Past the daily limit, and a closed laptop
 
@@ -183,33 +190,33 @@ Use the test limit variables from step 7a (a few MB, a short window) so it does 
 
 On a machine or session with no Secret Service (a bare VM, or a desktop where the keyring is stopped).
 
-- [ ] `tmail background start`: it asks for the passphrase once (hidden). A wrong one is refused in front of you ("did not open your saved mail") and nothing is started.
-- [ ] Type the right one. Close the terminal. From another terminal `tmail background status` shows it still runs.
+- [ ] `tgm background start`: it asks for the passphrase once (hidden). A wrong one is refused in front of you ("did not open your saved mail") and nothing is started.
+- [ ] Type the right one. Close the terminal. From another terminal `tgm background status` shows it still runs.
 - [ ] `ps eww -p <pid>` and `tr '\0' ' ' < /proc/<pid>/cmdline; tr '\0' ' ' < /proc/<pid>/environ` show no passphrase and no app password.
 - [ ] Search the data folder and the log for the passphrase: `grep -r "<a word of it>" <data folder>` finds nothing outside the encrypted `mail.db`.
-- [ ] Open `tmail` while it runs (needs the passphrase, as always): the polite message. `tmail background stop`, then open `tmail`: the saved mail is there.
+- [ ] Open `tgm` while it runs (needs the passphrase, as always): the polite message. `tgm background stop`, then open `tgm`: the saved mail is there.
 
 ### M17-3 Mac
 
-- [ ] `tmail background start` in Terminal: any Keychain dialog appears in front of you, right at `start`, not later with nobody looking. Allow it.
-- [ ] Closing Terminal does not end the copy (`ps -ax | grep "tmail background run"`, or `status`).
+- [ ] `tgm background start` in Terminal: any Keychain dialog appears in front of you, right at `start`, not later with nobody looking. Allow it.
+- [ ] Closing Terminal does not end the copy (`ps -ax | grep "tgm background run"`, or `status`).
 
 ### M17-4 Windows
 
-- [ ] No console window appears when it starts, and none flashes later. Task Manager shows exactly one `tmail.exe` for it (and one more only while a window is open).
+- [ ] No console window appears when it starts, and none flashes later. Task Manager shows exactly one `tgm.exe` for it (and one more only while a window is open).
 - [ ] Closing the console it was started from does not end it.
 - [ ] Also start it from Windows Terminal, and over ssh, then close that window or session: if the copy dies, the launcher put it in a job object (expected on some launchers; write down which ones).
-- [ ] `tmail background stop` works (the copy ends and `status` says Stopped). `status` and `stop` still work while the copy is writing its status file.
+- [ ] `tgm background stop` works (the copy ends and `status` says Stopped). `status` and `stop` still work while the copy is writing its status file.
 - [ ] Credential Manager is read without a prompt.
 - [ ] After `stop`, the data folder can be deleted/moved (no file stays open).
 
 ### M17-5 Linux: logging out
 
-- [ ] Start it, log out of the desktop session and back in: the copy is gone (not promised to survive); `tmail background status` says "stopped unexpectedly"; `start` carries on. (In keyring mode the copy may also report that the keyring could not be opened: write down which.)
+- [ ] Start it, log out of the desktop session and back in: the copy is gone (not promised to survive); `tgm background status` says "stopped unexpectedly"; `start` carries on. (In keyring mode the copy may also report that the keyring could not be opened: write down which.)
 
 ### M17-6 Status text and the window message, on each system
 
-- [ ] `tmail background status` when never started, running, waiting, stopped, finished: the sentences make sense and carry no mail text.
+- [ ] `tgm background status` when never started, running, waiting, stopped, finished: the sentences make sense and carry no mail text.
 - [ ] The window's message while the copy runs reads well (what is happening, what happens to your changes, what to type).
 
 ### M17-7 (risky: disk) Nearly full disk
@@ -219,22 +226,22 @@ On a machine or session with no Secret Service (a bare VM, or a desktop where th
 
 ## Step 16: three systems and release (real machines)
 
-The command is now `tmail` (the program file used to be `terminal-gmail`). The package, keyring name and data folder keep the old name. **After step 16, every command below that says `terminal-gmail` as a program means `tmail`**; the old build in the step 14b section is still called `terminal-gmail`. Counts and wording only in notes; never write mail text, a password or a key anywhere.
+The command is now `tgm` (the program file used to be `terminal-gmail`). The package, keyring name and data folder keep the old name. **After step 16, every command below that says `terminal-gmail` as a program means `tgm`**; the old build in the step 14b section is still called `terminal-gmail`. Counts and wording only in notes; never write mail text, a password or a key anywhere.
 
 ### M16-0 (risky: opens your real database under the new name) The rename lost nothing
 
 Do this on your Linux machine before anything else in step 16, with the build from this step, after the step 14b backup (M0) exists.
 
-- [ ] Build with `cargo build --release` and check the file `release/tmail` exists (and `release/terminal-gmail` does not).
-- [ ] Run `tmail --version`: it prints `tmail 0.1.0`. `tmail --help` shows `tmail` in every example.
-- [ ] Run `tmail`: it opens the app straight away, with no new login and no passphrase prompt that you did not have before. Same keyring entry (`terminal-gmail`), same data folder, same mail.
-- [ ] Time to the first screen is still within the step 15 target (`tmail bench startup`, release build).
+- [ ] Build with `cargo build --release` and check the file `release/tgm` exists (and `release/terminal-gmail` does not).
+- [ ] Run `tgm --version`: it prints `tgm 0.1.0`. `tgm --help` shows `tgm` in every example.
+- [ ] Run `tgm`: it opens the app straight away, with no new login and no passphrase prompt that you did not have before. Same keyring entry (`terminal-gmail`), same data folder, same mail.
+- [ ] Time to the first screen is still within the step 15 target (`tgm bench startup`, release build).
 
 ### M16-1 Fresh install from the download, following only the README
 
 On each system, on a clean user (or a virtual machine), use only the README, from the draft release's files. Use the throwaway Gmail account.
 
-- [ ] Linux: download, check with `sha256sum`, unpack, copy to `~/.local/bin`, run `tmail`. Note the Linux version used (the file is built on Ubuntu 22.04).
+- [ ] Linux: download, check with `sha256sum`, unpack, copy to `~/.local/bin`, run `tgm`. Note the Linux version used (the file is built on Ubuntu 22.04).
 - [ ] Mac, Apple chip: same, including the "Open Anyway" steps. Did the program start at all (an Apple chip needs at least an ad-hoc signature)? Did every README step match what you saw?
 - [ ] Mac, Intel chip (or a Mac that can run it): same. CI only built this one, it did not run it.
 - [ ] Windows: same, including the SmartScreen "Run anyway" steps and the `Unblock-File` command.
@@ -246,27 +253,27 @@ On each system, on a clean user (or a virtual machine), use only the README, fro
 - [ ] Linux terminal: click a mail, a tab and a sidebar label; scroll the list with the wheel.
 - [ ] Mac Terminal and iTerm2: the same.
 - [ ] Windows Terminal: the same. Also the old console window (`cmd.exe` outside Windows Terminal): note what works. The keyboard must work in all.
-- [ ] Windows, both Windows Terminal and the old console window: quit with `q`, then end tmail with Ctrl-C on a second run. Each time the cursor is back, the normal screen is back (no leftover tmail screen), and clicking in the window does not type junk. CI cannot check this: it has no real console, so the escape-code asserts in `ui::terminal` tests are skipped on Windows.
+- [ ] Windows, both Windows Terminal and the old console window: quit with `q`, then end tgm with Ctrl-C on a second run. Each time the cursor is back, the normal screen is back (no leftover tgm screen), and clicking in the window does not type junk. CI cannot check this: it has no real console, so the escape-code asserts in `ui::terminal` tests are skipped on Windows.
 
 ### M16-3 Keyring
 
 - [ ] Mac: after installing a second build over the first, does the Keychain ask for permission? (Expected: it may, because the program is not signed.) Is the README's note true?
 - [ ] Windows: the key shows in Credential Manager as `terminal-gmail`; no prompt.
-- [ ] Linux without a Secret Service (for example a bare VM): `tmail` says so and asks for a passphrase; the passphrase works on the next start.
+- [ ] Linux without a Secret Service (for example a bare VM): `tgm` says so and asks for a passphrase; the passphrase works on the next start.
 
 ### M16-4 Windows attachments
 
 - [ ] Open an attachment (a small PDF in the throwaway account). The viewer opens it, and the copy is under `%LOCALAPPDATA%\terminal-gmail\data\open-tmp\`.
-- [ ] Quit tmail with the viewer still open on the copy. tmail must not crash. Close the viewer, start tmail again: the copy is gone.
-- [ ] Quit tmail normally: the folder of copies is gone.
-- [ ] Press Ctrl-C and close the console window while tmail runs: the copies are gone at the next start at the latest, and a second tmail starts normally (no stuck lock).
+- [ ] Quit tgm with the viewer still open on the copy. tgm must not crash. Close the viewer, start tgm again: the copy is gone.
+- [ ] Quit tgm normally: the folder of copies is gone.
+- [ ] Press Ctrl-C and close the console window while tgm runs: the copies are gone at the next start at the latest, and a second tgm starts normally (no stuck lock).
 
 ### M16-5 Mac attachments and files
 
 - [ ] Open an attachment: the copy is under `~/Library/Application Support/terminal-gmail/open-tmp/` and is removed on quit.
 - [ ] The folder of copies and the data folder are only readable by you (`ls -ld` shows `drwx------` for the copies folder).
-- [ ] Close the Terminal window while tmail runs: the lock is freed (start `tmail` again).
-- [ ] macOS: end a running `tmail watch` from outside with `kill -STOP <pid>`, then start `tmail` again. Only the plain "busy" message shows (the "suspended" hint with the `kill -CONT` line is Linux only: macOS cannot read another process's state). Then `kill -CONT <pid>` and `kill <pid>`. Also checks the hang-up watch: close the Terminal window with the red button and confirm no `tmail` process is left spinning (`ps`, `top`).
+- [ ] Close the Terminal window while tgm runs: the lock is freed (start `tgm` again).
+- [ ] macOS: end a running `tgm watch` from outside with `kill -STOP <pid>`, then start `tgm` again. Only the plain "busy" message shows (the "suspended" hint with the `kill -CONT` line is Linux only: macOS cannot read another process's state). Then `kill -CONT <pid>` and `kill <pid>`. Also checks the hang-up watch: close the Terminal window with the red button and confirm no `tgm` process is left spinning (`ps`, `top`).
 
 ## Before the first real run of the step 14b build
 

@@ -1,4 +1,4 @@
-//! Step 17: the background download, with the real `tmail` program started as
+//! Step 17: the background download, with the real `tgm` program started as
 //! the hidden copy and the Gmail-like fake behind a local socket. No real
 //! mailbox, keyring or database is touched: every test has its own temporary
 //! folder (the default one, so file modes are real) and its own keyring
@@ -223,14 +223,14 @@ impl Folder {
         env.extend(limits.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         Settings {
             dir: self.dir.clone(),
-            exe: PathBuf::from(env!("CARGO_BIN_EXE_tmail")),
+            exe: PathBuf::from(env!("CARGO_BIN_EXE_tgm")),
             keyring: self.keyring.clone(),
             env,
             wait: Duration::from_secs(30),
         }
     }
 
-    /// Starts the copy the way `tmail background start` does, typing the test
+    /// Starts the copy the way `tgm background start` does, typing the test
     /// passphrase if one is asked for.
     fn start(&self, server: &Server, limits: &[(&str, &str)]) -> Result<String, String> {
         let mut ask = || Ok(Some(PASSPHRASE.to_string()));
@@ -386,8 +386,8 @@ fn background_start_while_the_window_holds_the_lock_names_the_window_at_once() {
     let _window = WriterLock::acquire(&folder.dir, Who::Sync).unwrap();
     let began = Instant::now();
     let said = folder.start(&server, FREE).unwrap_err();
-    assert!(said.contains("A tmail window is syncing"), "{said}");
-    assert!(said.contains("tmail background start"), "{said}");
+    assert!(said.contains("A tgm window is syncing"), "{said}");
+    assert!(said.contains("tgm background start"), "{said}");
     assert!(began.elapsed() < Duration::from_secs(5), "it waited");
     assert_eq!(server.accepted(), 0);
     assert!(folder.status().is_none());
@@ -424,7 +424,7 @@ fn background_the_window_is_told_the_download_runs_and_how_to_stop_it() {
         text.contains("changes are saved and go out after"),
         "{text}"
     );
-    assert!(text.contains("tmail background stop"), "{text}");
+    assert!(text.contains("tgm background stop"), "{text}");
     control.quit();
     assert!(waiter.join().unwrap().is_none());
 }
@@ -829,8 +829,8 @@ fn background_the_copy_is_in_its_own_session_and_ignores_a_hangup() {
 // The commands, as typed
 // ---------------------------------------------------------------------------
 
-fn tmail(dir: &Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_tmail"))
+fn tgm(dir: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_tgm"))
         .args(args)
         .env("TERMINAL_GMAIL_DATA_DIR", dir)
         .env(background::TEST_KEYRING_VARIABLE, "none")
@@ -842,23 +842,23 @@ fn tmail(dir: &Path, args: &[&str]) -> std::process::Output {
 #[test]
 fn background_the_commands_print_plain_lines() {
     let folder = passphrase_folder("cli");
-    let out = tmail(&folder.dir, &["background", "status"]);
+    let out = tgm(&folder.dir, &["background", "status"]);
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         text.starts_with("No background download is running."),
         "{text}"
     );
-    let out = tmail(&folder.dir, &["background", "stop"]);
+    let out = tgm(&folder.dir, &["background", "stop"]);
     assert!(out.status.success());
     // No keyring and no terminal: `start` refuses and says why.
-    let out = tmail(&folder.dir, &["background", "start"]);
+    let out = tgm(&folder.dir, &["background", "start"]);
     assert!(!out.status.success());
     let text = String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("needs a terminal"), "{text}");
     // No saved mail yet.
     let empty = temp_dir("cli-empty");
-    let out = tmail(&empty, &["background", "start"]);
+    let out = tgm(&empty, &["background", "start"]);
     let text = String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("There is no saved mail yet"), "{text}");
     let _ = fs::remove_dir_all(&empty);
@@ -867,12 +867,9 @@ fn background_the_commands_print_plain_lines() {
 #[test]
 fn background_the_help_names_the_commands_and_hides_the_hidden_one() {
     let folder = passphrase_folder("help");
-    let out = tmail(&folder.dir, &["--help"]);
+    let out = tgm(&folder.dir, &["--help"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.contains("tmail background start|stop|status"),
-        "{text}"
-    );
+    assert!(text.contains("tgm background start|stop|status"), "{text}");
     assert!(text.contains("background start"), "{text}");
     assert!(!text.contains("background run"), "{text}");
 }

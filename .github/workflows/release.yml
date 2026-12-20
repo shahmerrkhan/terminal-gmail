@@ -1,4 +1,4 @@
-# Builds the tmail downloads and puts them on a DRAFT, PRE-RELEASE GitHub
+# Builds the tgm downloads and puts them on a DRAFT, PRE-RELEASE GitHub
 # Release. It runs only when a version tag such as v0.1.0 is pushed, never on
 # a branch push or a pull request. Nothing is public until the draft is
 # opened by hand and published.
@@ -93,7 +93,7 @@ jobs:
         run: |
           ext=""
           if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
-          "target/${{ matrix.target }}/release/tmail${ext}" --version
+          "target/${{ matrix.target }}/release/tgm${ext}" --version
 
       # The Intel Mac program is built on an Apple Silicon runner. It may or
       # may not be able to run here, so a failed start is only a warning.
@@ -101,19 +101,19 @@ jobs:
         if: matrix.target == 'x86_64-apple-darwin'
         shell: bash
         run: |
-          file "target/${{ matrix.target }}/release/tmail" | tee kind.txt
+          file "target/${{ matrix.target }}/release/tgm" | tee kind.txt
           grep -q "x86_64" kind.txt
-          arch -x86_64 "target/${{ matrix.target }}/release/tmail" --version \
+          arch -x86_64 "target/${{ matrix.target }}/release/tgm" --version \
             || echo "::warning::The Intel Mac program could not be started on this runner (no Rosetta?). It was built, but not run."
 
       - name: Pack
         shell: bash
         run: |
-          name="tmail-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="tgm-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/${name}"
           ext=""
           if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
-          cp "target/${{ matrix.target }}/release/tmail${ext}" "dist/${name}/"
+          cp "target/${{ matrix.target }}/release/tgm${ext}" "dist/${name}/"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/${name}/"
           cd dist
           if [ "${{ runner.os }}" = "Windows" ]; then
@@ -148,14 +148,14 @@ jobs:
       - name: Checksums
         run: |
           cd files
-          sha256sum tmail-* > SHA256SUMS.txt
+          sha256sum tgm-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           test "$(wc -l < SHA256SUMS.txt)" -eq 4
 
       - name: Release notes
         run: |
           cat > notes.md <<'NOTES'
-          First test release of tmail, a Gmail app for the terminal.
+          First test release of tgm, a Gmail app for the terminal.
 
           **This is a pre-release.** The guided way to connect your Gmail account is not built yet. For now the first start asks for a Gmail app password in a few plain steps. Read the README before you try it.
 
@@ -167,10 +167,10 @@ jobs:
 
           Pick the file for your system:
 
-          - Linux: `tmail-...-x86_64-unknown-linux-gnu.tar.gz`
-          - Mac with an Intel chip: `tmail-...-x86_64-apple-darwin.tar.gz`
-          - Mac with an Apple chip (M1 and newer): `tmail-...-aarch64-apple-darwin.tar.gz`
-          - Windows: `tmail-...-x86_64-pc-windows-msvc.zip`
+          - Linux: `tgm-...-x86_64-unknown-linux-gnu.tar.gz`
+          - Mac with an Intel chip: `tgm-...-x86_64-apple-darwin.tar.gz`
+          - Mac with an Apple chip (M1 and newer): `tgm-...-aarch64-apple-darwin.tar.gz`
+          - Windows: `tgm-...-x86_64-pc-windows-msvc.zip`
 
           To check a download, compare it with `SHA256SUMS.txt` (the README shows how).
           NOTES
@@ -184,5 +184,5 @@ jobs:
             --verify-tag \
             --draft \
             --prerelease \
-            --title "tmail ${GITHUB_REF_NAME} (pre-release)" \
+            --title "tgm ${GITHUB_REF_NAME} (pre-release)" \
             --notes-file notes.md

@@ -4,7 +4,7 @@ A short tour of what changed and why, to read next to the code.
 
 ## The rule
 
-A draft or an unsent message is never lost, and a message is never sent twice by tmail on its own. So the state is saved **before** the network step and changed only **after** an answer, and a row is never deleted because of an error.
+A draft or an unsent message is never lost, and a message is never sent twice by tgm on its own. So the state is saved **before** the network step and changed only **after** an answer, and a row is never deleted because of an error.
 
 ## Where things live
 
@@ -30,7 +30,7 @@ When a message is sent, `raw` and the file contents are emptied in the same tran
 - S33 A queued message older than an hour is held on every pass of the sender, not only at start, so mail that waited offline is never sent by surprise.
 - S34 Keys: `C` write, `R` reply, `A` reply all, `F` forward, `O` Drafts and Outbox, `u` undo right after sending. In the writing screen: `Ctrl-S` send, `Esc` save and close, `Ctrl-O` attach, `Ctrl-U` remove the last file, `Ctrl-D` delete.
 - S35 Replying to a message you sent yourself goes to the people it went to.
-- S36 The hidden copy is started after the window has ended (so the writer lock is free), only in keyring mode; with a passphrase the quit line says it will go out next time tmail opens.
+- S36 The hidden copy is started after the window has ended (so the writer lock is free), only in keyring mode; with a passphrase the quit line says it will go out next time tgm opens.
 - S37 A login refusal by Gmail makes that message "needs your attention" (not retried).
 - S38 The 24 hour give-up counts queued and unsure messages; since queued mail is held after an hour, in practice it applies to unsure ones.
 

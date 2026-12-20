@@ -1,4 +1,4 @@
-//! The speed test (`tmail bench ...`). Release builds only count.
+//! The speed test (`tgm bench ...`). Release builds only count.
 //!
 //! It makes an encrypted fake mailbox in a temporary folder, measures the
 //! inbox screen's code against it (the real queries, the real key handling
@@ -39,14 +39,14 @@ const ADDRESS: &str = "bench@example.test";
 const ACCOUNT: i64 = 1;
 
 pub const HELP: &str = "\
-       tmail bench generate [N]   Make a fake mailbox of N messages (default 20,000)
+       tgm bench generate [N]   Make a fake mailbox of N messages (default 20,000)
                                            and time it, with and without the summary triggers.
-       tmail bench startup [N]    Start to first screen, 10 runs.
-       tmail bench inbox [N]      Open, scroll and refresh, alone and while
+       tgm bench startup [N]    Start to first screen, 10 runs.
+       tgm bench inbox [N]      Open, scroll and refresh, alone and while
                                            mail is being written. Also peak memory.
-       tmail bench sync [N]       First sync against the fake server (our own work). The
+       tgm bench sync [N]       First sync against the fake server (our own work). The
                                            fake lives in the tests, so this prints the command.
-       tmail bench all [N]        generate, startup and inbox, then a verdict against the
+       tgm bench all [N]        generate, startup and inbox, then a verdict against the
                                            targets. Not sync: see `bench sync`.";
 
 /// The first-sync speed test needs the fake Gmail server, which only exists

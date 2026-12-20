@@ -99,7 +99,7 @@ pub fn install_panic_hook() {
             // Not `eprintln!`: it panics if the terminal is gone.
             let _ = writeln!(
                 io::stderr(),
-                "tmail crashed at {place}. The log file has the place; it holds no mail text."
+                "tgm crashed at {place}. The log file has the place; it holds no mail text."
             );
         }
     }));

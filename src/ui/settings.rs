@@ -410,7 +410,7 @@ impl Settings {
             if self.lock_on() {
                 "                      w show or hide    c change    x remove"
             } else {
-                "                      l turn on (asks for it every time tmail opens)"
+                "                      l turn on (asks for it every time tgm opens)"
             },
             dim,
         )));
@@ -529,7 +529,7 @@ mod tests {
             app_password: AppPassword::from_typed("abcdefghijklmnop").unwrap(),
             passphrase: passphrase.map(|p| Passphrase::new(p).unwrap()),
             keyring,
-            folder: PathBuf::from("/data/tmail"),
+            folder: PathBuf::from("/data/terminal-gmail"),
         }
     }
 
@@ -705,7 +705,7 @@ mod tests {
     fn settings_shows_where_the_data_is_and_the_background_line() {
         let page = Settings::new(facts(None, true), "Downloading: 5 of 9 emails.".into());
         let screen = text(&page);
-        assert!(screen.contains("/data/tmail"));
+        assert!(screen.contains("/data/terminal-gmail"));
         assert!(screen.contains("Downloading: 5 of 9 emails."));
         assert!(screen.contains("me@example.test"));
     }

@@ -34,14 +34,14 @@ use terminal_gmail::{logging, ui, ui::setup};
 const DATA_DIR_VARIABLE: &str = "TERMINAL_GMAIL_DATA_DIR";
 
 const HELP: &str = "\
-tmail - Gmail in your terminal
+tgm - Gmail in your terminal
 
-Usage: tmail [OPTION]
-       tmail diagnose [--write | --changes [SECONDS] | --labels]
-       tmail import <mbox file> [--apply]
-       tmail watch [SECONDS]
-       tmail background start|stop|status
-       tmail bench generate|startup|inbox|sync|all [N]
+Usage: tgm [OPTION]
+       tgm diagnose [--write | --changes [SECONDS] | --labels]
+       tgm import <mbox file> [--apply]
+       tgm watch [SECONDS]
+       tgm background start|stop|status
+       tgm bench generate|startup|inbox|sync|all [N]
 
 Commands:
   diagnose           Check what Gmail supports. Prints no mail content.
@@ -67,7 +67,7 @@ Commands:
                      only.
 
   background start   Keep the first download going with this window closed. A hidden
-                     copy of tmail downloads into the same saved mail, with the same
+                     copy of tgm downloads into the same saved mail, with the same
                      daily limit, and ends by itself when the first download is
                      complete. With no system keyring it asks for your passphrase once
                      (hidden) and keeps it in memory until it ends. Close the
@@ -78,7 +78,7 @@ Commands:
 
   bench              Speed test with a made-up mailbox in a temporary folder, deleted at
                      the end. Uses its own throwaway key, never yours. Use a release
-                     build. See `tmail bench` for the parts.
+                     build. See `tgm bench` for the parts.
 
 Options:
   -V, --version  Print the version
@@ -134,7 +134,7 @@ fn main() -> ExitCode {
             apply: true,
         }),
         ["-V" | "--version"] => {
-            println!("tmail {}", env!("CARGO_PKG_VERSION"));
+            println!("tgm {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         ["-h" | "--help"] => {
@@ -363,7 +363,7 @@ fn open_with_lock(db_path: &Path) -> Result<(Store, DbKey, KeyMode, Option<Passp
         let dir = db_path.parent().unwrap_or(Path::new("."));
         passlock::delete_local_copy(dir).map_err(|e| format!("Could not delete it: {e}"))?;
         log::info!("lock: the local copy was deleted after a forgotten passphrase");
-        return Err("The local copy was deleted. Start tmail again to set up.".into());
+        return Err("The local copy was deleted. Start tgm again to set up.".into());
     }
     Err("Nothing was changed.".into())
 }
@@ -427,7 +427,7 @@ fn start(dir: &Path, restart_with: Option<Passphrase>) -> Result<Next, String> {
     // In the background the screen could not use the terminal: the program
     // would be stopped, or fight the shell for it. Say so before the lock.
     if std::io::stdin().is_terminal() && !ui::in_foreground() {
-        return Err("tmail must run in the foreground (without `&`).".into());
+        return Err("tgm must run in the foreground (without `&`).".into());
     }
     // The screen needs a real terminal. Without one (a pipe, a script) the
     // app keeps its old text behaviour.
@@ -781,7 +781,7 @@ fn open_screen(
     match result? {
         ui::Exit::Quit => {
             // The window has ended and let go of the writer lock. Mail still
-            // waiting goes out through the hidden copy, or next time tmail
+            // waiting goes out through the hidden copy, or next time tgm
             // opens. Only a real quit: a lock change or a restart must not
             // start a copy that would hold the database.
             match background::after_quit(dir, &lock_key) {
@@ -792,7 +792,7 @@ fn open_screen(
                     if n == 1 { "it" } else { "them" }
                 ),
                 background::Outgoing::NextTime(n) => println!(
-                    "{n} message{} still waiting to send. {} will go out next time you open tmail.",
+                    "{n} message{} still waiting to send. {} will go out next time you open tgm.",
                     if n == 1 { " is" } else { "s are" },
                     if n == 1 { "It" } else { "They" }
                 ),
@@ -869,7 +869,7 @@ fn replace_password(dir: &Path, address: String, key: DbKey, mode: KeyMode) -> u
     })
 }
 
-/// Starts the hidden download with the same checks as `tmail background
+/// Starts the hidden download with the same checks as `tgm background
 /// start`. The passphrase of this session (if there is a lock) goes to it
 /// through the pipe, never by command line or environment.
 fn hand_over_to_background(dir: &Path, passphrase: Option<&Passphrase>) -> Result<(), String> {
@@ -1165,7 +1165,7 @@ fn run_diagnose(dir: &Path, write: bool) -> Result<(), String> {
         address, password, ..
     }) = saved
     else {
-        return Err("No saved login yet. Run tmail once and log in first.".into());
+        return Err("No saved login yet. Run tgm once and log in first.".into());
     };
     let runtime = new_runtime()?;
     runtime.block_on(async {
@@ -1187,7 +1187,7 @@ fn run_diagnose_labels(dir: &Path) -> Result<(), String> {
         address, password, ..
     }) = saved
     else {
-        return Err("No saved login yet. Run tmail once and log in first.".into());
+        return Err("No saved login yet. Run tgm once and log in first.".into());
     };
     let runtime = new_runtime()?;
     runtime.block_on(async {
@@ -1213,7 +1213,7 @@ fn run_diagnose_changes(dir: &Path, seconds: Option<u64>) -> Result<(), String> 
         address, password, ..
     }) = saved
     else {
-        return Err("No saved login yet. Run tmail once and log in first.".into());
+        return Err("No saved login yet. Run tgm once and log in first.".into());
     };
     let window = seconds.map_or(
         diagnose_changes::DEFAULT_WINDOW,
@@ -1292,7 +1292,7 @@ fn run_watch(dir: &Path, seconds: Option<u64>) -> Result<(), String> {
         address, password, ..
     }) = saved
     else {
-        return Err("No saved login yet. Run tmail once and log in first.".into());
+        return Err("No saved login yet. Run tgm once and log in first.".into());
     };
     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
     let runtime = new_runtime()?;
@@ -1480,7 +1480,7 @@ fn run_import(dir: &Path, path: &Path, apply: bool) -> Result<(), String> {
         address, password, ..
     }) = saved
     else {
-        return Err("No saved login yet. Run tmail once and log in first.".into());
+        return Err("No saved login yet. Run tgm once and log in first.".into());
     };
     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
     // Reading the headers counts against the daily download limit.

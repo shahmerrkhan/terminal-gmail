@@ -1,4 +1,4 @@
-//! `tmail diagnose --changes` (step 8-0): looks at how real Gmail
+//! `tgm diagnose --changes` (step 8-0): looks at how real Gmail
 //! answers `CHANGEDSINCE` and `IDLE`, so the fake server for step 8a copies
 //! real shapes.
 //!
