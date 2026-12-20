@@ -2408,6 +2408,7 @@ dependencies = [
  "mail-parser",
  "open",
  "ratatui",
+ "ring",
  "rusqlite",
  "rustls",
  "tokio",

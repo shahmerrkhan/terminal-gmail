@@ -49,6 +49,23 @@ impl Index {
         self.mails.len()
     }
 
+    /// Every mail ID held (for saving and reconciling).
+    pub fn mail_ids(&self) -> Vec<u64> {
+        self.mails.keys().copied().collect()
+    }
+
+    /// Every mail held: ID, conversation, words in order (for saving).
+    pub fn mails(&self) -> impl Iterator<Item = (u64, u64, &[String])> {
+        self.mails
+            .iter()
+            .map(|(id, m)| (*id, m.thrid, m.words.as_slice()))
+    }
+
+    /// Every conversation date held (for saving).
+    pub fn dates(&self) -> impl Iterator<Item = (u64, i64)> {
+        self.dates.iter().map(|(t, d)| (*t, *d))
+    }
+
     pub fn has_mail(&self, msgid: u64) -> bool {
         self.mails.contains_key(&msgid)
     }

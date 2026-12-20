@@ -78,6 +78,29 @@ pub struct Store {
     conn: Connection,
 }
 
+/// What the search index needs to know about one mail, without its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchStamp {
+    pub gm_msgid: u64,
+    pub gm_thrid: u64,
+    pub body_state: i64,
+    /// Not removed and not waiting to be trashed.
+    pub shown: bool,
+    pub body_empty: bool,
+}
+
+/// The text of one mail, for the search index. Never log it.
+#[derive(Debug, Clone)]
+pub struct SearchText {
+    pub gm_msgid: u64,
+    pub subject: String,
+    pub from_addr: String,
+    pub to_addr: String,
+    pub cc_addr: String,
+    pub body_text: String,
+    pub body_html: String,
+}
+
 impl Store {
     /// Opens the database at `path`, making it if it does not exist yet, and
     /// brings it up to the latest layout.
@@ -142,6 +165,107 @@ impl Store {
             "PRAGMA query_only = OFF; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;",
         )?;
         Ok(store)
+    }
+
+    /// One cheap pass over all mail of an account for the search index: no
+    /// text, only IDs and states. `shown` is false for mail that is removed
+    /// or waiting to be trashed.
+    pub fn search_stamps(&self, account_id: i64) -> Result<Vec<SearchStamp>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT gm_msgid, gm_thrid, body_state, removed_at IS NULL AND pending_trashed = 0,
+                    body_text = '' AND body_html = ''
+             FROM messages WHERE account_id = ?1",
+        )?;
+        let rows = stmt.query_map([account_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, thrid, body_state, shown, body_empty) = row?;
+            let (Some(gm_msgid), Some(gm_thrid)) = (
+                messages::gmail_id_from_i64(id),
+                messages::gmail_id_from_i64(thrid),
+            ) else {
+                continue;
+            };
+            out.push(SearchStamp {
+                gm_msgid,
+                gm_thrid,
+                body_state,
+                shown,
+                body_empty,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The text of some mails, for indexing. Never log it.
+    pub fn search_texts(
+        &self,
+        account_id: i64,
+        ids: &[u64],
+    ) -> Result<Vec<SearchText>, StoreError> {
+        let ids: Vec<i64> = ids
+            .iter()
+            .filter_map(|id| messages::gmail_id_to_i64(*id).ok())
+            .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; ids.len()].join(",");
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT gm_msgid, subject, from_addr, to_addr, cc_addr, body_text, body_html
+             FROM messages WHERE account_id = ? AND gm_msgid IN ({marks})"
+        ))?;
+        let mut args: Vec<i64> = vec![account_id];
+        args.extend(ids);
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                SearchText {
+                    gm_msgid: 0,
+                    subject: row.get(1)?,
+                    from_addr: row.get(2)?,
+                    to_addr: row.get(3)?,
+                    cc_addr: row.get(4)?,
+                    body_text: row.get(5)?,
+                    body_html: row.get(6)?,
+                },
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, mut text) = row?;
+            if let Some(id) = messages::gmail_id_from_i64(id) {
+                text.gm_msgid = id;
+                out.push(text);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The newest date of every conversation, as the list keeps it.
+    pub fn thread_dates(&self, account_id: i64) -> Result<Vec<(u64, i64)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT gm_thrid, last_date FROM threads WHERE account_id = ?1")?;
+        let rows = stmt.query_map([account_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, date) = row?;
+            if let Some(id) = messages::gmail_id_from_i64(id) {
+                out.push((id, date));
+            }
+        }
+        Ok(out)
     }
 
     pub fn schema_version(&self) -> Result<u32, StoreError> {
