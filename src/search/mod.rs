@@ -1,9 +1,10 @@
 //! Search over stored mail. This step holds the query parser, the word
-//! splitter and the in-memory index; nothing here reads mail, touches the
-//! store, or logs.
+//! splitter, the in-memory index and the query runner. Only the runner reads
+//! the store (conversation rows); nothing here logs query text.
 
 pub mod index;
 pub mod query;
+pub mod run;
 pub mod words;
 
 pub use query::{

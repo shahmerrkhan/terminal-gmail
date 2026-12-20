@@ -4,6 +4,7 @@
 //! IDs out: nothing here reads the store or logs, and no text is printed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 
 /// Where a conversation sits in the list. The first two parts are exactly
 /// `ThreadRow::key()`; the ID is kept whole so two huge IDs never collide.
@@ -29,7 +30,8 @@ struct Mail {
 /// The index. Mails are known by their Gmail message ID.
 #[derive(Default)]
 pub struct Index {
-    words: HashMap<String, Posting>,
+    /// Sorted, so every word that starts with some letters is one range.
+    words: BTreeMap<String, Posting>,
     mails: HashMap<u64, Mail>,
     /// Conversation -> its mails.
     threads: HashMap<u64, BTreeSet<u64>>,
@@ -144,6 +146,29 @@ impl Index {
             Some(p) => p.order.iter().rev().map(|k| k.2).collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Where a conversation sits in the list, as `ThreadRow::key()` gives it
+    /// (0 for a date not known).
+    pub fn list_key(&self, thrid: u64) -> (i64, i64) {
+        let p = pos(thrid, self.date(thrid));
+        (p.0, p.1)
+    }
+
+    /// Conversations holding a word that starts with `prefix` (the word
+    /// itself counts), newest first.
+    pub fn prefix(&self, prefix: &str) -> Vec<u64> {
+        let mut merged: BTreeSet<Pos> = BTreeSet::new();
+        for (word, posting) in self
+            .words
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        {
+            if !word.starts_with(prefix) {
+                break;
+            }
+            merged.extend(posting.order.iter().copied());
+        }
+        merged.iter().rev().map(|k| k.2).collect()
     }
 
     /// Conversations holding every word (not necessarily in one mail).
@@ -297,6 +322,40 @@ mod tests {
         assert!(ix.all_of(&["red", "missing"]).is_empty());
         assert!(ix.phrase(&[]).is_empty());
         assert!(ix.phrase(&["pie", "apple"]).is_empty());
+    }
+
+    #[test]
+    fn prefix_finds_every_word_starting_with_the_letters_newest_first() {
+        let mut ix = Index::new();
+        let dates = [(1, 50), (2, 10), (3, 30), (4, 30), (5, 90), (6, 70)];
+        let texts = [
+            "apple",
+            "apply now",
+            "application form",
+            "ape",
+            "snapple apt",
+            "banana",
+        ];
+        for (i, text) in texts.iter().enumerate() {
+            ix.add_mail(100 + i as u64, i as u64 + 1, w(text));
+        }
+        for (t, d) in dates {
+            ix.set_thread_date(t, d);
+        }
+        // "app": apple, apply, application. Not ape, apt, snapple, banana.
+        assert_eq!(ix.prefix("app"), list_order(&dates, &[1, 2, 3]));
+        assert_eq!(ix.prefix("ap"), list_order(&dates, &[1, 2, 3, 4, 5]));
+        assert_eq!(ix.prefix("apple"), list_order(&dates, &[1]));
+        assert_eq!(ix.prefix("a"), list_order(&dates, &[1, 2, 3, 4, 5]));
+        assert!(ix.prefix("zzz").is_empty());
+        // A thread holding two matching words is listed once.
+        ix.add_mail(200, 2, w("appetite"));
+        assert_eq!(ix.prefix("app"), list_order(&dates, &[1, 2, 3]));
+        // A date change moves it; removing the last mail with a word drops it.
+        ix.set_thread_date(2, 99);
+        assert_eq!(ix.prefix("app")[0], 2);
+        ix.remove_mail(100);
+        assert_eq!(ix.prefix("apple"), Vec::<u64>::new());
     }
 
     #[test]
