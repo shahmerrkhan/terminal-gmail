@@ -1,6 +1,6 @@
-# tmail
+# tgm
 
-A full-screen Gmail app for the terminal, written in Rust. It is for checking mail while you code, without opening a browser. You start it by typing `tmail`.
+`tgm` is the command for the `terminal-gmail` package. A full-screen Gmail app for the terminal, written in Rust. It is for checking mail while you code, without opening a browser. You start it by typing `tgm`.
 
 > **Early software (0.1.0).** It has only been tried on a throwaway Gmail account, and sending has not been checked on a real one. Use a throwaway or test account first, not your main mail. Nothing is sent anywhere except to Gmail. Real-account checks are listed in `docs/manual-checks.md`.
 
@@ -17,7 +17,7 @@ A full-screen Gmail app for the terminal, written in Rust. It is for checking ma
 - Writes new mail, replies, replies to all and forwards (with files). Drafts are saved on every key. Sending goes through Gmail with a 10 second undo.
 - Keeps up to date (it listens for changes from Gmail)
 - Stays within Gmail's daily download limit and carries on later
-- Keeps the first download going with the window closed (`tmail background start`)
+- Keeps the first download going with the window closed (`tgm background start`)
 - Imports a Google Takeout export, so mail you already have does not need downloading again
 - Fast: with 20,000 made-up emails the inbox shows in about 17 ms and scrolling takes 1 to 2 ms. These numbers are from `docs/speed.md`. They were measured on made-up mail, not yet on a real account.
 
@@ -32,7 +32,7 @@ One more thing that is missing: mail is not kept up to date while the app is clo
 
 ## Install
 
-There is no release yet, so you build tmail from source. Prebuilt downloads for Linux, Mac and Windows will come with the first release.
+There is no release yet, so you build tgm from source. Prebuilt downloads for Linux, Mac and Windows will come with the first release.
 
 You need Rust 1.89 or newer (from <https://rustup.rs>). Linux also needs a C compiler and Perl. On Windows you need the Visual Studio C++ build tools and Perl (Strawberry Perl works), because the database library builds its own OpenSSL.
 
@@ -42,18 +42,20 @@ cd terminal-gmail
 cargo install --path . --locked
 ```
 
-This puts `tmail` in `~/.cargo/bin` (on Windows, `%USERPROFILE%\.cargo\bin`). The Rust installer normally adds that folder to your PATH. Open a new terminal and type `tmail`.
+This puts `tgm` in `~/.cargo/bin` (on Windows, `%USERPROFILE%\.cargo\bin`). The Rust installer normally adds that folder to your PATH. Open a new terminal and type `tgm`.
 
-The package, the keyring name and the data folder keep the name `terminal-gmail`. Only the command is `tmail`.
+The package, the keyring name and the data folder keep the name `terminal-gmail`. Only the command is `tgm`.
+
+The name `tgm` is also used by an unrelated crate on crates.io (a template-repository tool). This project is not published there, so nothing clashes, but if you already have that tool installed, `cargo install` will refuse to overwrite `~/.cargo/bin/tgm` unless you add `--force`.
 
 Use **Windows Terminal** if you can. The old console window works, but the mouse may behave differently.
 
 ## Get a Gmail app password
 
-tmail logs in with an app password, not your normal Gmail password. An app password is a 16 letter code that works for one app only, and you can delete it at any time.
+tgm logs in with an app password, not your normal Gmail password. An app password is a 16 letter code that works for one app only, and you can delete it at any time.
 
 1. Turn on 2-Step Verification for your Google account if it is not on yet: <https://myaccount.google.com/security>.
-2. Open <https://myaccount.google.com/apppasswords>, give the app a name such as "tmail" and press Create.
+2. Open <https://myaccount.google.com/apppasswords>, give the app a name such as "tgm" and press Create.
 3. Google shows 16 letters. Copy them. You will not see them again.
 4. Make sure IMAP is on in Gmail's settings (Settings, See all settings, Forwarding and POP/IMAP).
 
@@ -61,13 +63,13 @@ If you do not see "App passwords", the usual reasons are that 2-Step Verificatio
 
 ## First start
 
-Type `tmail`. The first time, a setup screen guides you. Nothing is saved until the login works, and `Ctrl-C` leaves with "Nothing was saved". Esc goes back a step.
+Type `tgm`. The first time, a setup screen guides you. Nothing is saved until the login works, and `Ctrl-C` leaves with "Nothing was saved". Esc goes back a step.
 
 1. **Welcome.**
 2. **Your Gmail address.**
 3. **Make an app password.** See "Get a Gmail app password" above. Press `h` on that page if you cannot see "App passwords".
 4. **Type the app password.** Nothing you type is shown. Pasting works, spaces do not matter.
-5. **Passphrase lock (optional).** Ask for a passphrase every time tmail opens? Recommended on a shared computer. See "Passphrase lock" below.
+5. **Passphrase lock (optional).** Ask for a passphrase every time tgm opens? Recommended on a shared computer. See "Passphrase lock" below.
 6. **Login check.** If Gmail refuses the password you are asked for the password again; the address stays filled in.
 
 Then a loading page shows the newest mail being saved. When about 200 conversations are readable, a short welcome page waits for Enter (it never closes by itself) and your inbox opens. **The rest of your mail keeps downloading** after that, and the bottom line shows how far. On the loading page, `b` keeps downloading in the background and closes the window (see "Download with the window closed").
@@ -76,7 +78,7 @@ The screen needs a window of at least 80 x 24; if it is smaller the setup says s
 
 An app password works only for this kind of app, and you can delete it any time on the same Google page. **Never put the app password anywhere except this prompt.** Do not send it to anyone, and do not paste it into a chat, an issue or a bug report.
 
-Your mail is kept in an encrypted database on your computer. The first download of a large mailbox takes a while, because Gmail limits how much can be downloaded per day. tmail stops at the limit, tells you when it will carry on, and carries on by itself. It downloads the newest mail first (newest to arrive, so mail that was imported later can appear near the top).
+Your mail is kept in an encrypted database on your computer. The first download of a large mailbox takes a while, because Gmail limits how much can be downloaded per day. tgm stops at the limit, tells you when it will carry on, and carries on by itself. It downloads the newest mail first (newest to arrive, so mail that was imported later can appear near the top).
 
 Press `?` inside the app to see the keys. Press `q` to quit. You can also click with the mouse, in terminals that support it.
 
@@ -116,20 +118,20 @@ If the background download stopped for a reason you can fix, a line above the li
 
 ### Passphrase lock
 
-With the lock on, the key to your database is made from your passphrase, so even someone who has your computer login cannot open your mail, and your app password is stored only inside the encrypted database (not in the keyring). tmail asks for the passphrase every time it opens (three tries, then it ends and changes nothing). A small file `key.mode` in your data folder says whether the lock is on; installs from before the lock have no such file and work as they did.
+With the lock on, the key to your database is made from your passphrase, so even someone who has your computer login cannot open your mail, and your app password is stored only inside the encrypted database (not in the keyring). tgm asks for the passphrase every time it opens (three tries, then it ends and changes nothing). A small file `key.mode` in your data folder says whether the lock is on; installs from before the lock have no such file and work as they did.
 
-- Turning it on, changing it and removing it copy the database under the new key, check the copy, and only then swap it in. The old file is kept until the next successful open. It needs free disk space about the size of your database, and it stops with a message if a background download is running (`tmail background stop` first).
-- **If you forget the passphrase, your saved mail cannot be opened again (it can be downloaded again).** After three wrong tries tmail offers "start again": type `delete` and it deletes only the copy on this computer (nothing in Gmail changes). Downloading again counts against Gmail's daily limit.
+- Turning it on, changing it and removing it copy the database under the new key, check the copy, and only then swap it in. The old file is kept until the next successful open. It needs free disk space about the size of your database, and it stops with a message if a background download is running (`tgm background stop` first).
+- **If you forget the passphrase, your saved mail cannot be opened again (it can be downloaded again).** After three wrong tries tgm offers "start again": type `delete` and it deletes only the copy on this computer (nothing in Gmail changes). Downloading again counts against Gmail's daily limit.
 - On a computer with no keyring, a passphrase is required and the lock cannot be removed.
 - **On Windows**, file permissions are not enforced as on Linux and Mac, so `key.mode` (which holds one word, `keyring` or `passphrase`, never a secret) relies on your Windows account's own protection of your user folder.
 
 ### The system keyring
 
-tmail keeps the key to your database (and your app password) in your system's keyring (unless you turned on the passphrase lock, which replaces the keyring for both):
+tgm keeps the key to your database (and your app password) in your system's keyring (unless you turned on the passphrase lock, which replaces the keyring for both):
 
 - **Mac:** the Keychain. Because the program is not signed, macOS may ask for permission again after you install a new version. Choose to allow it.
 - **Windows:** Credential Manager. No prompt.
-- **Linux:** the Secret Service (GNOME Keyring or KWallet). If there is none running, for example on a bare server, tmail says so and asks for a **passphrase** each time it starts. If you forget that passphrase, the saved mail cannot be opened again (it can be downloaded again).
+- **Linux:** the Secret Service (GNOME Keyring or KWallet). If there is none running, for example on a bare server, tgm says so and asks for a **passphrase** each time it starts. If you forget that passphrase, the saved mail cannot be opened again (it can be downloaded again).
 
 ## Writing mail
 
@@ -138,37 +140,37 @@ Keys on the list or in a conversation: `C` writes a new message, `R` replies, `A
 In the writing screen: `Tab` moves between the fields, `Ctrl-S` sends, `Esc` saves and closes, `Ctrl-O` attaches a file (a small folder browser; `.` shows hidden files), `Ctrl-U` removes the last file, `Ctrl-D` deletes the draft.
 
 - **A draft is never lost.** Every key you type is saved in the encrypted database before the next one is read. Closing the terminal, `Ctrl-C` or a power cut loses at most the key you were pressing. A deleted draft is kept for 14 days under `O`.
-- **Undo.** After you send, tmail waits 10 seconds. Press `u` (or `O`, then `u`) to take it back as a draft.
-- **Offline.** Sending without internet just waits. If you quit with mail waiting, a hidden copy of tmail sends it when you are online and then stops (not with a passphrase: then it goes out next time you open tmail).
+- **Undo.** After you send, tgm waits 10 seconds. Press `u` (or `O`, then `u`) to take it back as a draft.
+- **Offline.** Sending without internet just waits. If you quit with mail waiting, a hidden copy of tgm sends it when you are online and then stops (not with a passphrase: then it goes out next time you open tgm).
 - **Old mail is not sent by surprise.** A message that has waited more than an hour is **held**: nothing goes out until you press `s` for "send now", `x` to delete it or `e` to edit it.
-- **If tmail cannot tell whether a message went out** (the connection dropped while it was being sent), it asks Gmail by the message's own number. If Gmail does not show it, tmail says "Possibly sent": check Gmail's Sent folder, then choose "mark as sent", "send again" (this may make a duplicate) or "edit". It never sends it again by itself.
+- **If tgm cannot tell whether a message went out** (the connection dropped while it was being sent), it asks Gmail by the message's own number. If Gmail does not show it, tgm says "Possibly sent": check Gmail's Sent folder, then choose "mark as sent", "send again" (this may make a duplicate) or "edit". It never sends it again by itself.
 - **Plain text only.** Messages are sent as plain text.
 - **Bcc** addresses are only used to deliver the message; they are never written into the message itself.
 - Drafts stay on your computer. They are not saved to Gmail's Drafts folder and do not show on your phone.
 
 ## Download with the window closed
 
-A big mailbox takes days to download, because Gmail only lets about 2,000 MB through per day. You do not have to keep a tmail window open for that. Run:
+A big mailbox takes days to download, because Gmail only lets about 2,000 MB through per day. You do not have to keep a tgm window open for that. Run:
 
 ```
-tmail background start
+tgm background start
 ```
 
-A hidden copy of tmail keeps downloading into the same encrypted mail, with the same daily limit and the same rules as the window: it waits when the limit is reached, carries on by itself, and ends by itself when the first download is complete. You can close the terminal.
+A hidden copy of tgm keeps downloading into the same encrypted mail, with the same daily limit and the same rules as the window: it waits when the limit is reached, carries on by itself, and ends by itself when the first download is complete. You can close the terminal.
 
 | Command | What it does |
 |---|---|
-| `tmail background start` | Starts it. It tells you if something is wrong (for example the app password) before you close the window. |
-| `tmail background status` | Says what it is doing: how many emails are saved, or when it carries on. |
-| `tmail background stop` | Ends it after its current batch. The next `start` carries on where it left off. |
+| `tgm background start` | Starts it. It tells you if something is wrong (for example the app password) before you close the window. |
+| `tgm background status` | Says what it is doing: how many emails are saved, or when it carries on. |
+| `tgm background stop` | Ends it after its current batch. The next `start` carries on where it left off. |
 
 Good to know:
 
-- **Closing the terminal does not end it. `tmail background stop` does.** Logging out, shutting down or restarting the computer does end it (it does not start by itself again): run `start` again and it carries on.
-- **Open `tmail` while it runs** and the window says so: it shows what is saved so far, and your changes (read, archive, trash) are saved and go out after the download ends. Only one program writes to your mail at a time. To use the window fully, run `tmail background stop` first.
+- **Closing the terminal does not end it. `tgm background stop` does.** Logging out, shutting down or restarting the computer does end it (it does not start by itself again): run `start` again and it carries on.
+- **Open `tgm` while it runs** and the window says so: it shows what is saved so far, and your changes (read, archive, trash) are saved and go out after the download ends. Only one program writes to your mail at a time. To use the window fully, run `tgm background stop` first.
 - **With a system keyring** (Mac, Windows, most Linux desktops) it needs nothing from you. **Without one** (for example a bare Linux server), `start` asks for your passphrase once, hidden, and hands it to the hidden copy through a private pipe. The passphrase never goes in the command line, an environment variable, a file or the log. It stays in the memory of the hidden copy until that copy ends, which can be days: the same as an open window today. It is never kept on disk. After it ends, the next `start` asks again.
-- It is not a service: it is not started after a login or a restart, and it is not the live watcher for new mail. Use the window or `tmail watch` for that.
-- If Gmail refuses the saved login, or the disk is full, it ends and `tmail background status` says why. It does not try again by itself in those cases. If the connection drops or the computer sleeps, it reconnects by itself, waiting a little longer each time.
+- It is not a service: it is not started after a login or a restart, and it is not the live watcher for new mail. Use the window or `tgm watch` for that.
+- If Gmail refuses the saved login, or the disk is full, it ends and `tgm background status` says why. It does not try again by itself in those cases. If the connection drops or the computer sleeps, it reconnects by itself, waiting a little longer each time.
 - **On Windows**, file permissions are not enforced the way they are on Linux and Mac: the small status files and the log rely on your Windows account's own protection of your user folder (the same as the attachment copies below). Also, some terminals and remote logins (Windows Terminal, ssh) can end the hidden copy when they close; if so, run `start` again.
 
 ## Where your files are
@@ -181,13 +183,13 @@ Good to know:
 
 There you find the encrypted database, a log file (`terminal-gmail.log`) and, while a background download exists, two tiny status files (`background.status`, `background.stop`) that hold only a word, a process number and counts. The log holds errors, counts and internal numbers, never the text of your mail. If you ask for help, send only the log, and look through it first.
 
-When you open an attachment, a plain copy is written to a private folder so your other app can read it. It is removed when you quit tmail (and cleaned at the next start if tmail was killed). On Linux the folder is in your runtime folder (`/run/user/<number>/terminal-gmail`) when there is one; otherwise, and on Mac and Windows, it is a folder called `open-tmp` inside the folder above.
+When you open an attachment, a plain copy is written to a private folder so your other app can read it. It is removed when you quit tgm (and cleaned at the next start if tgm was killed). On Linux the folder is in your runtime folder (`/run/user/<number>/terminal-gmail`) when there is one; otherwise, and on Mac and Windows, it is a folder called `open-tmp` inside the folder above.
 
-**On Windows this protection is weaker than on Linux and Mac.** Linux and Mac can limit a folder to your own user and tmail checks that. Windows has no such setting that tmail can check, so it relies on your Windows account's own protection of your user folder. Anyone who can use your Windows account can read an opened attachment while it is open. Also, if another app still has an opened copy open when tmail quits, Windows may refuse to delete it. tmail does not crash: it writes a note to the log (no names) and tries again at the next start.
+**On Windows this protection is weaker than on Linux and Mac.** Linux and Mac can limit a folder to your own user and tgm checks that. Windows has no such setting that tgm can check, so it relies on your Windows account's own protection of your user folder. Anyone who can use your Windows account can read an opened attachment while it is open. Also, if another app still has an opened copy open when tgm quits, Windows may refuse to delete it. tgm does not crash: it writes a note to the log (no names) and tries again at the next start.
 
 ## Remove everything
 
-1. Delete the `tmail` program: `cargo uninstall terminal-gmail` (or delete the file yourself).
+1. Delete the `tgm` program: `cargo uninstall terminal-gmail` (or delete the file yourself).
 2. Delete the data folder from the table above.
 3. Delete the keyring entry named `terminal-gmail`: Keychain Access on Mac, Credential Manager on Windows, "Passwords and Keys" or KWallet on Linux.
 4. Delete the app password on <https://myaccount.google.com/apppasswords>.
@@ -195,8 +197,8 @@ When you open an attachment, a plain copy is written to a private folder so your
 ## When something goes wrong
 
 - **"command not found" or "not recognized":** the program is not on your PATH. Add `~/.cargo/bin` (Windows: `%USERPROFILE%\.cargo\bin`) to your PATH, or run it by its full path.
-- **"must run in the foreground":** start `tmail` in its own terminal window, not with `&` or in the background.
-- **A message that another tmail is using the mailbox:** only one tmail writes to your mail at a time. Close the other window, or wait.
+- **"must run in the foreground":** start `tgm` in its own terminal window, not with `&` or in the background.
+- **A message that another tgm is using the mailbox:** only one tgm writes to your mail at a time. Close the other window, or wait.
 - **The screen looks broken or the mouse does nothing:** try a newer terminal (Windows Terminal, iTerm2, or your Linux desktop's own terminal). The keyboard always works.
 - **The terminal is left in a strange state after a crash:** type `reset` and press Enter (Mac and Linux), or close the window.
 - **The log file:** see "Where your files are". It holds no mail text.

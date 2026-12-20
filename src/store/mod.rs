@@ -50,7 +50,7 @@ impl fmt::Display for StoreError {
             Self::WrongKey => f.write_str("the database key is wrong; nothing was changed"),
             Self::NewerSchema { found, known } => write!(
                 f,
-                "the database is version {found} but this app only knows up to {known}; update tmail"
+                "the database is version {found} but this app only knows up to {known}; update tgm"
             ),
             Self::NeedsUpgrade => f.write_str("the database has not been upgraded yet"),
             Self::IdTooBig => f.write_str("a Gmail ID is too big for the database"),

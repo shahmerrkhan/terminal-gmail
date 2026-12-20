@@ -29,10 +29,10 @@ const NOTE_FILE: &str = "writer.lock.who";
 pub enum Who {
     /// The app itself: the screen or the first download.
     Sync,
-    /// `tmail watch`.
+    /// `tgm watch`.
     Watch,
     Import,
-    /// `tmail background run`: the hidden copy that downloads with no window.
+    /// `tgm background run`: the hidden copy that downloads with no window.
     Background,
 }
 
@@ -49,8 +49,8 @@ impl Who {
     /// How the holder is named in a message.
     pub fn name(self) -> &'static str {
         match self {
-            Self::Sync => "Another tmail window",
-            Self::Watch => "`tmail watch`",
+            Self::Sync => "Another tgm window",
+            Self::Watch => "`tgm watch`",
             Self::Import => "A Takeout import",
             Self::Background => "The background download",
         }
@@ -92,14 +92,14 @@ impl std::fmt::Display for LockError {
             Some(h) if h.who == Who::Background => write!(
                 f,
                 "{} (process {}) is using the mailbox. Your changes are saved and go out after \
-                 it ends. To end it now, run: tmail background stop",
+                 it ends. To end it now, run: tgm background stop",
                 h.who.name(),
                 h.pid
             ),
             _ => {
                 match holder {
                     Some(h) => write!(f, "{} (process {})", h.who.name(), h.pid)?,
-                    None => f.write_str("Another tmail run")?,
+                    None => f.write_str("Another tgm run")?,
                 }
                 f.write_str(" is using the mailbox. ")?;
                 f.write_str(if asker == Who::Import {
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn lock_message_names_the_holder_not_the_asker() {
         let text = busy(Who::Sync, Who::Watch, false);
-        assert!(text.starts_with("`tmail watch` (process 4321)"), "{text}");
+        assert!(text.starts_with("`tgm watch` (process 4321)"), "{text}");
         assert!(!text.contains("Takeout"), "{text}");
         let text = busy(Who::Watch, Who::Import, false);
         assert!(
@@ -278,7 +278,7 @@ mod tests {
                 text.starts_with("The background download (process 4321)"),
                 "{text}"
             );
-            assert!(text.contains("tmail background stop"), "{text}");
+            assert!(text.contains("tgm background stop"), "{text}");
             assert!(
                 text.contains("changes are saved and go out after"),
                 "{text}"

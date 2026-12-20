@@ -544,7 +544,7 @@ mod tests {
         let SyncMsg::Status(SyncStatus::NotSyncing(text)) = said else {
             panic!("{said:?}");
         };
-        assert!(text.contains("`tmail watch` (process "), "{text}");
+        assert!(text.contains("`tgm watch` (process "), "{text}");
         assert!(text.ends_with("Syncing starts when it is free."), "{text}");
         drop(held);
         assert!(waiter.join().unwrap().is_some());

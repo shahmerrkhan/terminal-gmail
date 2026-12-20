@@ -1,4 +1,4 @@
-//! `tmail diagnose --labels` (step 10-0): looks at how real Gmail
+//! `tgm diagnose --labels` (step 10-0): looks at how real Gmail
 //! answers the category searches, and what label names look like in `LIST` and
 //! in `X-GM-LABELS`, before step 10 is built on them.
 //!

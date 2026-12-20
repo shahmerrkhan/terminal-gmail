@@ -1,7 +1,7 @@
 //! Download with the window closed (step 17).
 //!
-//! `tmail background start` checks everything in front of you, then starts a
-//! hidden copy of the same program (`tmail background run`) that keeps doing
+//! `tgm background start` checks everything in front of you, then starts a
+//! hidden copy of the same program (`tgm background run`) that keeps doing
 //! the first download into the same encrypted `mail.db`, with the same daily
 //! budget, back-off and resume as the window. There is one database and one
 //! budget ledger, so nothing can be downloaded twice or spent twice.
@@ -196,28 +196,28 @@ impl ErrorWord {
     pub fn explain(self) -> &'static str {
         match self {
             Self::LoginRefused => {
-                "Gmail refused the saved login. Run `tmail` and log in again, then start the \
+                "Gmail refused the saved login. Run `tgm` and log in again, then start the \
                  background download again."
             }
             Self::NoPassphrase => {
-                "The passphrase did not reach the background download. Run `tmail background \
+                "The passphrase did not reach the background download. Run `tgm background \
                  start` again."
             }
             Self::NoKeyringSession => {
                 "The system keyring could not be opened (after logging out, it may be locked or \
-                 gone). Unlock it, then run `tmail background start` again."
+                 gone). Unlock it, then run `tgm background start` again."
             }
             Self::DiskFull => {
-                "The disk is full. Free some space, then run `tmail background start`; it \
+                "The disk is full. Free some space, then run `tgm background start`; it \
                  continues where it left off."
             }
-            Self::LockBusy => "Another tmail run was using the mailbox.",
+            Self::LockBusy => "Another tgm run was using the mailbox.",
             Self::SendGaveUp => {
                 "Mail could not be sent for a whole day, so the background copy gave up. The \
-                 messages stay queued; open `tmail` to see them (press O)."
+                 messages stay queued; open `tgm` to see them (press O)."
             }
             Self::Other => {
-                "It stopped because of an error. Details are in the log file. Run `tmail \
+                "It stopped because of an error. Details are in the log file. Run `tgm \
                  background start` to try again."
             }
         }
@@ -418,7 +418,7 @@ fn stop_requested(dir: &Path, own_pid: u32) -> bool {
 fn holder_line(holder: Option<Holder>) -> String {
     match holder {
         Some(h) => format!("{} (process {})", h.who.name(), h.pid),
-        None => "Another tmail run".to_string(),
+        None => "Another tgm run".to_string(),
     }
 }
 
@@ -467,7 +467,7 @@ pub fn status_text(file: Option<&StatusFile>, lock: &Probe, now: i64) -> String 
             holder_line(*other)
         ),
         Probe::Free => match file {
-            None => "No background download is running. Start one with `tmail background start`."
+            None => "No background download is running. Start one with `tgm background start`."
                 .to_string(),
             Some(file) => {
                 let counts = format!(
@@ -478,19 +478,19 @@ pub fn status_text(file: Option<&StatusFile>, lock: &Probe, now: i64) -> String 
                 match file.state {
                     state if state.is_active() => format!(
                         "It stopped unexpectedly after {counts}. Details are in the log file. \
-                         Run `tmail background start` to continue."
+                         Run `tgm background start` to continue."
                     ),
                     State::Finished if file.held > 0 => format!(
-                        "Finished. {} waiting for your OK: open `tmail` and press O.",
+                        "Finished. {} waiting for your OK: open `tgm` and press O.",
                         n(file.held)
                     ),
                     State::Finished => format!(
                         "Finished. The first download is complete: {} emails are saved.",
                         n(file.saved)
                     ),
-                    State::Stopped => format!(
-                        "Stopped. {counts} saved. Run `tmail background start` to continue."
-                    ),
+                    State::Stopped => {
+                        format!("Stopped. {counts} saved. Run `tgm background start` to continue.")
+                    }
                     _ => file.error.unwrap_or(ErrorWord::Other).explain().to_string(),
                 }
             }
@@ -498,7 +498,7 @@ pub fn status_text(file: Option<&StatusFile>, lock: &Probe, now: i64) -> String 
     }
 }
 
-/// `tmail background status`.
+/// `tgm background status`.
 pub fn status(dir: &Path) -> String {
     match probe(dir) {
         Ok(lock) => status_text(read_status(dir).as_ref(), &lock, unix_now()),
@@ -802,7 +802,7 @@ impl Settings {
         Ok(Self {
             dir: dir.to_path_buf(),
             exe: std::env::current_exe()
-                .map_err(|_| "Could not find the tmail program to start.".to_string())?,
+                .map_err(|_| "Could not find the tgm program to start.".to_string())?,
             keyring: Keyring::from_environment(),
             env: Vec::new(),
             wait: START_WAIT,
@@ -810,7 +810,7 @@ impl Settings {
     }
 }
 
-/// `tmail background start`: checks everything in front of the person, starts
+/// `tgm background start`: checks everything in front of the person, starts
 /// the hidden copy, and says one plain line. Returns the line.
 pub fn start(settings: &Settings, input: &mut StartInput<'_>) -> Result<String, String> {
     let dir = settings.dir.as_path();
@@ -826,8 +826,7 @@ pub fn start(settings: &Settings, input: &mut StartInput<'_>) -> Result<String, 
         }
         Probe::Busy(Some(holder)) if holder.who == Who::Sync => {
             return Err(
-                "A tmail window is syncing. Close it, then run `tmail background start`."
-                    .to_string(),
+                "A tgm window is syncing. Close it, then run `tgm background start`.".to_string(),
             );
         }
         Probe::Busy(holder) => {
@@ -843,7 +842,7 @@ pub fn start(settings: &Settings, input: &mut StartInput<'_>) -> Result<String, 
     let db_path = dir.join("mail.db");
     if !db_path.exists() {
         return Err(
-            "There is no saved mail yet. Run `tmail` once and log in first; then the download \
+            "There is no saved mail yet. Run `tgm` once and log in first; then the download \
              can continue in the background."
                 .to_string(),
         );
@@ -892,12 +891,12 @@ fn check_and_spawn(
             }
             StoreError::WrongKey => "The saved key did not open your saved mail.".to_string(),
             StoreError::NeedsUpgrade => {
-                "Run `tmail` once first, so it can bring the saved mail up to date.".to_string()
+                "Run `tgm` once first, so it can bring the saved mail up to date.".to_string()
             }
             other => other.to_string(),
         })?;
         let Some(address) = store.first_account_email().map_err(|e| e.to_string())? else {
-            return Err("No saved login yet. Run `tmail` once and log in first.".to_string());
+            return Err("No saved login yet. Run `tgm` once and log in first.".to_string());
         };
         let _ = address;
     }
@@ -972,7 +971,7 @@ fn check_and_spawn(
             // Still alive, only slow (a login can take long). It is running.
             return Ok(format!(
                 "Background download started (process {pid}). It has not finished logging in \
-                 yet: check `tmail background status` in a moment."
+                 yet: check `tgm background status` in a moment."
             ));
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1036,7 +1035,7 @@ pub enum Outgoing {
     Nothing,
     /// A background copy was started and will send it, then stop.
     Started(u32),
-    /// It could not be started; it goes out next time tmail opens.
+    /// It could not be started; it goes out next time tgm opens.
     NextTime(u32),
 }
 
@@ -1072,7 +1071,7 @@ pub fn after_quit(dir: &Path, key: &DbKey) -> Outgoing {
 // stop
 // ---------------------------------------------------------------------------
 
-/// `tmail background stop`. Writes the stop request and waits for the lock to
+/// `tgm background stop`. Writes the stop request and waits for the lock to
 /// free (at most `wait`).
 pub fn stop(dir: &Path, wait: Duration) -> Result<String, String> {
     match probe(dir).map_err(|e| e.to_string())? {
@@ -1484,7 +1483,7 @@ fn gmail_connector(
     }
 }
 
-/// `tmail background run`: the hidden copy. Takes the lock, opens the real
+/// `tgm background run`: the hidden copy. Takes the lock, opens the real
 /// database, downloads until the first download is complete, a stop is asked
 /// for, or something ends it. Writes its status as it goes and its last word
 /// before it lets go of the lock.
@@ -1907,14 +1906,14 @@ mod tests {
             text.starts_with("The background download is not running."),
             "{text}"
         );
-        assert!(text.contains("Another tmail window"), "{text}");
+        assert!(text.contains("Another tgm window"), "{text}");
     }
 
     #[test]
     fn background_status_text_after_it_ended() {
         let now = 10_000;
         let say = |f: Option<&StatusFile>| status_text(f, &Probe::Free, now);
-        assert!(say(None).contains("tmail background start"));
+        assert!(say(None).contains("tgm background start"));
         // Still marked as working but nobody holds the lock: it was killed.
         let text = say(Some(&file(State::Downloading)));
         assert!(

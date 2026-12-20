@@ -1,4 +1,4 @@
-//! `tmail diagnose`: asks Gmail what it supports, and with `--write`
+//! `tgm diagnose`: asks Gmail what it supports, and with `--write`
 //! tries one label removal on a test account to see whether the change
 //! number (MODSEQ) moves.
 //!

@@ -1325,7 +1325,7 @@ fn attachments_copies_left_by_a_kill_are_removed_at_the_next_start() {
     let copy = PathBuf::from(fs::read_to_string(&opened).unwrap());
     assert!(copy.exists(), "a killed run cannot clean up");
 
-    let status = Command::new(env!("CARGO_BIN_EXE_tmail"))
+    let status = Command::new(env!("CARGO_BIN_EXE_tgm"))
         .args(["import", "/nonexistent/file.mbox"])
         .env("TERMINAL_GMAIL_DATA_DIR", dir.0.join("data"))
         .env("XDG_RUNTIME_DIR", dir.0.join("run"))

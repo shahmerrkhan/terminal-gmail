@@ -184,7 +184,7 @@ fn ui_signals_an_error_with_nowhere_to_print_it_does_not_panic() {
     std::fs::create_dir_all(&dir).unwrap();
     let in_the_way = dir.join("file");
     std::fs::write(&in_the_way, b"").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tmail"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tgm"))
         .args(["import-check", "/no/such/file"])
         .env("TERMINAL_GMAIL_DATA_DIR", in_the_way.join("data"))
         .stdin(Stdio::null())

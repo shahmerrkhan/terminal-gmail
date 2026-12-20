@@ -1,4 +1,4 @@
-# Builds and tests tmail on Linux, macOS and Windows.
+# Builds and tests tgm on Linux, macOS and Windows.
 #
 # No secrets, no Gmail account, no real mailbox: the tests use only the fake
 # server in tests/fake_imap. TMPDIR is deliberately not set, because the
@@ -87,6 +87,6 @@ jobs:
       - name: Test
         run: cargo test --no-fail-fast
 
-      # The built program must start, and the command must be called tmail.
+      # The built program must start, and the command must be called tgm.
       - name: Start the program (--version)
         run: cargo run --quiet -- --version

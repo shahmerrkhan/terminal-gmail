@@ -4,19 +4,19 @@ A short tour of what changed and why, to read next to the code.
 
 ## The problem
 
-A big mailbox takes days to download, because Gmail lets about 2,000 MB through per day. Before this step the download only ran while a `tmail` window was open.
+A big mailbox takes days to download, because Gmail lets about 2,000 MB through per day. Before this step the download only ran while a `tgm` window was open.
 
 ## The idea
 
-`tmail background start` starts a second copy of the same program, hidden, which does the same download as the window into the same encrypted `mail.db`. It uses the same daily budget, the same back-off and the same resume, because it calls the same code (`initial_sync`, `Pacing`, `Budget`). There is still one database and one budget ledger, so nothing is downloaded twice or counted twice. When the first download is complete the copy ends by itself.
+`tgm background start` starts a second copy of the same program, hidden, which does the same download as the window into the same encrypted `mail.db`. It uses the same daily budget, the same back-off and the same resume, because it calls the same code (`initial_sync`, `Pacing`, `Budget`). There is still one database and one budget ledger, so nothing is downloaded twice or counted twice. When the first download is complete the copy ends by itself.
 
 ## Where things live
 
 - `src/background.rs` is the whole feature. It has no screen code.
   - `start` runs in front of you: it checks the lock, finds the key (the keyring, or asks for a passphrase), opens the database read-only to prove the key, clears old files, starts the copy, and waits for the copy's first word (the login result), so a typo or a refused login is shown to you, not hidden.
-  - `run` is the hidden copy (`tmail background run`, not in `--help`). It takes the lock, reads the passphrase from its stdin if there is no keyring, opens `mail.db`, logs in and loops: connect, `initial_sync`, and on trouble wait and connect again.
+  - `run` is the hidden copy (`tgm background run`, not in `--help`). It takes the lock, reads the passphrase from its stdin if there is no keyring, opens `mail.db`, logs in and loops: connect, `initial_sync`, and on trouble wait and connect again.
   - `stop` writes a request file and waits for the lock to free. `status` reads a small file and looks at the lock.
-- `src/lock.rs` gained `Who::Background` and `probe`, a way to look at the lock without taking it (so `status` never changes who is named as the holder). The busy message for a background holder says your changes are saved and go out after it ends, and names `tmail background stop`. The window already printed this message, so the screen code did not change.
+- `src/lock.rs` gained `Who::Background` and `probe`, a way to look at the lock without taking it (so `status` never changes who is named as the holder). The busy message for a background holder says your changes are saved and go out after it ends, and names `tgm background stop`. The window already printed this message, so the screen code did not change.
 - `src/platform.rs` gained `spawn_detached`: on Linux and Mac a new session (`setsid`) and SIGHUP ignored, so closing the terminal does not end the copy; on Windows the creation flags for "no console, own process group".
 - `src/main.rs` only parses the new commands and calls the module.
 
@@ -30,7 +30,7 @@ A big mailbox takes days to download, because Gmail lets about 2,000 MB through 
 
 ## Tests
 
-`tests/background.rs` starts the real `tmail` as the hidden copy and points it at the Gmail-like fake over a local socket. The pointer (and a fake keyring, and a "disk full" switch) are test hooks that exist only in debug builds; a release build has none of them. Each test that starts a copy has a guard that stops it and waits for the lock, even when an assertion fails. The tests wait on the status file saying what they assert on, not on sleeps.
+`tests/background.rs` starts the real `tgm` as the hidden copy and points it at the Gmail-like fake over a local socket. The pointer (and a fake keyring, and a "disk full" switch) are test hooks that exist only in debug builds; a release build has none of them. Each test that starts a copy has a guard that stops it and waits for the lock, even when an assertion fails. The tests wait on the status file saying what they assert on, not on sleeps.
 
 ## Things worth knowing
 

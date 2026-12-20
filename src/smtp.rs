@@ -389,7 +389,7 @@ pub async fn deliver<S: Secure>(
         Ok(Reply { code, limit }) => return report(login_phase, Failure::Reply { code, limit }),
         Err(f) => return report(login_phase, f),
     }
-    if let Err(f) = write_all(s, b"EHLO tmail.invalid\r\n", t.reply).await {
+    if let Err(f) = write_all(s, b"EHLO tgm.invalid\r\n", t.reply).await {
         return report(login_phase, f);
     }
     match read_reply(s, &mut pending, t.reply).await {

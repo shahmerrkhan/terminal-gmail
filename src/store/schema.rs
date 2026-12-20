@@ -1510,7 +1510,7 @@ mod tests {
             before
         );
         let message = result.unwrap_err().to_string();
-        assert!(message.contains("update tmail"), "{message}");
+        assert!(message.contains("update tgm"), "{message}");
     }
 
     #[test]
