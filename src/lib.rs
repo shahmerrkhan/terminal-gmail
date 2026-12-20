@@ -15,6 +15,7 @@ pub mod mime;
 pub mod passlock;
 pub mod platform;
 pub mod render;
+pub mod search;
 pub mod secrets;
 pub mod smtp;
 pub mod store;
