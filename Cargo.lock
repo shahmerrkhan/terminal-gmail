@@ -2400,6 +2400,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "html2text",
+ "icu_normalizer",
  "keyring",
  "lettre",
  "libc",
