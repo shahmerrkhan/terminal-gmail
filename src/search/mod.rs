@@ -1,6 +1,8 @@
-//! Search over stored mail. This step holds only the query parser; nothing
-//! here reads mail, touches the store, or logs.
+//! Search over stored mail. This step holds the query parser, the word
+//! splitter and the in-memory index; nothing here reads mail, touches the
+//! store, or logs.
 
+pub mod index;
 pub mod query;
 pub mod words;
 
