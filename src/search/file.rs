@@ -226,8 +226,20 @@ pub fn write_new(
     Ok(temp)
 }
 
-/// Save the index: write the new file, then rename it into place.
+/// The small file whose lock a save holds: `search.idx.lock`.
+pub(crate) fn lock_path(path: &Path) -> PathBuf {
+    let mut name: OsString = path.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Save the index: write the new file, then rename it into place. Holds the
+/// lock for the whole write, so two savers (two windows) take turns instead
+/// of fighting over `search.idx.new`. A second saver waits for the first.
 pub fn save(path: &Path, key: &SearchKey, account_id: i64, built: &Built) -> io::Result<()> {
+    let lock = crate::platform::open_lock_file(&lock_path(path))?;
+    lock.lock()?;
+    // The lock is let go when `lock` is dropped, however this ends.
     let temp = write_new(path, key, account_id, built)?;
     fs::rename(&temp, path)
 }
@@ -397,6 +409,40 @@ mod tests {
         assert_eq!(back.index.word("zebra"), sample().index.word("zebra"));
         assert_eq!(back.index.word("quartz"), vec![1]);
         assert_eq!(back.index.mail_count(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn savers_at_once_take_turns_and_leave_one_good_file() {
+        let d = dir("race");
+        let path = d.join("search.idx");
+        let key = std::sync::Arc::new(pass("hunter two"));
+        let mut savers = Vec::new();
+        for _ in 0..8 {
+            let (path, key) = (path.clone(), std::sync::Arc::clone(&key));
+            savers.push(std::thread::spawn(move || {
+                for _ in 0..4 {
+                    save(&path, &key, 1, &sample())?;
+                }
+                Ok::<(), io::Error>(())
+            }));
+        }
+        for saver in savers {
+            saver.join().unwrap().unwrap();
+        }
+        let back = load(&path, &key, 1).unwrap();
+        assert_eq!(back.index.word("quartz"), vec![1]);
+        assert!(!new_path(&path).exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_save_lets_go_of_its_lock() {
+        let d = dir("unlock");
+        let path = d.join("search.idx");
+        save(&path, &pass("hunter two"), 1, &sample()).unwrap();
+        let again = crate::platform::open_lock_file(&lock_path(&path)).unwrap();
+        assert!(again.try_lock().is_ok());
         let _ = fs::remove_dir_all(&d);
     }
 

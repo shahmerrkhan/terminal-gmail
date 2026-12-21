@@ -616,6 +616,7 @@ fn open_screen(
     let lock_address = address.clone();
     let lock_password = password.clone();
     let lock_key = key.clone();
+    let search_key = key.clone();
     let account_id = store.ensure_account(&address).map_err(|e| e.to_string())?;
     let downloaded = store
         .sync_progress(account_id)
@@ -733,6 +734,11 @@ fn open_screen(
         loading: !downloaded,
         welcome: first_run,
         data_dir: Some(dir.to_path_buf()),
+        search: Some(ui::held_index::Setup {
+            db_path: dir.join("mail.db"),
+            key: search_key,
+            file: dir.join("search.idx"),
+        }),
         settings: Some(ui::settings::Facts {
             address: settings_address,
             app_password: settings_password,
