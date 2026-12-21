@@ -46,6 +46,8 @@ pub const HELP: &str = "\
                                            mail is being written. Also peak memory.
        tgm bench sync [N]       First sync against the fake server (our own work). The
                                            fake lives in the tests, so this prints the command.
+       tgm bench search [N]     Search: build, load, add one mail, 14 query shapes, cold and
+                                           warm, at 2,000, 20,000 and 100,000 mails (or just N).
        tgm bench all [N]        generate, startup and inbox, then a verdict against the
                                            targets. Not sync: see `bench sync`.";
 
@@ -176,6 +178,8 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         ["inbox", n] => inbox_report(parse_count(n)?),
         ["sync"] => sync_howto(DEFAULT_COUNT),
         ["sync", n] => sync_howto(parse_count(n)?),
+        ["search"] => search_report(&SEARCH_SIZES),
+        ["search", n] => search_report(&[parse_count(n)?]),
         ["all"] => all(DEFAULT_COUNT),
         ["all", n] => all(parse_count(n)?),
         _ => Err(format!("Usage:\n{HELP}")),
@@ -193,13 +197,26 @@ fn parse_count(text: &str) -> Result<u32, String> {
 
 #[path = "../tests/fixtures/generate.rs"]
 mod generate;
-use generate::{Rng, SENDERS, WORDS, hostile_subject, lorem, thread_size};
+use generate::{Rng, SENDERS, WORDS, Zipf, hostile_subject, lorem, thread_size};
 
 /// Fills a database with about `total` messages. Returns the numbers of the
 /// messages that were marked removed. About a third of the conversations are
 /// in the Inbox, 5% of messages are partly stored, 3% removed, 8% have a
 /// hostile subject.
 fn fill(store: &Store, account: i64, total: u32, seed: u64, first_id: u64) -> Result<u64, String> {
+    fill_with(store, account, total, seed, first_id, None)
+}
+
+/// Like `fill`. With a vocabulary, words follow a Zipf-like spread and about
+/// a third of the mails have only an HTML body, as real mail does.
+fn fill_with(
+    store: &Store,
+    account: i64,
+    total: u32,
+    seed: u64,
+    first_id: u64,
+    zipf: Option<&Zipf>,
+) -> Result<u64, String> {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
     let now = 1_796_999_400i64;
     let mut batch: Vec<NewMessage> = Vec::new();
@@ -214,6 +231,8 @@ fn fill(store: &Store, account: i64, total: u32, seed: u64, first_id: u64) -> Re
         let start = now - (rng.below(5 * 365 * 86_400) as i64);
         let subject = if rng.below(100) < 8 {
             hostile_subject(&mut rng)
+        } else if let Some(z) = zipf {
+            format!("{} {} {}", z.pick(&mut rng), z.pick(&mut rng), thread)
         } else {
             format!(
                 "{} {} {}",
@@ -227,15 +246,20 @@ fn fill(store: &Store, account: i64, total: u32, seed: u64, first_id: u64) -> Re
             made += 1;
             let partly = rng.below(100) < 5;
             let text_len = 300 + rng.below(5_000) as usize;
-            let body_text = if partly {
+            let html_only = zipf.is_some() && rng.below(100) < 30;
+            let make = |rng: &mut Rng| match zipf {
+                Some(z) => z.text(rng, text_len),
+                None => lorem(rng, text_len),
+            };
+            let body_text = if partly || html_only {
                 String::new()
             } else {
-                lorem(&mut rng, text_len)
+                make(&mut rng)
             };
             let body_html = if partly {
                 String::new()
             } else {
-                format!("<html><body>{}</body></html>", lorem(&mut rng, text_len))
+                format!("<html><body>{}</body></html>", make(&mut rng))
             };
             let mut flags = 0;
             if rng.below(100) < 70 {
@@ -253,6 +277,9 @@ fn fill(store: &Store, account: i64, total: u32, seed: u64, first_id: u64) -> Re
                 uid: Some(u32::try_from(id % 4_000_000_000).unwrap_or(0)),
                 labels: if in_inbox && (k + 1 == size || rng.below(2) == 0) {
                     "\\\\Inbox".into()
+                } else if zipf.is_some() {
+                    // One label per mail, so a `label:` query finds something.
+                    "Work".into()
                 } else {
                     "Work\nPersonal".into()
                 },
@@ -841,5 +868,310 @@ fn verdict(inbox: Option<&InboxNumbers>, startup: Option<&StartupNumbers>) {
                 .map_or_else(|| "n/a".to_string(), |mb| mb.to_string()),
             n.written_per_second
         );
+    }
+}
+
+// ---- search ------------------------------------------------------------------
+
+/// The mailbox sizes `bench search` covers when no number is given.
+const SEARCH_SIZES: [u32; 3] = [2_000, 20_000, 100_000];
+const WARM_UP: usize = 20;
+const TIMED: usize = 300;
+/// The search verdict: p95 under this, and the stretch goal.
+const SEARCH_TARGET_MS: f64 = 2.0;
+const SEARCH_STRETCH_MS: f64 = 1.0;
+
+/// The query shapes, as typed in the bar. Words come from the made-up
+/// vocabulary: 0 is the most common, higher numbers are rarer.
+fn query_shapes(z: &Zipf) -> Vec<(&'static str, String)> {
+    let w = |n: usize| z.word(n).to_string();
+    vec![
+        ("one common word", format!("{} ", w(0))),
+        ("one middling word", format!("{} ", w(100))),
+        ("one rare word", format!("{} ", w(4_000))),
+        ("a word that is nowhere", "zzzzqqqq ".to_string()),
+        ("two words", format!("{} {} ", w(0), w(10))),
+        ("three words", format!("{} {} {} ", w(0), w(10), w(100))),
+        ("a phrase", format!("\"{} {}\" ", w(0), w(1))),
+        ("a word being typed (prefix)", w(2)[..3].to_string()),
+        ("either of two words", format!("{} OR {} ", w(20), w(200))),
+        ("a word, without another", format!("{} -{} ", w(0), w(1))),
+        ("from: a sender", "from:ayesha ".to_string()),
+        ("subject: a common word", format!("subject:{} ", w(0))),
+        ("a word, unread only", format!("{} is:unread ", w(5))),
+        (
+            "a word, a label and a date",
+            // The fake mailbox has no label list, so the name is typed as stored.
+            format!("{} label:Work after:2024-01-01 ", w(5)),
+        ),
+    ]
+}
+
+/// What one size of `bench search` found.
+struct SearchNumbers {
+    total: u32,
+    worst_warm_p95: f64,
+    worst_shape: &'static str,
+}
+
+fn mb(bytes: u64) -> f64 {
+    bytes as f64 / 1_048_576.0
+}
+
+fn mem(memory: Option<u64>) -> String {
+    memory.map_or_else(|| "n/a".to_string(), |m| format!("{m} MB"))
+}
+
+fn search_numbers(total: u32) -> Result<SearchNumbers, String> {
+    use crate::search::build::{self, Built, Progress};
+    use crate::search::file::{self, STRETCH_ROUNDS, SearchKey};
+    use crate::search::{index::Index, run, words};
+
+    let work = Work::new()?;
+    guard_against_signals(work.dir.clone(), work.used_keyring.clone());
+    let (key, _) = bench_key(&work)?;
+    let zipf = Zipf::new();
+    let store = Store::open(&work.db(), &key).map_err(|e| e.to_string())?;
+    let account = store.ensure_account(ADDRESS).map_err(|e| e.to_string())?;
+    let began = Instant::now();
+    fill_with(&store, account, total, 1, 0, Some(&zipf))?;
+    println!(
+        "\n== {total} mails (made in {:.1} s, file {:.0} MB) ==",
+        began.elapsed().as_secs_f64(),
+        mb(std::fs::metadata(work.db()).map(|m| m.len()).unwrap_or(0))
+    );
+    let after_fill = crate::platform::peak_memory_mb();
+
+    // Build from the store, then save, then load.
+    let search_key = SearchKey::derive(&key, STRETCH_ROUNDS);
+    let saved = work.dir.join("search.idx");
+    let progress = Progress::default();
+    let began = Instant::now();
+    let built = build::load_or_build(&store, account, Some((&saved, &search_key)), &progress)
+        .map_err(|e| format!("build failed: {e:?}"))?;
+    let build_time = began.elapsed();
+    let after_build = crate::platform::peak_memory_mb();
+    let began = Instant::now();
+    let loaded = file::load(&saved, &search_key, account).ok_or("the saved index did not load")?;
+    let load_time = began.elapsed();
+    let began = Instant::now();
+    let mut again = Built::default();
+    let _ = build::reconcile(&store, account, &mut again, &Progress::default());
+    let reconcile_time = began.elapsed();
+    println!(
+        "Build from the store (and save): {:.2} s, {} mails, file {:.1} MB",
+        build_time.as_secs_f64(),
+        built.index.mail_count(),
+        mb(std::fs::metadata(&saved).map(|m| m.len()).unwrap_or(0))
+    );
+    println!(
+        "Load from the saved file: {:.0} ms ({} mails){}",
+        load_time.as_secs_f64() * 1000.0,
+        loaded.index.mail_count(),
+        if search_key_is_stretched(&key) {
+            " - includes the passphrase stretch"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "Second full build, no file: {:.2} s",
+        reconcile_time.as_secs_f64()
+    );
+    println!(
+        "Memory (peak of this process, includes the made-up mailbox): {} after making it, {} after the build",
+        mem(after_fill),
+        mem(after_build)
+    );
+    drop(again);
+
+    // Add one mail to a loaded index.
+    let mut index: Index = loaded.index;
+    let mut rng = Rng(0xABCD_EF01);
+    let mut adds = Vec::with_capacity(TIMED);
+    for i in 0..TIMED {
+        let text = zipf.text(&mut rng, 3_000);
+        let id = 900_000_000 + i as u64;
+        let began = Instant::now();
+        let list = words::body_words(&text, "");
+        index.add_mail(id, id, list);
+        adds.push(began.elapsed());
+        index.remove_mail(id);
+    }
+    show("add one mail (words + index)", stats(adds));
+
+    // HTML conversion: the same kind of body as text and as HTML.
+    let mut plain = Vec::with_capacity(TIMED);
+    let mut html = Vec::with_capacity(TIMED);
+    for _ in 0..TIMED {
+        let len = 300 + rng.below(5_000) as usize;
+        let text = zipf.text(&mut rng, len);
+        let page = format!("<html><body>{text}</body></html>");
+        let began = Instant::now();
+        let _ = words::body_words(&text, "");
+        plain.push(began.elapsed());
+        let began = Instant::now();
+        let _ = words::body_words("", &page);
+        html.push(began.elapsed());
+    }
+    let (plain, html) = (stats(plain), stats(html));
+    show("words of a plain-text body", plain);
+    show("words of an HTML-only body", html);
+    println!(
+        "  HTML costs {:.1}x the plain text (p50); about a third of the made-up mails are HTML only",
+        html.p50 / plain.p50.max(0.000_001)
+    );
+
+    // The query shapes: first run (cold), then warm.
+    println!(
+        "Queries (first {PAGE} rows, {WARM_UP} warm-up and {TIMED} timed runs; cold = the very first run after loading):",
+        PAGE = run::PAGE
+    );
+    println!(
+        "  {:<32} {:>5} {:>9} {:>9} {:>9} {:>9}",
+        "shape", "rows", "cold ms", "p50 ms", "p95 ms", "p99 ms"
+    );
+    let now = 1_796_999_400i64;
+    let mut worst = (0.0f64, "");
+    for (name, text) in query_shapes(&zipf) {
+        let query = crate::search::parse(&text).map_err(|e| e.to_string())?;
+        let once = || run::run(&index, &store, account, &query, now, 0, run::PAGE);
+        let began = Instant::now();
+        let rows = once().map_err(|e| e.to_string())?.len();
+        let cold = began.elapsed().as_secs_f64() * 1000.0;
+        for _ in 0..WARM_UP {
+            once().map_err(|e| e.to_string())?;
+        }
+        let mut samples = Vec::with_capacity(TIMED);
+        for _ in 0..TIMED {
+            let began = Instant::now();
+            once().map_err(|e| e.to_string())?;
+            samples.push(began.elapsed());
+        }
+        let s = stats(samples);
+        println!(
+            "  {name:<32} {rows:>5} {cold:>9.2} {:>9.2} {:>9.2} {:>9.2}",
+            s.p50, s.p95, s.p99
+        );
+        if s.p95 > worst.0 {
+            worst = (s.p95, name);
+        }
+    }
+
+    // Search while a build runs on another thread.
+    let (db, hex) = (work.db(), key.clone());
+    let job = build::start(move || Store::open(&db, &hex), account, None);
+    let query = crate::search::parse(&query_shapes(&zipf)[4].1).map_err(|e| e.to_string())?;
+    let mut during = Vec::new();
+    while !job.is_finished() && during.len() < 10 * TIMED {
+        let began = Instant::now();
+        run::run(&index, &store, account, &query, now, 0, run::PAGE).map_err(|e| e.to_string())?;
+        during.push(began.elapsed());
+    }
+    let runs = during.len();
+    job.finish().map_err(|e| format!("build failed: {e:?}"))?;
+    if runs > 0 {
+        show("two words, while a build runs", stats(during));
+        println!("  ({runs} searches fitted in the build)");
+    } else {
+        println!("  the build finished before one search could run");
+    }
+    Ok(SearchNumbers {
+        total,
+        worst_warm_p95: worst.0,
+        worst_shape: worst.1,
+    })
+}
+
+/// Whether the search key for this database key is stretched (a passphrase).
+fn search_key_is_stretched(key: &DbKey) -> bool {
+    key.is_passphrase()
+}
+
+fn search_report(sizes: &[u32]) -> Result<(), String> {
+    println!("Search speed. Timing is reported here and never asserted in the tests.");
+    let mut all_numbers = Vec::new();
+    for size in sizes {
+        all_numbers.push(search_numbers(*size)?);
+    }
+    println!("\nAgainst the search target (slowest query shape, warm, p95; release build):");
+    for n in &all_numbers {
+        let word = if n.worst_warm_p95 < SEARCH_TARGET_MS {
+            "met"
+        } else {
+            "MISSED"
+        };
+        let stretch = if n.worst_warm_p95 < SEARCH_STRETCH_MS {
+            ", stretch goal met"
+        } else {
+            ""
+        };
+        println!(
+            "  {word:<7} {:>7} mails: {:.2} ms ({}) (target under {SEARCH_TARGET_MS:.0} ms, stretch {SEARCH_STRETCH_MS:.0} ms){stretch}",
+            n.total, n.worst_warm_p95, n.worst_shape
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn bench_search_zipf_words_are_unique_and_skewed() {
+        let z = Zipf::new();
+        let mut seen = std::collections::HashSet::new();
+        for n in 0..Zipf::SIZE {
+            assert!(seen.insert(z.word(n).to_string()), "word {n} repeats");
+        }
+        let mut rng = Rng(7);
+        let (mut first, mut last) = (0, 0);
+        for _ in 0..50_000 {
+            let w = z.pick(&mut rng);
+            if w == z.word(0) {
+                first += 1;
+            }
+            if w == z.word(Zipf::SIZE - 1) {
+                last += 1;
+            }
+        }
+        assert!(first > 100 * last.max(1), "{first} against {last}");
+    }
+
+    #[test]
+    fn bench_search_has_14_shapes_that_all_parse() {
+        let shapes = query_shapes(&Zipf::new());
+        assert_eq!(shapes.len(), 14);
+        for (name, text) in shapes {
+            let query = crate::search::parse(&text).unwrap();
+            assert!(query.expr.is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn bench_search_small_run_finds_mail() {
+        // A small fake mailbox through the same fill, build and run code.
+        let dir = std::env::temp_dir().join(format!("tg-bench-search-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = secrets::key_from_passphrase(PASSPHRASE).unwrap();
+        let store = Store::open(&dir.join("t.db"), &key).unwrap();
+        let account = store.ensure_account(ADDRESS).unwrap();
+        let z = Zipf::new();
+        fill_with(&store, account, 300, 1, 0, Some(&z)).unwrap();
+        let built = crate::search::build::load_or_build(
+            &store,
+            account,
+            None,
+            &crate::search::build::Progress::default(),
+        )
+        .unwrap();
+        let query = crate::search::parse(&format!("{} ", z.word(0))).unwrap();
+        let rows =
+            crate::search::run::run(&built.index, &store, account, &query, 1_796_999_400, 0, 50)
+                .unwrap();
+        assert!(!rows.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
