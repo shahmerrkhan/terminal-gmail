@@ -4,9 +4,7 @@
 
 https://github.com/user-attachments/assets/e5499f3b-7ae2-42a0-9477-337ad12b8f2b
 
-Music: "Floating Cities" by Kevin MacLeod (incompetech.com)<br>
-Licensed under Creative Commons: By Attribution 4.0 License<br>
-http://creativecommons.org/licenses/by/4.0/
+<sub>Music: "Floating Cities" by Kevin MacLeod (incompetech.com), <a href="http://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a></sub>
 
 > **Early software (0.1.0).** It has only been tried on a throwaway Gmail account, and sending has not been checked on a real one. Use a throwaway or test account first, not your main mail. Nothing is sent anywhere except to Gmail. Real-account checks are listed in `docs/manual-checks.md`.
 
