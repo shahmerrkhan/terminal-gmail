@@ -19,14 +19,14 @@
 - Stays within Gmail's daily download limit and carries on later
 - Keeps the first download going with the window closed (`tgm background start`)
 - Imports a Google Takeout export, so mail you already have does not need downloading again
+- Searches your stored mail offline: press `/` and type. It looks in subject, people and the full text, and understands `from:`, `to:`, `subject:`, `label:`, `is:`, `has:`, `after:`, `before:` and quotes, `OR` and `-`. Searches that need Gmail itself (`size:`, `larger:`, `smaller:`, `in:trash`, `in:spam`, `has:drive`, Important, Muted, Snoozed) say "not available offline". The first start builds a search index in the background (the bar shows `indexing`), and results marked `partial` come from mail that is still downloading. The index is a separate encrypted file, `search.idx`, next to the database; it is rebuilt if it is missing or stale. On very large mailboxes search is slower than the 2 ms goal; the measured numbers are in `docs/speed.md`.
 - Fast: with 20,000 made-up emails the inbox shows in about 17 ms and scrolling takes 1 to 2 ms. These numbers are from `docs/speed.md`. They were measured on made-up mail, not yet on a real account.
 
 ## Planned (not in the program yet)
 
-- Instant offline search
 - A focus view for coding, with your own rules
 
-Neither of these works today. There is no search and no focus view in this version.
+This does not work today. There is no focus view in this version.
 
 One more thing that is missing: mail is not kept up to date while the app is closed after the first download. The background download ends when the first download is complete.
 
@@ -90,6 +90,7 @@ Press `?` in the app for the full list. The main ones:
 |---|---|---|
 | List | `j` `k` | Next, previous conversation |
 | List | `Enter` | Open the conversation |
+| List | `/` | Search (`Enter` goes to the results, `Esc` closes) |
 | List | `Tab`, `Shift-Tab` | Next, previous tab |
 | List | `h` | Go to the sidebar (`l` there goes back) |
 | List or conversation | `e` `#` `!` | Archive, trash, report spam |

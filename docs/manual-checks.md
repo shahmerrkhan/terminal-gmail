@@ -2,6 +2,51 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## Step 20: search (real Gmail, real machines)
+
+Step 20 adds offline search and a saved index file, `search.idx`, next to `mail.db`. The database stays at version 13. None of these steps is run automatically and nothing in the tests touches real Gmail. Use the throwaway account. Write down counts and times only, never mail text, addresses of other people, a password or a passphrase. Risky ones first; each says which part of the build it checks.
+
+### M20-2 (risky: changes the passphrase on your real database) Passphrase change deletes the index file
+
+- [ ] Search for one word and write down only the number of results. Close tgm, so `search.idx` is saved.
+- [ ] Change the passphrase in Settings. `search.idx` is deleted (check the folder: the file is gone or new, never the old one).
+- [ ] Start again with the new passphrase. The bar shows `indexing` while the index is built again. The same search gives the same number of results. *Affects: dropping the index when the passphrase changes.*
+
+### M20-0 (risky: first real start of the search build on your real database) First start, then a stale file
+
+- [ ] Start the build with no `search.idx` in the folder. The first build runs in the background and writes `search.idx` when it ends. Write down the file size only.
+- [ ] Quit and start again: the index loads from the file, with no `indexing` label for the whole mailbox.
+- [ ] Close tgm, receive or download a few more mails with the old copy of the file kept aside, then put the old file back. Start tgm: it catches up (the new mails are found) and nothing is lost. A broken or wrong file is thrown away and rebuilt without an error message. *Affects: build, reconcile, save and load.*
+
+### M20-1 The `indexing` label
+
+- [ ] During the first build the bar shows `indexing N%` and the number goes up. The list and other keys stay usable while it runs.
+- [ ] When the build ends, results appear for what you typed. A stalled build shows "paused" and carries on from where it stopped.
+
+### M20-3 The `partial` note
+
+- [ ] While the first download is still running, search for a word that is in a mail you know is only partly stored. It is found and the bar shows `partial`. After the download ends, the note goes away.
+
+### M20-4 New mail
+
+- [ ] With a search open, send a mail to the throwaway account that contains an unusual word. Within one refresh a search for that word finds it, and its conversation is in the right place in the order (newest first, like the inbox).
+- [ ] Mail you trash or that Gmail removes is no longer found.
+
+### M20-5 Operators
+
+- [ ] `from:`, `to:`, `cc:`, `subject:`, `label:`, `in:`, `is:unread`, `has:`, `after:`, `before:`, `older_than:` and `newer_than:` each give the results you expect on a mailbox you know. Quotes (a phrase), `OR`, `-word` and `( )` work.
+- [ ] `size:`, `larger:`, `smaller:`, `in:trash`, `in:spam`, `has:drive`, Important, Muted and Snoozed say "not available offline".
+
+### M20-6 No matches and a bad search
+
+- [ ] A word that is nowhere shows "No matches".
+- [ ] A search the program cannot read shows "Can't read that search." This is a different message from "No matches".
+
+### M20-7 Privacy
+
+- [ ] After a session with many searches, look through `terminal-gmail.log`: no query text and no mail text, only counts, sizes and internal numbers.
+- [ ] On Linux and Mac, `search.idx` has mode 0600 (`ls -l`), the same as the other private files. The file is not readable as text (it is encrypted).
+
 ## Rename: `tmail` to `tgm` (real machine, no Gmail needed except for the lock check)
 
 ### MR-1 (risky: two versions on one data folder) Old command removed, old background copy still reachable
