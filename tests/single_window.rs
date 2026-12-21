@@ -75,8 +75,15 @@ fn a_new_window_starts_once_the_first_has_gone() {
     let out = tgm(&dir, &[]);
     let said = String::from_utf8_lossy(&out.stdout);
     let errors = String::from_utf8_lossy(&out.stderr);
-    // Past the lock: the normal first screen of a new install.
-    assert!(said.contains("Welcome to Terminal Gmail."), "{said}");
+    // Past the lock: the normal first step of a new install. With a system
+    // keyring that is the welcome screen; with none (CI) it is the passphrase
+    // question, which cannot be answered with no terminal.
+    assert!(
+        said.contains("Welcome to Terminal Gmail.")
+            || said
+                .contains("No system keyring was found, so a passphrase will protect your mail."),
+        "{said}"
+    );
     assert!(!errors.contains(BUSY_MESSAGE), "{errors}");
     // The window's own lock was freed again when it ended.
     assert!(WindowLock::acquire(&dir).is_ok());
