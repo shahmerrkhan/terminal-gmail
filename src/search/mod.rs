@@ -10,6 +10,11 @@ pub mod query;
 pub mod run;
 pub mod words;
 
+#[cfg(test)]
+mod reference;
+#[cfg(test)]
+mod same;
+
 pub use query::{
     Date, Expr, Field, Flag, Folder, Query, QueryError, Span, SpanUnit, Term, Text, Unavailable,
     parse,

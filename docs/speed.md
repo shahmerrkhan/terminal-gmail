@@ -57,6 +57,8 @@ One thing to know: the summary-table triggers make saving mail about 9 times slo
 
 ## Search (step 9)
 
+The numbers in this section are from before the speed fixes. See "Search speed fixes" at the end for what changed and the numbers after each fix.
+
 Run it with `cargo run --release -- bench search` (all three sizes, about 7 minutes and 2.6 GB of memory at the top size) or `bench search N` for one size. It prints counts, times and sizes only, never mail. Timing is reported and never asserted in the tests.
 
 ### In plain words
@@ -92,3 +94,52 @@ At 100,000 mails the shapes that miss are a word without another (95 ms), a phra
 The 14 shapes: one common word, one middling word, one rare word, a word that is nowhere, two words, three words, a phrase, a word being typed, either of two words, a word without another, `from:`, `subject:`, a word with `is:unread`, a word with a label and a date. Each runs 20 warm-up and 300 timed times, for the first 50 rows.
 
 Measured 2026-12-20 on the same machine as above, release build, `/tmp` on the system disk.
+
+## Search speed fixes
+
+Measured 2026-12-21, same machine, release build, `bench search` at 2,000 / 20,000 / 100,000 mails. Counts, times and sizes only.
+
+### What was measured first (before any change)
+
+At 100,000 mails (96,968 shown): 37.9 million words in all (390 per mail), 14,692 different words, 5.45 million (word, conversation) entries, 10,511 conversations.
+
+- **Slow queries.** Every query asked the index for the whole list of matching conversations, then looked at the first 50 only. A word without another word spent its time on the other side: about 10,000 candidates were pulled from the database in chunks of 100, and almost all were thrown away by the "without" check after the database read. A phrase checked every candidate conversation's mails word by word before showing any. "Either of two words", a word being typed and "no word to start from" each built and sorted a whole new list per search.
+- **Memory.** Each saved word of each mail is its own small piece of text in memory (about 56 bytes for a 6-letter word, once per time it is used). 37.9 million of them is about 2.1 GB. The conversation lists are about 0.3 GB. The old note that the index alone was "about 650 MB" was a wrong subtraction.
+- **Load, 22.3 s.** Reading the file 0.13 s, decrypting 0.12 s, stretching the key under 0.01 s (keyring key; a passphrase adds the 600,000 rounds), unpacking 19.2 s. Unpacking makes one fresh copy of the text per word use (37.9 million), then adds each mail to the word lists one by one.
+
+### Fix 1: query speed
+
+The index now hands out matches one at a time, newest first, instead of whole lists. The runner starts from the smallest part of the query, drops anything the index alone can rule out (including "without" words) before the database is asked, and stops when it has the 50 rows it wants. The index also keeps the list of all conversations in order, so a search with no word to start from does not sort them every time. No change to the index file.
+
+Search results stay the same: a test (`search::same`) runs the old index and runner (a test-only copy) against the new ones on made-up mail through adds, removes, updates and date changes, over about 1,000 queries of every shape, with skips and limits, and compares matches and order.
+
+Slowest-shape verdict, warm, p95 (target under 2 ms, stretch 1 ms):
+
+| Mails | Before | After |
+|---|---|---|
+| 2,000 | 2.23 ms, missed (earlier run 1.41 ms) | 1.29 ms, met |
+| 20,000 | 8.47 ms, missed | 1.20 ms, met |
+| 100,000 | 58.20 ms, missed (95 ms in the step 9 run) | 1.00 ms, met (stretch not met, at the limit) |
+
+Every shape, p95 in ms, before → after:
+
+| Shape | 2,000 | 20,000 | 100,000 |
+|---|---|---|---|
+| one common word | 0.26 → 0.18 | 0.35 → 0.16 | 0.31 → 0.19 |
+| one middling word | 0.20 → 0.13 | 0.41 → 0.17 | 0.24 → 0.17 |
+| one rare word | 0.03 → 0.02 | 0.34 → 0.18 | 0.23 → 0.28 |
+| a word that is nowhere | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 |
+| two words | 0.25 → 0.13 | 0.43 → 0.16 | 1.18 → 0.17 |
+| three words | 0.20 → 0.23 | 0.53 → 0.29 | 0.98 → 0.18 |
+| a phrase | 0.59 → 0.35 | 5.56 → 0.36 | 18.74 → 0.41 |
+| a word being typed (prefix) | 0.31 → 0.13 | 1.07 → 0.16 | 2.21 → 0.34 |
+| either of two words | 0.30 → 0.24 | 2.09 → 0.17 | 4.22 → 0.19 |
+| a word, without another | 0.58 → 0.02 | 8.47 → 0.14 | 58.20 → 0.60 |
+| from: a sender | 0.17 → 0.15 | 0.43 → 0.16 | 0.30 → 0.21 |
+| subject: a common word | 0.22 → 0.21 | 0.37 → 0.21 | 0.31 → 0.22 |
+| a word, unread only | 0.22 → 0.14 | 1.04 → 0.33 | 0.30 → 0.22 |
+| a word, a label and a date | 1.41 → 1.29 | 3.01 → 1.20 | 1.56 → 1.00 |
+
+The remaining slowest shape (a label and a date) spends its time on one database check per candidate conversation, not in the index.
+
+Cold (the very first run of a shape after load) at 100,000 mails: first phrase 2,113 ms → 15 ms, first prefix 22 ms → 0.6 ms. Build, load and memory are unchanged by this fix (build 47 s, load 15 s, peak 2,583 MB in this run; these numbers move by tens of percent from run to run on this machine).

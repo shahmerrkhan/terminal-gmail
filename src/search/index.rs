@@ -3,7 +3,8 @@
 //! mail it keeps the word sequence, so phrases can be checked. Pure data in,
 //! IDs out: nothing here reads the store or logs, and no text is printed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, btree_set};
+use std::iter::Rev;
 use std::ops::Bound;
 
 /// Where a conversation sits in the list. The first two parts are exactly
@@ -37,6 +38,9 @@ pub struct Index {
     threads: HashMap<u64, BTreeSet<u64>>,
     /// Conversation -> newest date; absent means 0.
     dates: HashMap<u64, i64>,
+    /// Every conversation that holds a mail, in list order (read from the
+    /// back), so a search with no word to start from can still walk the list.
+    all: BTreeSet<Pos>,
 }
 
 impl Index {
@@ -87,7 +91,11 @@ impl Index {
             }
             *n += 1;
         }
-        self.threads.entry(thrid).or_default().insert(msgid);
+        let set = self.threads.entry(thrid).or_default();
+        if set.is_empty() {
+            self.all.insert(pos(thrid, date));
+        }
+        set.insert(msgid);
         self.mails.insert(msgid, Mail { thrid, words });
     }
 
@@ -117,6 +125,7 @@ impl Index {
             set.remove(&msgid);
             if set.is_empty() {
                 self.threads.remove(&thrid);
+                self.all.remove(&pos(thrid, date));
             }
         }
     }
@@ -142,6 +151,8 @@ impl Index {
         let Some(mails) = self.threads.get(&thrid) else {
             return;
         };
+        self.all.remove(&pos(thrid, old));
+        self.all.insert(pos(thrid, last_date));
         let mut seen: HashSet<&str> = HashSet::new();
         for msgid in mails {
             if let Some(mail) = self.mails.get(msgid) {
@@ -159,10 +170,7 @@ impl Index {
 
     /// Conversations holding the word, newest first.
     pub fn word(&self, word: &str) -> Vec<u64> {
-        match self.words.get(word) {
-            Some(p) => p.order.iter().rev().map(|k| k.2).collect(),
-            None => Vec::new(),
-        }
+        self.hits_any(&[word]).iter().collect()
     }
 
     /// Where a conversation sits in the list, as `ThreadRow::key()` gives it
@@ -175,7 +183,44 @@ impl Index {
     /// Conversations holding a word that starts with `prefix` (the word
     /// itself counts), newest first.
     pub fn prefix(&self, prefix: &str) -> Vec<u64> {
-        let mut merged: BTreeSet<Pos> = BTreeSet::new();
+        self.hits_prefix(prefix).iter().collect()
+    }
+
+    /// Conversations holding every word (not necessarily in one mail).
+    pub fn all_of(&self, words: &[&str]) -> Vec<u64> {
+        self.hits_all(words).iter().collect()
+    }
+
+    /// Conversations holding at least one of the words.
+    pub fn any_of(&self, words: &[&str]) -> Vec<u64> {
+        self.hits_any(words).iter().collect()
+    }
+
+    /// Conversations with a mail holding the words next to each other, in
+    /// this order.
+    pub fn phrase(&self, words: &[&str]) -> Vec<u64> {
+        self.hits_phrase(words).iter().collect()
+    }
+
+    /// Every conversation known, newest first.
+    pub fn all_threads(&self) -> Vec<u64> {
+        self.threads_newest_first().collect()
+    }
+
+    /// Every conversation known, newest first, one at a time.
+    pub fn threads_newest_first(&self) -> impl Iterator<Item = u64> + '_ {
+        self.all.iter().rev().map(|k| k.2)
+    }
+
+    /// Conversations holding at least one of the words, lazily.
+    pub fn hits_any(&self, words: &[&str]) -> Hits<'_> {
+        let list: Vec<&Posting> = words.iter().filter_map(|w| self.words.get(*w)).collect();
+        Hits::new(self, Kind::Any(list))
+    }
+
+    /// Conversations holding a word that starts with `prefix`, lazily.
+    pub fn hits_prefix(&self, prefix: &str) -> Hits<'_> {
+        let mut list = Vec::new();
         for (word, posting) in self
             .words
             .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
@@ -183,69 +228,165 @@ impl Index {
             if !word.starts_with(prefix) {
                 break;
             }
-            merged.extend(posting.order.iter().copied());
+            list.push(posting);
         }
-        merged.iter().rev().map(|k| k.2).collect()
+        Hits::new(self, Kind::Any(list))
     }
 
-    /// Conversations holding every word (not necessarily in one mail).
-    pub fn all_of(&self, words: &[&str]) -> Vec<u64> {
-        let mut postings = Vec::new();
-        for w in words {
-            match self.words.get(*w) {
-                Some(p) => postings.push(p),
-                None => return Vec::new(),
+    /// Conversations holding every word, lazily.
+    pub fn hits_all(&self, words: &[&str]) -> Hits<'_> {
+        match self.postings_of(words) {
+            Some(list) if !words.is_empty() => Hits::new(self, Kind::All(list)),
+            _ => Hits::new(self, Kind::Nothing),
+        }
+    }
+
+    /// Conversations with a mail holding the words in a row, lazily.
+    pub fn hits_phrase(&self, words: &[&str]) -> Hits<'_> {
+        match self.postings_of(words) {
+            Some(list) if !words.is_empty() => Hits::new(
+                self,
+                Kind::Phrase(list, words.iter().map(|w| w.to_string()).collect()),
+            ),
+            _ => Hits::new(self, Kind::Nothing),
+        }
+    }
+
+    /// The postings of words that must all exist.
+    fn postings_of(&self, words: &[&str]) -> Option<Vec<&Posting>> {
+        words.iter().map(|w| self.words.get(*w)).collect()
+    }
+
+    /// Whether a conversation has a mail with the words in a row.
+    fn has_run(&self, thrid: u64, words: &[String]) -> bool {
+        self.threads.get(&thrid).is_some_and(|mails| {
+            mails
+                .iter()
+                .filter_map(|id| self.mails.get(id))
+                .any(|m| contains_run(&m.words, words))
+        })
+    }
+}
+
+enum Kind<'a> {
+    Nothing,
+    /// At least one of the postings.
+    Any(Vec<&'a Posting>),
+    /// All of the postings.
+    All(Vec<&'a Posting>),
+    /// All of the postings, and the words in a row in one mail.
+    Phrase(Vec<&'a Posting>, Vec<String>),
+}
+
+/// The conversations an index question matches, not yet listed: ask for them
+/// newest first one at a time (`iter`), whether one is among them (`has`),
+/// or about how many there are (`estimate`, never less than the true count
+/// for `Any`, and for the rest an upper bound).
+pub struct Hits<'a> {
+    index: &'a Index,
+    kind: Kind<'a>,
+}
+
+type Walk<'a> = Rev<btree_set::Iter<'a, Pos>>;
+
+impl<'a> Hits<'a> {
+    fn new(index: &'a Index, kind: Kind<'a>) -> Self {
+        Self { index, kind }
+    }
+
+    /// An answer with nothing in it.
+    pub fn nothing(index: &'a Index) -> Self {
+        Self::new(index, Kind::Nothing)
+    }
+
+    pub fn estimate(&self) -> usize {
+        let len = |p: &&Posting| p.order.len();
+        match &self.kind {
+            Kind::Nothing => 0,
+            Kind::Any(l) => l.iter().map(len).sum(),
+            Kind::All(l) | Kind::Phrase(l, _) => l.iter().map(len).min().unwrap_or(0),
+        }
+    }
+
+    pub fn has(&self, thrid: u64) -> bool {
+        match &self.kind {
+            Kind::Nothing => false,
+            Kind::Any(l) => l.iter().any(|p| p.mails.contains_key(&thrid)),
+            Kind::All(l) => l.iter().all(|p| p.mails.contains_key(&thrid)),
+            Kind::Phrase(l, words) => {
+                l.iter().all(|p| p.mails.contains_key(&thrid)) && self.index.has_run(thrid, words)
             }
         }
-        let Some(rarest) = postings.iter().min_by_key(|p| p.order.len()) else {
-            return Vec::new();
-        };
-        rarest
-            .order
-            .iter()
-            .rev()
-            .filter(|k| postings.iter().all(|p| p.mails.contains_key(&k.2)))
-            .map(|k| k.2)
-            .collect()
     }
 
-    /// Conversations holding at least one of the words.
-    pub fn any_of(&self, words: &[&str]) -> Vec<u64> {
-        let merged: BTreeSet<Pos> = words
-            .iter()
-            .filter_map(|w| self.words.get(*w))
-            .flat_map(|p| p.order.iter().copied())
-            .collect();
-        merged.iter().rev().map(|k| k.2).collect()
-    }
-
-    /// Conversations with a mail holding the words next to each other, in
-    /// this order.
-    pub fn phrase(&self, words: &[&str]) -> Vec<u64> {
-        if words.is_empty() {
-            return Vec::new();
+    /// The conversations, newest first.
+    pub fn iter(&self) -> Box<dyn Iterator<Item = u64> + '_> {
+        match &self.kind {
+            Kind::Nothing => Box::new(std::iter::empty()),
+            Kind::Any(l) => match l.as_slice() {
+                [] => Box::new(std::iter::empty()),
+                [one] => Box::new(one.order.iter().rev().map(|k| k.2)),
+                many => Box::new(Union::new(many)),
+            },
+            Kind::All(l) | Kind::Phrase(l, _) => {
+                let Some(rarest) = l.iter().min_by_key(|p| p.order.len()) else {
+                    return Box::new(std::iter::empty());
+                };
+                let all = rarest
+                    .order
+                    .iter()
+                    .rev()
+                    .filter(move |k| l.iter().all(|p| p.mails.contains_key(&k.2)))
+                    .map(|k| k.2);
+                match &self.kind {
+                    Kind::Phrase(_, words) => {
+                        Box::new(all.filter(move |t| self.index.has_run(*t, words)))
+                    }
+                    _ => Box::new(all),
+                }
+            }
         }
-        self.all_of(words)
-            .into_iter()
-            .filter(|thrid| {
-                self.threads.get(thrid).is_some_and(|mails| {
-                    mails
-                        .iter()
-                        .filter_map(|id| self.mails.get(id))
-                        .any(|m| contains_run(&m.words, words))
-                })
-            })
-            .collect()
     }
+}
 
-    /// Every conversation known, newest first.
-    pub fn all_threads(&self) -> Vec<u64> {
-        let ordered: BTreeMap<Pos, ()> = self
-            .threads
-            .keys()
-            .map(|t| (pos(*t, self.date(*t)), ()))
-            .collect();
-        ordered.keys().rev().map(|k| k.2).collect()
+/// Several postings read together, newest first, each conversation once.
+struct Union<'a> {
+    walks: Vec<Walk<'a>>,
+    heap: BinaryHeap<(Pos, usize)>,
+    last: Option<Pos>,
+}
+
+impl<'a> Union<'a> {
+    fn new(postings: &[&'a Posting]) -> Self {
+        let mut walks: Vec<Walk<'a>> = postings.iter().map(|p| p.order.iter().rev()).collect();
+        let mut heap = BinaryHeap::with_capacity(walks.len());
+        for (i, walk) in walks.iter_mut().enumerate() {
+            if let Some(k) = walk.next() {
+                heap.push((*k, i));
+            }
+        }
+        Self {
+            walks,
+            heap,
+            last: None,
+        }
+    }
+}
+
+impl Iterator for Union<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        while let Some((key, i)) = self.heap.pop() {
+            if let Some(next) = self.walks[i].next() {
+                self.heap.push((*next, i));
+            }
+            if self.last != Some(key) {
+                self.last = Some(key);
+                return Some(key.2);
+            }
+        }
+        None
     }
 }
 
@@ -257,10 +398,8 @@ fn distinct(words: &[String]) -> impl Iterator<Item = &str> {
         .filter(move |w| seen.insert(*w))
 }
 
-fn contains_run(haystack: &[String], run: &[&str]) -> bool {
-    haystack
-        .windows(run.len())
-        .any(|w| w.iter().map(String::as_str).eq(run.iter().copied()))
+fn contains_run(haystack: &[String], run: &[String]) -> bool {
+    haystack.windows(run.len()).any(|w| w == run)
 }
 
 #[cfg(test)]

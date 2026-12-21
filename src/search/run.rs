@@ -8,10 +8,9 @@
 //! does not tag words by field). Nothing here logs, and no query text is
 //! printed or put in an error.
 
-use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::iter::Peekable;
 
-use super::index::Index;
+use super::index::{Hits, Index};
 use super::query::{Date, Expr, Flag, Folder, Query, Span, SpanUnit, Term, Text};
 use super::words::words;
 use crate::store::threads::{ThreadRow, View};
@@ -23,42 +22,21 @@ pub const PAGE: usize = 50;
 /// How many candidates are loaded from the store at a time.
 const CHUNK: usize = 100;
 
-/// A list of conversations from the index, newest first.
-struct Look {
-    list: Vec<u64>,
-    set: OnceCell<HashSet<u64>>,
-}
-
-impl Look {
-    fn new(list: Vec<u64>) -> Self {
-        Self {
-            list,
-            set: OnceCell::new(),
-        }
-    }
-
-    fn has(&self, thrid: u64) -> bool {
-        self.set
-            .get_or_init(|| self.list.iter().copied().collect())
-            .contains(&thrid)
-    }
-}
-
 /// The query with the index already asked.
-enum Node {
+enum Node<'a> {
     /// Words, a phrase or a prefix: answered by the index.
-    Look(Look),
+    Look(Hits<'a>),
     /// `label:`, resolved to a view.
     Label(View),
     /// Read live from the store.
     Live(Term),
-    And(Vec<Node>),
-    Or(Vec<Node>),
-    Not(Box<Node>),
+    And(Vec<Node<'a>>),
+    Or(Vec<Node<'a>>),
+    Not(Box<Node<'a>>),
 }
 
 /// Whether the index alone decides the node.
-fn exact(node: &Node) -> bool {
+fn exact(node: &Node<'_>) -> bool {
     match node {
         Node::Look(_) => true,
         Node::And(c) | Node::Or(c) => c.iter().all(exact),
@@ -97,17 +75,22 @@ pub fn run(
     };
     let root = runner.compile(expr);
     let want = skip.saturating_add(limit);
-    let (candidates, guaranteed) = match runner.candidates(&root) {
-        Some(list) => (list, true),
-        None => (index.all_threads(), false),
-    };
+    let (stream, guaranteed): (Box<dyn Iterator<Item = u64> + '_>, bool) =
+        match runner.candidates(&root) {
+            Some(list) => (list, true),
+            None => (Box::new(index.threads_newest_first()), false),
+        };
+    // Whatever the index alone can rule out is dropped before the store is
+    // asked about it.
+    let mut stream = stream.filter(|t| runner.may(&root, *t));
     let mut hits: Vec<ThreadRow> = Vec::new();
     // Keeps pulling candidates until enough rows pass the live checks.
-    for chunk in candidates.chunks(CHUNK) {
-        if hits.len() >= want {
+    while hits.len() < want {
+        let chunk: Vec<u64> = stream.by_ref().take(CHUNK).collect();
+        if chunk.is_empty() {
             break;
         }
-        for row in store.threads_by_id(account_id, chunk)? {
+        for row in store.threads_by_id(account_id, &chunk)? {
             if hits.len() >= want {
                 break;
             }
@@ -119,10 +102,10 @@ pub fn run(
     Ok(hits.into_iter().skip(skip).collect())
 }
 
-impl Runner<'_> {
-    fn compile(&self, expr: &Expr) -> Node {
+impl<'a> Runner<'a> {
+    fn compile(&self, expr: &Expr) -> Node<'a> {
         match expr {
-            Expr::Term(Term::Text(t) | Term::In(_, t)) => Node::Look(Look::new(self.look(t))),
+            Expr::Term(Term::Text(t) | Term::In(_, t)) => Node::Look(self.look(t)),
             Expr::Term(Term::Label(name)) => Node::Label(self.label_view(name)),
             Expr::Term(term) => Node::Live(term.clone()),
             Expr::And(c) => Node::And(c.iter().map(|e| self.compile(e)).collect()),
@@ -143,58 +126,85 @@ impl Runner<'_> {
         View::Label(raw)
     }
 
-    fn look(&self, text: &Text) -> Vec<u64> {
+    fn look(&self, text: &Text) -> Hits<'a> {
         let (typed, prefix) = match text {
             Text::Word { text, prefix } => (text, *prefix),
             Text::Phrase(text) => (text, false),
         };
         let ws = words(typed);
         match ws.as_slice() {
-            [] => Vec::new(),
-            [one] if prefix => self.index.prefix(one),
-            [one] => self.index.word(one),
+            [] => Hits::nothing(self.index),
+            [one] if prefix => self.index.hits_prefix(one),
+            [one] => self.index.hits_any(&[one.as_str()]),
             many => {
                 let refs: Vec<&str> = many.iter().map(String::as_str).collect();
-                self.index.phrase(&refs)
+                self.index.hits_phrase(&refs)
             }
         }
     }
 
-    /// Conversations that can match, newest first, if the index can narrow
-    /// them down: a superset of the matches (the live checks still run).
-    fn candidates(&self, node: &Node) -> Option<Vec<u64>> {
+    /// About how many conversations the index can offer for the node, if it
+    /// can narrow them down at all.
+    fn estimate(node: &Node<'_>) -> Option<usize> {
         match node {
-            Node::Look(l) => Some(l.list.clone()),
-            Node::And(children) => {
-                let mut lists: Vec<Vec<u64>> =
-                    children.iter().filter_map(|c| self.candidates(c)).collect();
-                if lists.is_empty() {
-                    return None;
-                }
-                lists.sort_by_key(Vec::len);
-                let mut out = lists.remove(0);
-                for other in lists {
-                    let set: HashSet<u64> = other.into_iter().collect();
-                    out.retain(|t| set.contains(t));
-                }
-                Some(out)
-            }
+            Node::Look(l) => Some(l.estimate()),
+            Node::And(c) => c.iter().filter_map(Self::estimate).min(),
+            Node::Or(c) => c.iter().map(Self::estimate).sum::<Option<usize>>(),
+            _ => None,
+        }
+    }
+
+    /// Conversations that can match, newest first, if the index can narrow
+    /// them down: a superset of the matches (`may` and the live checks still
+    /// run). An `And` starts from its smallest part.
+    fn candidates<'n>(&'n self, node: &'n Node<'a>) -> Option<Box<dyn Iterator<Item = u64> + 'n>> {
+        match node {
+            Node::Look(l) => Some(l.iter()),
+            Node::And(children) => children
+                .iter()
+                .filter_map(|c| Some((Self::estimate(c)?, c)))
+                .min_by_key(|(n, _)| *n)
+                .and_then(|(_, c)| self.candidates(c)),
             Node::Or(children) => {
-                let mut all: HashSet<u64> = HashSet::new();
-                for c in children {
-                    all.extend(self.candidates(c)?);
-                }
-                let mut out: Vec<u64> = all.into_iter().collect();
-                out.sort_by_key(|t| std::cmp::Reverse(self.index.list_key(*t)));
-                Some(out)
+                Self::estimate(node)?;
+                let walks: Option<Vec<_>> = children.iter().map(|c| self.candidates(c)).collect();
+                Some(Box::new(Merge::new(self.index, walks?)))
             }
             _ => None,
         }
     }
 
+    /// Whether the index alone leaves the conversation possible: `false`
+    /// only when it surely does not match.
+    fn may(&self, node: &Node<'_>, thrid: u64) -> bool {
+        match node {
+            Node::Look(l) => l.has(thrid),
+            Node::And(c) => c.iter().all(|n| self.may(n, thrid)),
+            Node::Or(c) => c.iter().any(|n| self.may(n, thrid)),
+            Node::Not(inner) => !self.sure(inner, thrid),
+            Node::Label(_) | Node::Live(_) => true,
+        }
+    }
+
+    /// Whether the index alone says the conversation surely matches.
+    fn sure(&self, node: &Node<'_>, thrid: u64) -> bool {
+        match node {
+            Node::Look(l) => l.has(thrid),
+            Node::And(c) => c.iter().all(|n| self.sure(n, thrid)),
+            Node::Or(c) => c.iter().any(|n| self.sure(n, thrid)),
+            Node::Not(inner) => !self.may(inner, thrid),
+            Node::Label(_) | Node::Live(_) => false,
+        }
+    }
+
     /// Whether the conversation matches. `guaranteed` says the candidate
     /// list already holds only conversations that pass the index parts.
-    fn holds(&self, node: &Node, row: &ThreadRow, guaranteed: bool) -> Result<bool, StoreError> {
+    fn holds(
+        &self,
+        node: &Node<'_>,
+        row: &ThreadRow,
+        guaranteed: bool,
+    ) -> Result<bool, StoreError> {
         match node {
             Node::Look(l) => Ok(guaranteed || l.has(row.gm_thrid)),
             Node::Label(view) => Ok(self
@@ -250,6 +260,39 @@ impl Runner<'_> {
             // Words and labels are compiled to other nodes.
             Term::Text(_) | Term::In(..) | Term::Label(_) => false,
         })
+    }
+}
+
+/// Several lists of conversations, each newest first, read as one list with
+/// every conversation once.
+struct Merge<'n> {
+    index: &'n Index,
+    walks: Vec<Peekable<Box<dyn Iterator<Item = u64> + 'n>>>,
+}
+
+impl<'n> Merge<'n> {
+    fn new(index: &'n Index, walks: Vec<Box<dyn Iterator<Item = u64> + 'n>>) -> Self {
+        Self {
+            index,
+            walks: walks.into_iter().map(Iterator::peekable).collect(),
+        }
+    }
+}
+
+impl Iterator for Merge<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        let index = self.index;
+        let best = self
+            .walks
+            .iter_mut()
+            .filter_map(|w| w.peek().copied())
+            .max_by_key(|t| (index.list_key(*t), *t))?;
+        for walk in &mut self.walks {
+            while walk.next_if_eq(&best).is_some() {}
+        }
+        Some(best)
     }
 }
 

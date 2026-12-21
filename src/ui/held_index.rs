@@ -26,7 +26,7 @@ enum State {
     /// Could not be built; search stays off, nothing else is affected.
     Off,
     Building(Job),
-    Ready(Built),
+    Ready(Box<Built>),
 }
 
 pub struct HeldIndex {
@@ -101,7 +101,7 @@ impl HeldIndex {
 
     fn land(&mut self, result: Result<Built, BuildError>) {
         match result {
-            Ok(built) => self.state = State::Ready(built),
+            Ok(built) => self.state = State::Ready(Box::new(built)),
             Err(error) => {
                 log::warn!("search index not built: {}", kind(&error));
                 self.state = State::Off;
