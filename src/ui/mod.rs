@@ -11,12 +11,14 @@ pub mod attention;
 pub mod compose;
 pub mod edit;
 pub mod filepick;
+pub mod held_index;
 pub mod labels;
 pub mod list;
 pub mod loading;
 pub mod onboarding;
 pub mod outbox;
 pub mod reader;
+pub mod search;
 pub mod settings;
 pub mod setup;
 pub mod sidebar;
@@ -62,6 +64,8 @@ const REFRESH_EVERY: Duration = Duration::from_millis(100);
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How often the background download's files are looked at.
 const ATTENTION_EVERY: Duration = Duration::from_secs(5);
+/// How often a running index build is looked at.
+const INDEX_LOOK_EVERY: Duration = Duration::from_millis(250);
 /// The screen wakes up once a minute anyway, so dates stay right.
 const IDLE_WAKE: Duration = Duration::from_secs(60);
 
@@ -390,6 +394,9 @@ pub struct Extras {
     pub settings: Option<settings::Facts>,
     /// Tests a new app password with Gmail and saves it if it works.
     pub replace_password: Option<ReplaceFn>,
+    /// Where the search index is held. Without it there is no index (tests,
+    /// and anything that only shows the screen).
+    pub search: Option<held_index::Setup>,
 }
 
 /// Tests an app password with Gmail and saves it. Runs on a helper thread.
@@ -468,9 +475,42 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
         store: &reader,
         account_id,
     };
-    // Answers for the Trash list while it is open, and for the database
-    // otherwise.
-    let src = TrashSource::new(&base, app.trash());
+    // The search index: started once the inbox shows, then kept in step with
+    // the database.
+    let held: std::cell::RefCell<Option<held_index::HeldIndex>> = std::cell::RefCell::new(None);
+    // Runs a search on the index. The query text goes nowhere but the
+    // parser and the runner.
+    let find = |text: &str, skip: usize, limit: usize| -> search::Reply {
+        let held = held.borrow();
+        let Some(held) = held.as_ref() else {
+            return search::Reply::Off;
+        };
+        let Some(built) = held.built() else {
+            return match held.percent() {
+                Some(percent) => search::Reply::Building(percent),
+                None => search::Reply::Off,
+            };
+        };
+        let Ok(query) = crate::search::query::parse(text) else {
+            return search::Reply::Unreadable;
+        };
+        let started = Instant::now();
+        let now = chrono::Local::now().timestamp();
+        match crate::search::run::run(&built.index, &reader, account_id, &query, now, skip, limit) {
+            Ok(rows) => search::Reply::Rows {
+                rows,
+                took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                unavailable: query.unavailable.first().map(|u| u.name()),
+            },
+            Err(error) => {
+                log::error!("ui: could not search: {error}");
+                search::Reply::Failed
+            }
+        }
+    };
+    // Answers for the Trash list and the search results while they are open,
+    // and for the database otherwise.
+    let src = TrashSource::new(&base, app.trash()).with_search(app.results(), &find);
     app.set_status(status);
     app.refresh(&src);
     let mut screen =
@@ -489,7 +529,19 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
     let version = |store: &Store| store.data_version().unwrap_or_default();
     let mut seen_version = version(&reader);
     let mut was_waiting = false;
+    let mut held_started = false;
     loop {
+        if !held_started && matches!(front, Front::Inbox) {
+            held_started = true;
+            *held.borrow_mut() = extras.search.as_ref().map(|setup| {
+                held_index::HeldIndex::start(
+                    setup,
+                    account_id,
+                    crate::search::file::STRETCH_ROUNDS,
+                    &reader,
+                )
+            });
+        }
         // The background download's files, now and then. The lock is the
         // truth; the file only tells what went wrong.
         if extras.data_dir.is_some()
@@ -560,6 +612,16 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
         } else {
             wait
         };
+        // A running index build is looked at often enough to be noticed.
+        let wait = if held
+            .borrow()
+            .as_ref()
+            .is_some_and(held_index::HeldIndex::is_building)
+        {
+            wait.min(INDEX_LOOK_EVERY)
+        } else {
+            wait
+        };
         let first = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
             Err(RecvTimeoutError::Timeout) => None,
@@ -571,6 +633,10 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             seen_version = now;
         }
         was_waiting = waiting;
+        if let Some(held) = held.borrow_mut().as_mut() {
+            held.tick(&reader);
+        }
+        app.tick_search(&src);
         app.set_can_send(control.has_writer() && !control.is_refused());
         // Everything that is already waiting is handled before the next draw.
         for msg in first

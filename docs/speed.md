@@ -54,3 +54,134 @@ Right after a reboot the disk cache is empty, so the first start is slower. To r
 Nothing in step 15. No target was missed, so no code in `src/store`, `src/ui` or `src/secrets.rs` changed, and the database stays at version 12.
 
 One thing to know: the summary-table triggers make saving mail about 9 times slower than saving without them (1,661 against 14,894 messages a second on 20,000 emails). That is what keeps scrolling and opening fast, and it is far below what the network allows, so it stays.
+
+## Search (step 9)
+
+The numbers in this section are from before the speed fixes. See "Search speed fixes" at the end for what changed and the numbers after each fix.
+
+Run it with `cargo run --release -- bench search` (all three sizes, about 7 minutes and 2.6 GB of memory at the top size) or `bench search N` for one size. It prints counts, times and sizes only, never mail. Timing is reported and never asserted in the tests.
+
+### In plain words
+
+The target is **not met**. Most searches stay under 2 ms at 2,000 and 20,000 mails, but a few shapes are slow, and at 100,000 mails several are far over. The slowest shape at each size, warm, p95 (target under 2 ms, stretch 1 ms):
+
+| Mails | Slowest shape | p95 | Verdict |
+|---|---|---|---|
+| 2,000 | a word, a label and a date | 2.23 ms | missed |
+| 20,000 | a word, without another word | 6.84 ms | missed |
+| 100,000 | a word, without another word | 95.36 ms | missed |
+
+At 100,000 mails the shapes that miss are a word without another (95 ms), a phrase (22 ms), either of two words (9 ms) and a word being typed (5 ms). The plain one-word, two-word, `from:`, `subject:` and `is:unread` searches stay under 2 ms at every size. Nothing was tuned in this step.
+
+### Build, load, memory, add one mail
+
+| Mails | Build + save | Load from file | File size | Peak memory after build | Add one mail p50 / p95 |
+|---|---|---|---|---|---|
+| 2,000 | 0.86 s | 178 ms | 3.0 MB | 71 MB | 0.14 / 0.32 ms |
+| 20,000 | 10.2 s | 2.6 s | 29 MB | 541 MB | 0.21 / 0.53 ms |
+| 100,000 | 71 s | 20.8 s | 147 MB | 2,590 MB | 3.8 / 21.9 ms |
+
+- Memory is the peak of the whole bench process, which also holds the made-up mailbox (1,939 MB after making 100,000 mails). The index alone is the difference, about 650 MB at 100,000 mails. The plan guessed about 180 MB.
+- The load time includes stretching the passphrase (600,000 rounds) when the key is a passphrase, and is about 2.6 s at 20,000 mails.
+- Search while a build runs on another thread: two words, p95 0.5 ms (2,000), 0.6 ms (20,000), 2.0 ms (100,000).
+- HTML-only bodies cost about 4.5 to 5.5 times the words of a plain-text body (0.3 to 0.4 ms against 0.07 ms, p50). About a third of the made-up mails are HTML only.
+- Cold is the very first run of a shape right after the index is loaded. At 100,000 mails the first phrase search took 2.4 s, the first prefix search 47 ms. Cold start right after a reboot is still by hand: see above.
+
+### How the mailbox is made
+
+`tests/fixtures/generate.rs` has a second generator, `Zipf`: 5,000 made-up three-syllable words, word number n used about 1/(n+1) as often as word 0. Only `bench search` uses it; the first generator and the sync bench are unchanged. In this mode a third of the mails have only an HTML body, and non-inbox mail has one label (`Work`). The fake mailbox has no label list, so the label query is typed as stored (`label:Work`).
+
+The 14 shapes: one common word, one middling word, one rare word, a word that is nowhere, two words, three words, a phrase, a word being typed, either of two words, a word without another, `from:`, `subject:`, a word with `is:unread`, a word with a label and a date. Each runs 20 warm-up and 300 timed times, for the first 50 rows.
+
+Measured 2026-12-20 on the same machine as above, release build, `/tmp` on the system disk.
+
+## Search speed fixes
+
+Measured 2026-12-21, same machine, release build, `bench search` at 2,000 / 20,000 / 100,000 mails. Counts, times and sizes only.
+
+### What was measured first (before any change)
+
+At 100,000 mails (96,968 shown): 37.9 million words in all (390 per mail), 14,692 different words, 5.45 million (word, conversation) entries, 10,511 conversations.
+
+- **Slow queries.** Every query asked the index for the whole list of matching conversations, then looked at the first 50 only. A word without another word spent its time on the other side: about 10,000 candidates were pulled from the database in chunks of 100, and almost all were thrown away by the "without" check after the database read. A phrase checked every candidate conversation's mails word by word before showing any. "Either of two words", a word being typed and "no word to start from" each built and sorted a whole new list per search.
+- **Memory.** Each saved word of each mail is its own small piece of text in memory (about 56 bytes for a 6-letter word, once per time it is used). 37.9 million of them is about 2.1 GB. The conversation lists are about 0.3 GB. The old note that the index alone was "about 650 MB" was a wrong subtraction.
+- **Load, 22.3 s.** Reading the file 0.13 s, decrypting 0.12 s, stretching the key under 0.01 s (keyring key; a passphrase adds the 600,000 rounds), unpacking 19.2 s. Unpacking makes one fresh copy of the text per word use (37.9 million), then adds each mail to the word lists one by one.
+
+### Fix 1: query speed
+
+The index now hands out matches one at a time, newest first, instead of whole lists. The runner starts from the smallest part of the query, drops anything the index alone can rule out (including "without" words) before the database is asked, and stops when it has the 50 rows it wants. The index also keeps the list of all conversations in order, so a search with no word to start from does not sort them every time. No change to the index file.
+
+Search results stay the same: a test (`search::same`) runs the old index and runner (a test-only copy) against the new ones on made-up mail through adds, removes, updates and date changes, over about 1,000 queries of every shape, with skips and limits, and compares matches and order.
+
+Slowest-shape verdict, warm, p95 (target under 2 ms, stretch 1 ms):
+
+| Mails | Before | After |
+|---|---|---|
+| 2,000 | 2.23 ms, missed (earlier run 1.41 ms) | 1.29 ms, met |
+| 20,000 | 8.47 ms, missed | 1.20 ms, met |
+| 100,000 | 58.20 ms, missed (95 ms in the step 9 run) | 1.00 ms, met (stretch not met, at the limit) |
+
+Every shape, p95 in ms, before → after:
+
+| Shape | 2,000 | 20,000 | 100,000 |
+|---|---|---|---|
+| one common word | 0.26 → 0.18 | 0.35 → 0.16 | 0.31 → 0.19 |
+| one middling word | 0.20 → 0.13 | 0.41 → 0.17 | 0.24 → 0.17 |
+| one rare word | 0.03 → 0.02 | 0.34 → 0.18 | 0.23 → 0.28 |
+| a word that is nowhere | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 |
+| two words | 0.25 → 0.13 | 0.43 → 0.16 | 1.18 → 0.17 |
+| three words | 0.20 → 0.23 | 0.53 → 0.29 | 0.98 → 0.18 |
+| a phrase | 0.59 → 0.35 | 5.56 → 0.36 | 18.74 → 0.41 |
+| a word being typed (prefix) | 0.31 → 0.13 | 1.07 → 0.16 | 2.21 → 0.34 |
+| either of two words | 0.30 → 0.24 | 2.09 → 0.17 | 4.22 → 0.19 |
+| a word, without another | 0.58 → 0.02 | 8.47 → 0.14 | 58.20 → 0.60 |
+| from: a sender | 0.17 → 0.15 | 0.43 → 0.16 | 0.30 → 0.21 |
+| subject: a common word | 0.22 → 0.21 | 0.37 → 0.21 | 0.31 → 0.22 |
+| a word, unread only | 0.22 → 0.14 | 1.04 → 0.33 | 0.30 → 0.22 |
+| a word, a label and a date | 1.41 → 1.29 | 3.01 → 1.20 | 1.56 → 1.00 |
+
+The remaining slowest shape (a label and a date) spends its time on one database check per candidate conversation, not in the index.
+
+Cold (the very first run of a shape after load) at 100,000 mails: first phrase 2,113 ms → 15 ms, first prefix 22 ms → 0.6 ms. Build, load and memory are unchanged by this fix (build 47 s, load 15 s, peak 2,583 MB in this run; these numbers move by tens of percent from run to run on this machine).
+
+### Fix 2: memory and index size
+
+Every different word now has a number (14,692 at 100,000 mails), and a mail keeps its words as a list of numbers, four bytes each, instead of one small piece of text per word. In the saved file the most used words come first in the dictionary, and a number is written in one byte (words 0 to 127) or two (up to 16,383) instead of four. The file layout changed, so the format number went from 2 to 3: an old file is not read, the index is rebuilt once. A file with a damaged number, or the same mail twice, is refused and rebuilt.
+
+Search results stay the same: the `search::same` test (old index and runner against the new ones) passes unchanged, and a new test saves an index with gaps in its word numbers (words dropped and new ones taking their numbers) and checks the loaded copy answers the same.
+
+| Mails | Peak memory, before → after | File size, before → after | Load, before → after | Add one mail p95, before → after |
+|---|---|---|---|---|
+| 2,000 | 71 MB → 32 MB | 3.0 MB → 1.1 MB | 135 ms → 69 ms | 0.23 ms → 0.21 ms |
+| 20,000 | 529 MB → 135 MB | 29.4 MB → 10.6 MB | 1,746 ms → 621 ms | 0.39 ms → 0.21 ms |
+| 100,000 | 2,583 MB → 599 MB | 147.1 MB → 53.0 MB | 15.0 s → 4.2 s | 17.5 ms → 0.35 ms |
+
+Slowest query shape, warm, p95 after this fix (target under 2 ms): 2,000 mails 1.09 ms, 20,000 mails 1.16 ms, 100,000 mails 1.03 ms (a word, a label and a date, every time). All met; the stretch goal of 1 ms is not met at any size. The other shapes did not move beyond run-to-run noise.
+
+Peak memory is the whole bench process (the made-up mailbox on disk is not held, 20 MB after making it). The 599 MB at 100,000 mails is the index plus the transient copies of the build and the save; the word lists per conversation are the biggest part left (5.45 million entries). Build time is dominated by reading the store and splitting words, and moved by tens of percent between runs (41.7 s here, 78 s in the first run before any fix, 47 s after fix 1), so it is not a result of this fix.
+
+### Fix 3: load and build time
+
+What changed: (1) a saved file is turned into the index in one pass, each
+word's lists built from sorted input instead of one insert at a time;
+(2) the "different words of a mail" step uses a scratch table instead of a
+sort, and word lookup uses a hash map; (3) plain ASCII text skips the
+accent-stripping step (a test proves it folds the same as the full path);
+(4) a build splits the words of each batch of mail over up to 3 worker
+threads (all cores but one), results joined in the original order, so the
+index is the same.
+
+| Mails | Build before | Build after | Load before | Load after |
+|---|---|---|---|---|
+| 2,000 | 0.4 s | 0.31 s | 69 ms | 36 ms |
+| 20,000 | 7.2 s | 4.3 s | 621 ms | 244 ms |
+| 100,000 | 78 s (first run) | 40 s | 4.2 s | 1.4 s |
+
+Memory (605 MB at 100,000) and file size (53 MB) are unchanged. Add one mail
+at 100,000: p95 0.32 ms. Slowest query shape p95: 0.90 / 1.05 / 1.09 ms.
+
+Not met: the first build at 100,000 mails still takes about 40 s (the fake
+mailbox spends much of it in the store read, about 2 s per 20,000 mails),
+and load is 1.4 s. Neither blocks launch: both run on a background thread
+and the app is usable meanwhile (search shows progress until it is ready).
+The 1 ms stretch goal for queries is missed at 20,000 and 100,000.

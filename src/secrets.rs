@@ -235,6 +235,11 @@ impl DbKey {
     pub(crate) fn pragma_literal(&self) -> &str {
         &self.0
     }
+
+    /// Is this key a typed passphrase (as opposed to a random keyring key)?
+    pub(crate) fn is_passphrase(&self) -> bool {
+        self.0.starts_with('\'')
+    }
 }
 
 impl fmt::Debug for DbKey {
@@ -399,7 +404,7 @@ pub fn key_from_passphrase(passphrase: &str) -> Result<DbKey, SecretsError> {
     Ok(DbKey(format!("'{}'", passphrase.replace('\'', "''"))))
 }
 
-fn raw_key(hex: &str) -> DbKey {
+pub(crate) fn raw_key(hex: &str) -> DbKey {
     DbKey(format!("\"x'{hex}'\""))
 }
 

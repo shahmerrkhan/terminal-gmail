@@ -4,6 +4,8 @@
 //! to date (migration 6). Only the rows asked for are read. The text in these
 //! rows is mail: never log it.
 
+use std::collections::HashMap;
+
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -83,6 +85,9 @@ pub enum View {
     /// Gmail's Trash, kept in memory only (step 14b). The database has
     /// nothing for it.
     Trash,
+    /// Search results, kept in memory only (the screen holds the rows). The
+    /// database has nothing for it.
+    Search,
 }
 
 /// The SQL for one view: the tables (the conversation row is `t`), the
@@ -112,7 +117,7 @@ impl View {
             Self::Starred => plain("t.starred = 1 AND ?2 IS NULL", Value::Null),
             Self::Sent => plain("t.sent = 1 AND ?2 IS NULL", Value::Null),
             Self::AllMail => plain("?2 IS NULL", Value::Null),
-            Self::Trash => plain("0 = 1 AND ?2 IS NULL", Value::Null),
+            Self::Trash | Self::Search => plain("0 = 1 AND ?2 IS NULL", Value::Null),
             Self::Label(name) => Query {
                 from: "thread_labels l JOIN threads t
                          ON t.account_id = l.account_id AND t.gm_thrid = l.gm_thrid",
@@ -195,6 +200,57 @@ impl Store {
             )
             .optional()?;
         Ok(found.flatten())
+    }
+
+    /// The rows of these conversations, in the order of `ids`. An ID the
+    /// store does not have (or cannot hold) is left out.
+    pub fn threads_by_id(
+        &self,
+        account_id: i64,
+        ids: &[u64],
+    ) -> Result<Vec<ThreadRow>, StoreError> {
+        // Well under SQLite's limit on `?` parameters.
+        const CHUNK: usize = 500;
+        let mut found: HashMap<u64, ThreadRow> = HashMap::new();
+        for chunk in ids.chunks(CHUNK) {
+            let numbers: Vec<i64> = chunk
+                .iter()
+                .filter_map(|id| gmail_id_to_i64(*id).ok())
+                .collect();
+            if numbers.is_empty() {
+                continue;
+            }
+            let marks = vec!["?"; numbers.len()].join(",");
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM threads t
+                  WHERE t.account_id = ?1 AND t.gm_thrid IN ({marks})"
+            ))?;
+            let args = std::iter::once(account_id).chain(numbers);
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), read_row)?;
+            for row in rows {
+                if let Some(row) = row? {
+                    found.insert(row.gm_thrid, row);
+                }
+            }
+        }
+        Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
+    }
+
+    /// Whether any message of the conversation has an attachment.
+    pub fn thread_has_attachment(
+        &self,
+        account_id: i64,
+        gm_thrid: u64,
+    ) -> Result<bool, StoreError> {
+        let Ok(thrid) = gmail_id_to_i64(gm_thrid) else {
+            return Ok(false);
+        };
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages
+                             WHERE account_id = ?1 AND gm_thrid = ?2 AND attachment_count > 0)",
+            params![account_id, thrid],
+            |row| row.get::<_, i64>(0),
+        )? != 0)
     }
 
     /// How many conversations of the view come before the position `key` (see
@@ -326,6 +382,29 @@ mod tests {
         assert_eq!(r[0].last_date, 300);
         assert_eq!(r[1].gm_thrid, 11);
         assert_eq!(store.inbox_count(a).unwrap(), 2);
+    }
+
+    #[test]
+    fn store_threads_by_id_keeps_the_given_order_and_skips_unknown() {
+        let (store, a, _d) = open("by-id");
+        let b = store.add_account("other@example.test").unwrap();
+        let mut with_file = msg(3, 12, 50);
+        with_file.attachment_count = 1;
+        store
+            .save_batch(a, &[msg(1, 10, 100), msg(2, 11, 200), with_file])
+            .unwrap();
+        store.save_batch(b, &[msg(9, 10, 5)]).unwrap();
+        let got = store.threads_by_id(a, &[11, 99, 10, 12, 11]).unwrap();
+        let ids: Vec<u64> = got.iter().map(|r| r.gm_thrid).collect();
+        assert_eq!(ids, vec![11, 10, 12]);
+        assert_eq!(got[1].last_date, 100);
+        assert_eq!(store.threads_by_id(b, &[10, 11]).unwrap().len(), 1);
+        assert!(store.threads_by_id(a, &[]).unwrap().is_empty());
+        let many: Vec<u64> = (0..1200).collect();
+        assert_eq!(store.threads_by_id(a, &many).unwrap().len(), 2 + 1);
+        assert!(!store.thread_has_attachment(a, 10).unwrap());
+        assert!(store.thread_has_attachment(a, 12).unwrap());
+        assert!(!store.thread_has_attachment(b, 12).unwrap());
     }
 
     #[test]

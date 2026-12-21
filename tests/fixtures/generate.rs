@@ -91,3 +91,67 @@ pub fn thread_size(rng: &mut Rng) -> u32 {
         _ => 101 + rng.below(1900) as u32,
     }
 }
+
+/// Syllables for made-up words. Three of them make one word: 40 * 40 * 40
+/// combinations, far more than the 5,000 that are used.
+const SYLLABLES: [&str; 40] = [
+    "ba", "be", "bo", "ka", "ke", "ki", "ko", "da", "de", "di", "do", "fa", "fe", "fo", "ga", "go",
+    "ha", "he", "hi", "ho", "la", "le", "li", "lo", "ma", "me", "mi", "mo", "na", "ne", "no", "pa",
+    "pe", "po", "ra", "re", "ri", "sa", "se", "ta",
+];
+
+/// A made-up vocabulary where word number `n` (counting from 0) is used
+/// about 1 / (n + 1) as often as word 0, which is how real mail behaves: a
+/// few words everywhere, most words almost nowhere. Used by `bench search`
+/// only; the plain generator above is left as it was.
+pub struct Zipf {
+    words: Vec<String>,
+    /// Running total of the weights, for picking a word by one random number.
+    totals: Vec<u64>,
+}
+
+impl Zipf {
+    pub const SIZE: usize = 5_000;
+
+    pub fn new() -> Self {
+        let words: Vec<String> = (0..Self::SIZE)
+            .map(|i| {
+                format!(
+                    "{}{}{}",
+                    SYLLABLES[i % 40],
+                    SYLLABLES[(i / 40) % 40],
+                    SYLLABLES[(i / 1_600) % 40]
+                )
+            })
+            .collect();
+        let mut sum = 0u64;
+        let totals = (0..Self::SIZE)
+            .map(|i| {
+                sum += 1_000_000 / (i as u64 + 1);
+                sum
+            })
+            .collect();
+        Self { words, totals }
+    }
+
+    /// Word number `n` (0 is the most common).
+    pub fn word(&self, n: usize) -> &str {
+        &self.words[n.min(Self::SIZE - 1)]
+    }
+
+    pub fn pick(&self, rng: &mut Rng) -> &str {
+        let total = self.totals[Self::SIZE - 1];
+        let r = rng.below(total);
+        &self.words[self.totals.partition_point(|&t| t <= r)]
+    }
+
+    /// About `chars` characters of words, with a line break now and then.
+    pub fn text(&self, rng: &mut Rng, chars: usize) -> String {
+        let mut out = String::with_capacity(chars + 16);
+        while out.len() < chars {
+            out.push_str(self.pick(rng));
+            out.push(if rng.below(12) == 0 { '\n' } else { ' ' });
+        }
+        out
+    }
+}

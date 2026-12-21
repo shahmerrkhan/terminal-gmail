@@ -11,3 +11,7 @@
 *.eml
 .env
 .env.*
+
+Takeout/
+takeout-*.zip
+*.mbox

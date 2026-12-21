@@ -11,6 +11,11 @@
 //!   swap is rolled forward, never back
 //! * `mail.db.old`        the database under the old key, kept until the next
 //!   successful open ([`finish_after_open`])
+//! * `search.idx`         the saved search index, locked with a key made from
+//!   the passphrase. It is deleted once a swap is committed (and when one is
+//!   undone), so a file under the old key is never left beside the new one;
+//!   the next start builds it again.
+//! * `search.idx.new`     a search save that was cut short
 //!
 //! The caller must hold the writer lock and have closed every other handle
 //! to `mail.db` (Windows cannot rename an open file). Never log the keys.
@@ -29,6 +34,8 @@ const DB: &str = "mail.db";
 const NEW: &str = "mail.db.new";
 const OLD: &str = "mail.db.old";
 const NEXT: &str = "key.mode.next";
+const INDEX: &str = "search.idx";
+const INDEX_NEW: &str = "search.idx.new";
 const RENAME_TRIES: u32 = 8;
 
 /// Tables whose row counts are compared after the copy.
@@ -80,6 +87,19 @@ fn sidecars(dir: &Path) {
     for name in ["mail.db-wal", "mail.db-shm"] {
         let _ = fs::remove_file(path(dir, name));
     }
+}
+
+/// Deletes the saved search index and its half-written copy. Missing files
+/// are fine; the index is rebuilt from the database.
+fn drop_index(dir: &Path) -> io::Result<()> {
+    for name in [INDEX, INDEX_NEW] {
+        match fs::remove_file(path(dir, name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
@@ -189,6 +209,9 @@ pub fn change_key(
     // The swap. From the marker on, a crash rolls forward.
     crate::background::write_private(&path(dir, NEXT), new_mode.word().as_bytes())
         .map_err(failed)?;
+    // The index no longer matches the key. Done before the swap finishes, so
+    // a crash from here on is finished (and the delete repeated) by `recover`.
+    drop_index(dir).map_err(failed)?;
     roll_forward(dir).map_err(failed)
 }
 
@@ -212,14 +235,22 @@ fn roll_forward(dir: &Path) -> io::Result<()> {
 pub fn recover(dir: &Path) -> io::Result<()> {
     let (db, new, old) = (path(dir, DB), path(dir, NEW), path(dir, OLD));
     if path(dir, NEXT).exists() {
+        drop_index(dir)?;
         return roll_forward(dir);
     }
     // No marker: the copy was never confirmed. Throw it away.
+    let undone = new.exists();
     let _ = fs::remove_file(&new);
     // The old file with nothing in its place (cannot happen without a marker,
     // but never leave the person without a database).
-    if old.exists() && !db.exists() {
+    let put_back = old.exists() && !db.exists();
+    if put_back {
         rename_retry(&old, &db)?;
+    }
+    // A swap was undone: the index is dropped too. A start with nothing
+    // pending leaves it alone.
+    if undone || put_back {
+        drop_index(dir)?;
     }
     Ok(())
 }
@@ -230,9 +261,12 @@ pub fn finish_after_open(dir: &Path) {
     let _ = fs::remove_file(path(dir, OLD));
 }
 
-/// What a start should check: is a swap waiting? (For tests and messages.)
+/// What a start should check: is a swap (or a cut-short search save) waiting?
+/// (For tests and messages.) Only looks; deletes nothing.
 pub fn leftovers(dir: &Path) -> bool {
-    [NEW, OLD, NEXT].iter().any(|name| path(dir, name).exists())
+    [NEW, OLD, NEXT, INDEX_NEW]
+        .iter()
+        .any(|name| path(dir, name).exists())
 }
 
 /// The key a database was last locked with is not stored anywhere; this only
@@ -393,6 +427,79 @@ mod tests {
             recover(&dir).unwrap();
             assert!(opens(&dir, &new));
         }
+    }
+
+    fn put_index_files(dir: &Path) {
+        fs::write(dir.join(INDEX), b"index").unwrap();
+        fs::write(dir.join(INDEX_NEW), b"half").unwrap();
+    }
+
+    #[test]
+    fn rekey_passphrase_change_removes_the_search_index() {
+        let dir = temp_dir("index-gone");
+        let (old, new) = (raw_key(), key_from_passphrase("correct horse").unwrap());
+        make(&dir, &old);
+        put_index_files(&dir);
+        change_key(&dir, &old, &new, LockMode::Passphrase).unwrap();
+        assert!(!dir.join(INDEX).exists());
+        assert!(!dir.join(INDEX_NEW).exists());
+        assert!(opens(&dir, &new));
+    }
+
+    #[test]
+    fn rekey_a_refused_change_keeps_the_search_index() {
+        let dir = temp_dir("index-kept");
+        let (old, other) = (raw_key(), key_from_passphrase("nope").unwrap());
+        make(&dir, &old);
+        fs::write(dir.join(INDEX), b"index").unwrap();
+        let error = change_key(&dir, &other, &other, LockMode::Passphrase).unwrap_err();
+        assert!(matches!(error, RekeyError::WrongKey));
+        assert_eq!(fs::read(dir.join(INDEX)).unwrap(), b"index");
+    }
+
+    #[test]
+    fn rekey_leftovers_reports_the_search_temp_file_and_deletes_nothing() {
+        let dir = temp_dir("index-temp");
+        put_index_files(&dir);
+        assert!(leftovers(&dir));
+        assert!(dir.join(INDEX).exists());
+        assert!(dir.join(INDEX_NEW).exists());
+        fs::remove_file(dir.join(INDEX_NEW)).unwrap();
+        assert!(
+            !leftovers(&dir),
+            "the finished index alone is not a leftover"
+        );
+        assert!(dir.join(INDEX).exists());
+    }
+
+    #[test]
+    fn rekey_recover_removes_both_index_files_when_rolling_forward_or_undoing() {
+        let (old, new) = (raw_key(), key_from_passphrase("correct horse").unwrap());
+        // Rolled forward (crash after the marker).
+        let dir = temp_dir("index-forward");
+        make(&dir, &old);
+        prepare_copy(&dir, &old, &new);
+        put_index_files(&dir);
+        crash_after(&dir, 0, LockMode::Passphrase);
+        recover(&dir).unwrap();
+        assert!(!dir.join(INDEX).exists());
+        assert!(!dir.join(INDEX_NEW).exists());
+        assert!(opens(&dir, &new));
+        // Undone (crash before the marker).
+        let dir = temp_dir("index-undone");
+        make(&dir, &old);
+        prepare_copy(&dir, &old, &new);
+        put_index_files(&dir);
+        recover(&dir).unwrap();
+        assert!(!dir.join(INDEX).exists());
+        assert!(!dir.join(INDEX_NEW).exists());
+        assert!(opens(&dir, &old));
+        // Nothing pending: an ordinary start keeps the index.
+        let dir = temp_dir("index-calm");
+        make(&dir, &old);
+        fs::write(dir.join(INDEX), b"index").unwrap();
+        recover(&dir).unwrap();
+        assert!(dir.join(INDEX).exists());
     }
 
     #[test]
