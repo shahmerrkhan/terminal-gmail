@@ -143,3 +143,19 @@ Every shape, p95 in ms, before → after:
 The remaining slowest shape (a label and a date) spends its time on one database check per candidate conversation, not in the index.
 
 Cold (the very first run of a shape after load) at 100,000 mails: first phrase 2,113 ms → 15 ms, first prefix 22 ms → 0.6 ms. Build, load and memory are unchanged by this fix (build 47 s, load 15 s, peak 2,583 MB in this run; these numbers move by tens of percent from run to run on this machine).
+
+### Fix 2: memory and index size
+
+Every different word now has a number (14,692 at 100,000 mails), and a mail keeps its words as a list of numbers, four bytes each, instead of one small piece of text per word. In the saved file the most used words come first in the dictionary, and a number is written in one byte (words 0 to 127) or two (up to 16,383) instead of four. The file layout changed, so the format number went from 2 to 3: an old file is not read, the index is rebuilt once. A file with a damaged number, or the same mail twice, is refused and rebuilt.
+
+Search results stay the same: the `search::same` test (old index and runner against the new ones) passes unchanged, and a new test saves an index with gaps in its word numbers (words dropped and new ones taking their numbers) and checks the loaded copy answers the same.
+
+| Mails | Peak memory, before → after | File size, before → after | Load, before → after | Add one mail p95, before → after |
+|---|---|---|---|---|
+| 2,000 | 71 MB → 32 MB | 3.0 MB → 1.1 MB | 135 ms → 69 ms | 0.23 ms → 0.21 ms |
+| 20,000 | 529 MB → 135 MB | 29.4 MB → 10.6 MB | 1,746 ms → 621 ms | 0.39 ms → 0.21 ms |
+| 100,000 | 2,583 MB → 599 MB | 147.1 MB → 53.0 MB | 15.0 s → 4.2 s | 17.5 ms → 0.35 ms |
+
+Slowest query shape, warm, p95 after this fix (target under 2 ms): 2,000 mails 1.09 ms, 20,000 mails 1.16 ms, 100,000 mails 1.03 ms (a word, a label and a date, every time). All met; the stretch goal of 1 ms is not met at any size. The other shapes did not move beyond run-to-run noise.
+
+Peak memory is the whole bench process (the made-up mailbox on disk is not held, 20 MB after making it). The 599 MB at 100,000 mails is the index plus the transient copies of the build and the save; the word lists per conversation are the biggest part left (5.45 million entries). Build time is dominated by reading the store and splitting words, and moved by tens of percent between runs (41.7 s here, 78 s in the first run before any fix, 47 s after fix 1), so it is not a result of this fix.

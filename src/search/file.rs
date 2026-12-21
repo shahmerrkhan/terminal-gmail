@@ -6,7 +6,6 @@
 //! makes `load` answer `None`, and the caller rebuilds; nothing is reported
 //! and nothing from the file is logged.
 
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
@@ -21,7 +20,7 @@ use crate::secrets::DbKey;
 
 const MAGIC: &[u8; 8] = b"TGMSIDX\0";
 /// Bump when the layout changes. An older or newer file is rebuilt.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 const NONCE_LEN: usize = 12;
 const SALT_LEN: usize = 16;
 const HEADER_LEN: usize = 8 + 4 + NONCE_LEN + SALT_LEN;
@@ -131,21 +130,40 @@ fn put_u64(out: &mut Vec<u8>, n: u64) {
     out.extend_from_slice(&n.to_le_bytes());
 }
 
+/// A number in 1 to 5 bytes: 7 bits at a time, low part first, the top bit
+/// of a byte says more follows.
+fn put_var(out: &mut Vec<u8>, mut n: u32) {
+    while n >= 0x80 {
+        out.push((n & 0x7f) as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
 fn encode(account_id: i64, built: &Built) -> Option<Vec<u8>> {
-    let mut dict: HashMap<&str, u32> = HashMap::new();
-    let mut list: Vec<&str> = Vec::new();
+    // Words used most come first in the dictionary, so they take one byte
+    // in a mail instead of two.
+    let mut uses: Vec<u32> = vec![0; built.index.word_number_bound()];
     for (_, _, words) in built.index.mails() {
         for w in words {
-            if !dict.contains_key(w.as_str()) {
-                dict.insert(w, u32::try_from(list.len()).ok()?);
-                list.push(w);
-            }
+            uses[*w as usize] += 1;
         }
+    }
+    let mut list: Vec<(u32, &str)> = built.index.dictionary().collect();
+    list.sort_by(|a, b| {
+        uses[b.0 as usize]
+            .cmp(&uses[a.0 as usize])
+            .then(a.1.cmp(b.1))
+    });
+    // The file counts its words from 0 with no gaps; the index may have gaps.
+    let mut rank: Vec<u32> = vec![u32::MAX; uses.len()];
+    for (i, (id, _)) in list.iter().enumerate() {
+        rank[*id as usize] = u32::try_from(i).ok()?;
     }
     let mut out = Vec::new();
     put_u64(&mut out, account_id as u64);
     put_u32(&mut out, u32::try_from(list.len()).ok()?);
-    for w in &list {
+    for (_, w) in &list {
         put_u32(&mut out, u32::try_from(w.len()).ok()?);
         out.extend_from_slice(w.as_bytes());
     }
@@ -160,9 +178,9 @@ fn encode(account_id: i64, built: &Built) -> Option<Vec<u8>> {
         put_u64(&mut out, thrid);
         out.push(mark.body_state);
         out.push(u8::from(mark.has_body));
-        put_u32(&mut out, u32::try_from(words.len()).ok()?);
+        put_var(&mut out, u32::try_from(words.len()).ok()?);
         for w in words {
-            put_u32(&mut out, dict[w.as_str()]);
+            put_var(&mut out, rank[*w as usize]);
         }
     }
     let dates: Vec<(u64, i64)> = built.index.dates().collect();
@@ -267,6 +285,23 @@ impl<'a> Reader<'a> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
 
+    /// A number written by `put_var`. Longer than 5 bytes, or too big for 32
+    /// bits, is damage.
+    fn var(&mut self) -> Option<u32> {
+        let mut n: u32 = 0;
+        for shift in (0..35).step_by(7) {
+            let byte = self.u8()?;
+            n |= u32::from(byte & 0x7f).checked_shl(shift)?;
+            if shift == 28 && byte > 0x0f {
+                return None;
+            }
+            if byte & 0x80 == 0 {
+                return Some(n);
+            }
+        }
+        None
+    }
+
     /// A count of items that each take at least `each` bytes: it cannot be
     /// more than what is left.
     fn count(&mut self, each: usize) -> Option<usize> {
@@ -313,9 +348,10 @@ fn decode(plain: &[u8], account_id: i64) -> Option<Built> {
     struct Row {
         id: u64,
         mark: Mark,
-        words: Vec<String>,
+        /// Numbers in the file's dictionary, until the index gives its own.
+        words: Vec<u32>,
     }
-    let nmails = r.count(8 + 8 + 1 + 1 + 4)?;
+    let nmails = r.count(8 + 8 + 1 + 1 + 1)?;
     let mut rows = Vec::with_capacity(nmails);
     for _ in 0..nmails {
         let id = r.u64()?;
@@ -326,13 +362,17 @@ fn decode(plain: &[u8], account_id: i64) -> Option<Built> {
             1 => true,
             _ => return None,
         };
-        let n = usize::try_from(r.u32()?).ok()?;
-        if n > r.0.len() / 4 {
+        let n = usize::try_from(r.var()?).ok()?;
+        if n > r.0.len() {
             return None;
         }
         let mut words = Vec::with_capacity(n);
         for _ in 0..n {
-            words.push(dict.get(usize::try_from(r.u32()?).ok()?)?.clone());
+            let number = r.var()?;
+            if usize::try_from(number).ok()? >= dict.len() {
+                return None;
+            }
+            words.push(number);
         }
         rows.push(Row {
             id,
@@ -354,8 +394,27 @@ fn decode(plain: &[u8], account_id: i64) -> Option<Built> {
     if !r.0.is_empty() {
         return None;
     }
-    for row in rows {
-        built.index.add_mail(row.id, row.mark.thrid, row.words);
+    // The index's own number for each word of the file, given on first use.
+    let mut own: Vec<Option<u32>> = vec![None; dict.len()];
+    for mut row in rows {
+        if built.index.has_mail(row.id) {
+            // A mail twice in one file: damaged.
+            return None;
+        }
+        for number in &mut row.words {
+            let slot = &mut own[*number as usize];
+            *number = match *slot {
+                Some(id) => id,
+                None => {
+                    let id = built.index.word_number(&dict[*number as usize]);
+                    *slot = Some(id);
+                    id
+                }
+            };
+        }
+        built
+            .index
+            .add_mail_numbers(row.id, row.mark.thrid, row.words);
         built.marks.insert(row.id, row.mark);
     }
     Some(built)
@@ -409,6 +468,92 @@ mod tests {
         assert_eq!(back.index.word("zebra"), sample().index.word("zebra"));
         assert_eq!(back.index.word("quartz"), vec![1]);
         assert_eq!(back.index.mail_count(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_saved_index_with_gaps_in_its_word_numbers_loads_the_same() {
+        let d = dir("gaps");
+        let path = d.join("search.idx");
+        let key = pass("hunter two");
+        let mut built = sample();
+        let ws = |t: &str| t.split(' ').map(str::to_string).collect::<Vec<_>>();
+        built.index.add_mail(11, 2, ws("red apple pie"));
+        built.index.add_mail(12, 2, ws("only here"));
+        built.index.add_mail(13, 3, ws("apple red pie pie"));
+        built.index.set_thread_date(2, 5);
+        built.index.set_thread_date(3, 9);
+        // Frees the numbers of "only" and "here"; the next new words reuse them.
+        built.index.remove_mail(12);
+        built.index.add_mail(14, 3, ws("fresh words"));
+        save(&path, &key, 1, &built).unwrap();
+        let back = load(&path, &key, 1).unwrap();
+        for q in [
+            vec!["apple"],
+            vec!["pie"],
+            vec!["fresh"],
+            vec!["only"],
+            vec!["zebra"],
+        ] {
+            assert_eq!(back.index.word(q[0]), built.index.word(q[0]));
+        }
+        assert_eq!(
+            back.index.phrase(&["red", "apple"]),
+            built.index.phrase(&["red", "apple"])
+        );
+        assert_eq!(back.index.phrase(&["pie", "pie"]), vec![3]);
+        assert_eq!(back.index.prefix("f"), built.index.prefix("f"));
+        assert_eq!(back.index.all_threads(), built.index.all_threads());
+        assert_eq!(back.index.mail_count(), built.index.mail_count());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn numbers_in_the_file_round_trip_and_a_bad_one_is_refused() {
+        for n in [
+            0,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            2_097_151,
+            2_097_152,
+            u32::MAX,
+        ] {
+            let mut out = Vec::new();
+            put_var(&mut out, n);
+            assert_eq!(
+                out.len(),
+                if n < 128 {
+                    1
+                } else if n < 16_384 {
+                    2
+                } else {
+                    out.len()
+                }
+            );
+            let mut r = Reader(&out);
+            assert_eq!(r.var(), Some(n));
+            assert!(r.0.is_empty());
+        }
+        // Too many bytes, too big for 32 bits, and cut short.
+        assert_eq!(Reader(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x01]).var(), None);
+        assert_eq!(Reader(&[0xff, 0xff, 0xff, 0xff, 0x1f]).var(), None);
+        assert_eq!(Reader(&[0x80, 0x80]).var(), None);
+        assert_eq!(Reader(&[]).var(), None);
+    }
+
+    #[test]
+    fn a_file_in_the_old_format_is_rebuilt_not_read() {
+        let d = dir("oldformat");
+        let path = d.join("search.idx");
+        save(&path, &pass("right"), 1, &sample()).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes[8..12], FORMAT.to_le_bytes());
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        assert!(load(&path, &pass("right"), 1).is_none());
         let _ = fs::remove_dir_all(&d);
     }
 

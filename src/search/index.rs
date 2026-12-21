@@ -1,9 +1,11 @@
 //! The in-memory word index. Per word it keeps the conversations that hold
 //! it, newest first (the same order as the list: `ThreadRow::key()`). Per
-//! mail it keeps the word sequence, so phrases can be checked. Pure data in,
-//! IDs out: nothing here reads the store or logs, and no text is printed.
+//! mail it keeps the word sequence, so phrases can be checked. Every different
+//! word has a number, and a mail's sequence is a list of those numbers, four
+//! bytes a word. Pure data in, IDs out: nothing here reads the store or logs,
+//! and no text is printed.
 
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, btree_set};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, btree_set};
 use std::iter::Rev;
 use std::ops::Bound;
 
@@ -25,14 +27,22 @@ struct Posting {
 
 struct Mail {
     thrid: u64,
-    words: Vec<String>,
+    /// Word numbers, in the order of the mail.
+    words: Box<[u32]>,
 }
 
 /// The index. Mails are known by their Gmail message ID.
 #[derive(Default)]
 pub struct Index {
-    /// Sorted, so every word that starts with some letters is one range.
-    words: BTreeMap<String, Posting>,
+    /// Word -> its number. Sorted, so every word that starts with some
+    /// letters is one range.
+    sorted: BTreeMap<String, u32>,
+    /// Number -> word (empty when the number is free).
+    names: Vec<String>,
+    /// Number -> the conversations that hold the word.
+    postings: Vec<Posting>,
+    /// Numbers no word uses now.
+    free: Vec<u32>,
     mails: HashMap<u64, Mail>,
     /// Conversation -> its mails.
     threads: HashMap<u64, BTreeSet<u64>>,
@@ -58,11 +68,20 @@ impl Index {
         self.mails.keys().copied().collect()
     }
 
-    /// Every mail held: ID, conversation, words in order (for saving).
-    pub fn mails(&self) -> impl Iterator<Item = (u64, u64, &[String])> {
-        self.mails
-            .iter()
-            .map(|(id, m)| (*id, m.thrid, m.words.as_slice()))
+    /// Every mail held: ID, conversation, word numbers in order (for saving;
+    /// read the words with `word_text`).
+    pub fn mails(&self) -> impl Iterator<Item = (u64, u64, &[u32])> {
+        self.mails.iter().map(|(id, m)| (*id, m.thrid, &*m.words))
+    }
+
+    /// One more than the biggest word number in use (for saving).
+    pub fn word_number_bound(&self) -> usize {
+        self.names.len()
+    }
+
+    /// The numbers of the words in use, and each word (for saving).
+    pub fn dictionary(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.sorted.iter().map(|(w, id)| (*id, w.as_str()))
     }
 
     /// Every conversation date held (for saving).
@@ -78,13 +97,51 @@ impl Index {
         self.dates.get(&thrid).copied().unwrap_or(0)
     }
 
+    /// The number of a word, given one if it has none. A word given a number
+    /// here must go into a mail (`add_mail_numbers`) before anything else
+    /// changes the index.
+    pub fn word_number(&mut self, word: &str) -> u32 {
+        if let Some(id) = self.sorted.get(word) {
+            return *id;
+        }
+        let id = match self.free.pop() {
+            Some(id) => {
+                self.names[id as usize] = word.to_string();
+                id
+            }
+            None => {
+                let id = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
+                self.names.push(word.to_string());
+                self.postings.push(Posting::default());
+                id
+            }
+        };
+        self.sorted.insert(word.to_string(), id);
+        id
+    }
+
+    /// Let go of a word number nothing holds any more.
+    fn release(&mut self, id: u32) {
+        let name = std::mem::take(&mut self.names[id as usize]);
+        self.sorted.remove(&name);
+        self.postings[id as usize] = Posting::default();
+        self.free.push(id);
+    }
+
     /// Add a mail, or replace it if the ID is already there (its words and
     /// conversation may both have changed).
     pub fn add_mail(&mut self, msgid: u64, thrid: u64, words: Vec<String>) {
         self.remove_mail(msgid);
+        let numbers = words.iter().map(|w| self.word_number(w)).collect();
+        self.add_mail_numbers(msgid, thrid, numbers);
+    }
+
+    /// Add a mail whose words are already numbers (from `word_number`). The
+    /// ID must not be in the index.
+    pub fn add_mail_numbers(&mut self, msgid: u64, thrid: u64, words: Vec<u32>) {
         let date = self.date(thrid);
-        for word in distinct(&words) {
-            let posting = self.words.entry(word.to_string()).or_default();
+        for id in distinct(&words) {
+            let posting = &mut self.postings[id as usize];
             let n = posting.mails.entry(thrid).or_insert(0);
             if *n == 0 {
                 posting.order.insert(pos(thrid, date));
@@ -96,7 +153,13 @@ impl Index {
             self.all.insert(pos(thrid, date));
         }
         set.insert(msgid);
-        self.mails.insert(msgid, Mail { thrid, words });
+        self.mails.insert(
+            msgid,
+            Mail {
+                thrid,
+                words: words.into_boxed_slice(),
+            },
+        );
     }
 
     /// Take a mail out. An unknown ID changes nothing.
@@ -106,10 +169,8 @@ impl Index {
         };
         let thrid = mail.thrid;
         let date = self.date(thrid);
-        for word in distinct(&mail.words) {
-            let Some(posting) = self.words.get_mut(word) else {
-                continue;
-            };
+        for id in distinct(&mail.words) {
+            let posting = &mut self.postings[id as usize];
             if let Some(n) = posting.mails.get_mut(&thrid) {
                 *n -= 1;
                 if *n == 0 {
@@ -118,7 +179,7 @@ impl Index {
                 }
             }
             if posting.mails.is_empty() {
-                self.words.remove(word);
+                self.release(id);
             }
         }
         if let Some(set) = self.threads.get_mut(&thrid) {
@@ -153,16 +214,17 @@ impl Index {
         };
         self.all.remove(&pos(thrid, old));
         self.all.insert(pos(thrid, last_date));
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: Vec<u32> = Vec::new();
         for msgid in mails {
             if let Some(mail) = self.mails.get(msgid) {
-                seen.extend(mail.words.iter().map(String::as_str));
+                seen.extend_from_slice(&mail.words);
             }
         }
-        for word in seen {
-            if let Some(posting) = self.words.get_mut(word)
-                && posting.order.remove(&pos(thrid, old))
-            {
+        seen.sort_unstable();
+        seen.dedup();
+        for id in seen {
+            let posting = &mut self.postings[id as usize];
+            if posting.order.remove(&pos(thrid, old)) {
                 posting.order.insert(pos(thrid, last_date));
             }
         }
@@ -212,59 +274,75 @@ impl Index {
         self.all.iter().rev().map(|k| k.2)
     }
 
+    fn posting(&self, id: u32) -> &Posting {
+        &self.postings[id as usize]
+    }
+
     /// Conversations holding at least one of the words, lazily.
     pub fn hits_any(&self, words: &[&str]) -> Hits<'_> {
-        let list: Vec<&Posting> = words.iter().filter_map(|w| self.words.get(*w)).collect();
+        let list: Vec<&Posting> = words
+            .iter()
+            .filter_map(|w| self.sorted.get(*w))
+            .map(|id| self.posting(*id))
+            .collect();
         Hits::new(self, Kind::Any(list))
     }
 
     /// Conversations holding a word that starts with `prefix`, lazily.
     pub fn hits_prefix(&self, prefix: &str) -> Hits<'_> {
         let mut list = Vec::new();
-        for (word, posting) in self
-            .words
+        for (word, id) in self
+            .sorted
             .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
         {
             if !word.starts_with(prefix) {
                 break;
             }
-            list.push(posting);
+            list.push(self.posting(*id));
         }
         Hits::new(self, Kind::Any(list))
     }
 
     /// Conversations holding every word, lazily.
     pub fn hits_all(&self, words: &[&str]) -> Hits<'_> {
-        match self.postings_of(words) {
-            Some(list) if !words.is_empty() => Hits::new(self, Kind::All(list)),
+        match self.numbers_of(words) {
+            Some(ids) if !ids.is_empty() => Hits::new(
+                self,
+                Kind::All(ids.iter().map(|i| self.posting(*i)).collect()),
+            ),
             _ => Hits::new(self, Kind::Nothing),
         }
     }
 
     /// Conversations with a mail holding the words in a row, lazily.
     pub fn hits_phrase(&self, words: &[&str]) -> Hits<'_> {
-        match self.postings_of(words) {
-            Some(list) if !words.is_empty() => Hits::new(
-                self,
-                Kind::Phrase(list, words.iter().map(|w| w.to_string()).collect()),
-            ),
+        match self.numbers_of(words) {
+            Some(ids) if !ids.is_empty() => {
+                let list = ids.iter().map(|i| self.posting(*i)).collect();
+                Hits::new(self, Kind::Phrase(list, ids))
+            }
             _ => Hits::new(self, Kind::Nothing),
         }
     }
 
-    /// The postings of words that must all exist.
-    fn postings_of(&self, words: &[&str]) -> Option<Vec<&Posting>> {
-        words.iter().map(|w| self.words.get(*w)).collect()
+    /// The numbers of words that must all exist.
+    fn numbers_of(&self, words: &[&str]) -> Option<Vec<u32>> {
+        words.iter().map(|w| self.sorted.get(*w).copied()).collect()
     }
 
     /// Whether a conversation has a mail with the words in a row.
-    fn has_run(&self, thrid: u64, words: &[String]) -> bool {
+    fn has_run(&self, thrid: u64, words: &[u32]) -> bool {
         self.threads.get(&thrid).is_some_and(|mails| {
             mails
                 .iter()
                 .filter_map(|id| self.mails.get(id))
                 .any(|m| contains_run(&m.words, words))
         })
+    }
+
+    /// The text of a word number in use.
+    pub fn word_text(&self, id: u32) -> &str {
+        self.names.get(id as usize).map_or("", String::as_str)
     }
 }
 
@@ -275,13 +353,12 @@ enum Kind<'a> {
     /// All of the postings.
     All(Vec<&'a Posting>),
     /// All of the postings, and the words in a row in one mail.
-    Phrase(Vec<&'a Posting>, Vec<String>),
+    Phrase(Vec<&'a Posting>, Vec<u32>),
 }
 
 /// The conversations an index question matches, not yet listed: ask for them
 /// newest first one at a time (`iter`), whether one is among them (`has`),
-/// or about how many there are (`estimate`, never less than the true count
-/// for `Any`, and for the rest an upper bound).
+/// or about how many there are (`estimate`, an upper bound).
 pub struct Hits<'a> {
     index: &'a Index,
     kind: Kind<'a>,
@@ -390,15 +467,15 @@ impl Iterator for Union<'_> {
     }
 }
 
-fn distinct(words: &[String]) -> impl Iterator<Item = &str> {
-    let mut seen = HashSet::new();
-    words
-        .iter()
-        .map(String::as_str)
-        .filter(move |w| seen.insert(*w))
+/// The different word numbers of a mail.
+fn distinct(words: &[u32]) -> Vec<u32> {
+    let mut out = words.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
-fn contains_run(haystack: &[String], run: &[String]) -> bool {
+fn contains_run(haystack: &[u32], run: &[u32]) -> bool {
     haystack.windows(run.len()).any(|w| w == run)
 }
 
