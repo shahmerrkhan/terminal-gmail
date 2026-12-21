@@ -159,3 +159,29 @@ Search results stay the same: the `search::same` test (old index and runner agai
 Slowest query shape, warm, p95 after this fix (target under 2 ms): 2,000 mails 1.09 ms, 20,000 mails 1.16 ms, 100,000 mails 1.03 ms (a word, a label and a date, every time). All met; the stretch goal of 1 ms is not met at any size. The other shapes did not move beyond run-to-run noise.
 
 Peak memory is the whole bench process (the made-up mailbox on disk is not held, 20 MB after making it). The 599 MB at 100,000 mails is the index plus the transient copies of the build and the save; the word lists per conversation are the biggest part left (5.45 million entries). Build time is dominated by reading the store and splitting words, and moved by tens of percent between runs (41.7 s here, 78 s in the first run before any fix, 47 s after fix 1), so it is not a result of this fix.
+
+### Fix 3: load and build time
+
+What changed: (1) a saved file is turned into the index in one pass, each
+word's lists built from sorted input instead of one insert at a time;
+(2) the "different words of a mail" step uses a scratch table instead of a
+sort, and word lookup uses a hash map; (3) plain ASCII text skips the
+accent-stripping step (a test proves it folds the same as the full path);
+(4) a build splits the words of each batch of mail over up to 3 worker
+threads (all cores but one), results joined in the original order, so the
+index is the same.
+
+| Mails | Build before | Build after | Load before | Load after |
+|---|---|---|---|---|
+| 2,000 | 0.4 s | 0.31 s | 69 ms | 36 ms |
+| 20,000 | 7.2 s | 4.3 s | 621 ms | 244 ms |
+| 100,000 | 78 s (first run) | 40 s | 4.2 s | 1.4 s |
+
+Memory (605 MB at 100,000) and file size (53 MB) are unchanged. Add one mail
+at 100,000: p95 0.32 ms. Slowest query shape p95: 0.90 / 1.05 / 1.09 ms.
+
+Not met: the first build at 100,000 mails still takes about 40 s (the fake
+mailbox spends much of it in the store read, about 2 s per 20,000 mails),
+and load is 1.4 s. Neither blocks launch: both run on a background thread
+and the app is usable meanwhile (search shows progress until it is ready).
+The 1 ms stretch goal for queries is missed at 20,000 and 100,000.

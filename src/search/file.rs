@@ -396,8 +396,10 @@ fn decode(plain: &[u8], account_id: i64) -> Option<Built> {
     }
     // The index's own number for each word of the file, given on first use.
     let mut own: Vec<Option<u32>> = vec![None; dict.len()];
+    let mut batch = Vec::with_capacity(rows.len());
+    let mut ids = std::collections::HashSet::with_capacity(rows.len());
     for mut row in rows {
-        if built.index.has_mail(row.id) {
+        if !ids.insert(row.id) {
             // A mail twice in one file: damaged.
             return None;
         }
@@ -412,11 +414,10 @@ fn decode(plain: &[u8], account_id: i64) -> Option<Built> {
                 }
             };
         }
-        built
-            .index
-            .add_mail_numbers(row.id, row.mark.thrid, row.words);
         built.marks.insert(row.id, row.mark);
+        batch.push((row.id, row.mark.thrid, row.words));
     }
+    built.index.add_mails_numbers(batch);
     Some(built)
 }
 

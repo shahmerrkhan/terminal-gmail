@@ -47,8 +47,17 @@ pub fn words(text: &str) -> Vec<String> {
     out
 }
 
-/// Lowercase text without accents.
+/// Lowercase text without accents. Plain ASCII has no accents and lowercases
+/// one letter to one letter, so it skips the slow path.
 fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    fold_full(text)
+}
+
+/// `fold` for any text.
+fn fold_full(text: &str) -> String {
     let nfd = DecomposingNormalizer::new_nfd();
     let mut out = String::with_capacity(text.len());
     for c in nfd.normalize_iter(text.chars()) {
@@ -88,6 +97,32 @@ mod tests {
 
     fn w(text: &str) -> Vec<String> {
         words(text)
+    }
+
+    #[test]
+    fn the_ascii_shortcut_folds_like_the_full_path() {
+        let every: String = (0u8..128).map(char::from).collect();
+        assert_eq!(fold(&every), fold_full(&every));
+        let mut n: u64 = 1;
+        for _ in 0..500 {
+            let text: String = (0..60)
+                .map(|_| {
+                    n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    char::from(((n >> 40) % 128) as u8)
+                })
+                .collect();
+            assert_eq!(fold(&text), fold_full(&text));
+            assert_eq!(words(&text), words_of(&fold_full(&text)));
+        }
+    }
+
+    /// The splitting step of `words`, for text that is already folded.
+    fn words_of(folded: &str) -> Vec<String> {
+        folded
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 
     #[test]

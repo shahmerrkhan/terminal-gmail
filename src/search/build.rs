@@ -107,6 +107,43 @@ pub fn reconcile(
     built: &mut Built,
     progress: &Progress,
 ) -> Result<bool, BuildError> {
+    reconcile_with(store, account_id, built, progress, workers())
+}
+
+/// How many threads split the words of mail in a build: all cores but one,
+/// at most 3, at least 1 (which means no extra thread at all).
+fn workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .saturating_sub(1)
+        .clamp(1, 3)
+}
+
+/// The words of every mail in `texts`, in order, split over `workers` threads.
+fn words_of_all(texts: &[crate::store::SearchText], workers: usize) -> Vec<Vec<String>> {
+    if workers <= 1 || texts.len() < 2 * workers {
+        return texts.iter().map(mail_words).collect();
+    }
+    let per = texts.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = texts
+            .chunks(per)
+            .map(|part| scope.spawn(|| part.iter().map(mail_words).collect::<Vec<_>>()))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|p| p.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+fn reconcile_with(
+    store: &Store,
+    account_id: i64,
+    built: &mut Built,
+    progress: &Progress,
+    workers: usize,
+) -> Result<bool, BuildError> {
     let stamps = store.search_stamps(account_id)?;
     let dates = store.thread_dates(account_id)?;
 
@@ -154,13 +191,13 @@ pub fn reconcile(
         if progress.cancelled() {
             return Err(BuildError::Cancelled);
         }
-        for text in store.search_texts(account_id, chunk)? {
+        let texts = store.search_texts(account_id, chunk)?;
+        let all_words = words_of_all(&texts, workers);
+        for (text, words) in texts.iter().zip(all_words) {
             let Some(stamp) = shown.get(&text.gm_msgid) else {
                 continue;
             };
-            built
-                .index
-                .add_mail(text.gm_msgid, stamp.gm_thrid, mail_words(&text));
+            built.index.add_mail(text.gm_msgid, stamp.gm_thrid, words);
             built.marks.insert(text.gm_msgid, Mark::of(stamp));
         }
         progress.done.fetch_add(chunk.len(), Ordering::Relaxed);

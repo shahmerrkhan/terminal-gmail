@@ -37,6 +37,8 @@ pub struct Index {
     /// Word -> its number. Sorted, so every word that starts with some
     /// letters is one range.
     sorted: BTreeMap<String, u32>,
+    /// Word -> its number, for a quick answer to "which number is this word".
+    lookup: HashMap<String, u32>,
     /// Number -> word (empty when the number is free).
     names: Vec<String>,
     /// Number -> the conversations that hold the word.
@@ -51,6 +53,10 @@ pub struct Index {
     /// Every conversation that holds a mail, in list order (read from the
     /// back), so a search with no word to start from can still walk the list.
     all: BTreeSet<Pos>,
+    /// Scratch for finding the different words of a mail: per word number,
+    /// the `round` it was last seen in.
+    seen: Vec<u32>,
+    round: u32,
 }
 
 impl Index {
@@ -101,7 +107,7 @@ impl Index {
     /// here must go into a mail (`add_mail_numbers`) before anything else
     /// changes the index.
     pub fn word_number(&mut self, word: &str) -> u32 {
-        if let Some(id) = self.sorted.get(word) {
+        if let Some(id) = self.lookup.get(word) {
             return *id;
         }
         let id = match self.free.pop() {
@@ -117,6 +123,7 @@ impl Index {
             }
         };
         self.sorted.insert(word.to_string(), id);
+        self.lookup.insert(word.to_string(), id);
         id
     }
 
@@ -124,6 +131,7 @@ impl Index {
     fn release(&mut self, id: u32) {
         let name = std::mem::take(&mut self.names[id as usize]);
         self.sorted.remove(&name);
+        self.lookup.remove(&name);
         self.postings[id as usize] = Posting::default();
         self.free.push(id);
     }
@@ -140,7 +148,7 @@ impl Index {
     /// ID must not be in the index.
     pub fn add_mail_numbers(&mut self, msgid: u64, thrid: u64, words: Vec<u32>) {
         let date = self.date(thrid);
-        for id in distinct(&words) {
+        for id in self.distinct(&words) {
             let posting = &mut self.postings[id as usize];
             let n = posting.mails.entry(thrid).or_insert(0);
             if *n == 0 {
@@ -162,6 +170,55 @@ impl Index {
         );
     }
 
+    /// Add many mails whose words are already numbers, each ID new and none
+    /// twice in `mails`. The same index as adding them one by one, made
+    /// faster by building each word's lists in one go; it does that only for
+    /// an index with no mail yet (a loaded file), else it adds one by one.
+    pub fn add_mails_numbers(&mut self, mails: Vec<(u64, u64, Vec<u32>)>) {
+        if !self.mails.is_empty() {
+            for (msgid, thrid, words) in mails {
+                self.add_mail_numbers(msgid, thrid, words);
+            }
+            return;
+        }
+        let mut lists: Vec<Vec<u64>> = vec![Vec::new(); self.names.len()];
+        for (msgid, thrid, words) in mails {
+            for id in self.distinct(&words) {
+                lists[id as usize].push(thrid);
+            }
+            self.threads.entry(thrid).or_default().insert(msgid);
+            self.mails.insert(
+                msgid,
+                Mail {
+                    thrid,
+                    words: words.into_boxed_slice(),
+                },
+            );
+        }
+        let mut all: Vec<Pos> = self
+            .threads
+            .keys()
+            .map(|t| pos(*t, self.date(*t)))
+            .collect();
+        all.sort_unstable();
+        self.all = all.into_iter().collect();
+        for (id, mut list) in lists.into_iter().enumerate() {
+            list.sort_unstable();
+            let mut mails: HashMap<u64, u32> = HashMap::new();
+            let mut order: Vec<Pos> = Vec::new();
+            for run in list.chunk_by(|a, b| a == b) {
+                let thrid = run[0];
+                mails.insert(thrid, u32::try_from(run.len()).unwrap_or(u32::MAX));
+                order.push(pos(thrid, self.date(thrid)));
+            }
+            order.sort_unstable();
+            self.postings[id] = Posting {
+                mails,
+                order: order.into_iter().collect(),
+            };
+        }
+    }
+
     /// Take a mail out. An unknown ID changes nothing.
     pub fn remove_mail(&mut self, msgid: u64) {
         let Some(mail) = self.mails.remove(&msgid) else {
@@ -169,7 +226,7 @@ impl Index {
         };
         let thrid = mail.thrid;
         let date = self.date(thrid);
-        for id in distinct(&mail.words) {
+        for id in self.distinct(&mail.words) {
             let posting = &mut self.postings[id as usize];
             if let Some(n) = posting.mails.get_mut(&thrid) {
                 *n -= 1;
@@ -214,15 +271,13 @@ impl Index {
         };
         self.all.remove(&pos(thrid, old));
         self.all.insert(pos(thrid, last_date));
-        let mut seen: Vec<u32> = Vec::new();
+        let mut all: Vec<u32> = Vec::new();
         for msgid in mails {
             if let Some(mail) = self.mails.get(msgid) {
-                seen.extend_from_slice(&mail.words);
+                all.extend_from_slice(&mail.words);
             }
         }
-        seen.sort_unstable();
-        seen.dedup();
-        for id in seen {
+        for id in self.distinct(&all) {
             let posting = &mut self.postings[id as usize];
             if posting.order.remove(&pos(thrid, old)) {
                 posting.order.insert(pos(thrid, last_date));
@@ -338,6 +393,27 @@ impl Index {
                 .filter_map(|id| self.mails.get(id))
                 .any(|m| contains_run(&m.words, words))
         })
+    }
+
+    /// The different word numbers among `words`, each once.
+    fn distinct(&mut self, words: &[u32]) -> Vec<u32> {
+        if self.seen.len() < self.names.len() {
+            self.seen.resize(self.names.len(), 0);
+        }
+        self.round = self.round.wrapping_add(1);
+        if self.round == 0 {
+            self.seen.fill(0);
+            self.round = 1;
+        }
+        let mut out = Vec::new();
+        for w in words {
+            let at = &mut self.seen[*w as usize];
+            if *at != self.round {
+                *at = self.round;
+                out.push(*w);
+            }
+        }
+        out
     }
 
     /// The text of a word number in use.
@@ -465,14 +541,6 @@ impl Iterator for Union<'_> {
         }
         None
     }
-}
-
-/// The different word numbers of a mail.
-fn distinct(words: &[u32]) -> Vec<u32> {
-    let mut out = words.to_vec();
-    out.sort_unstable();
-    out.dedup();
-    out
 }
 
 fn contains_run(haystack: &[u32], run: &[u32]) -> bool {
