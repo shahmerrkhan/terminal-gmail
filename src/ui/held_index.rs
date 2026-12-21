@@ -81,6 +81,20 @@ impl HeldIndex {
         }
     }
 
+    /// How far the build has got, in whole percent, while it runs. A build
+    /// that has not counted its mail yet is at 0.
+    pub fn percent(&self) -> Option<u8> {
+        let State::Building(job) = &self.state else {
+            return None;
+        };
+        let (done, total) = job.progress().counts();
+        let percent = (done.min(total) * 100)
+            .checked_div(total)
+            .unwrap_or(0)
+            .min(99);
+        Some(u8::try_from(percent).unwrap_or(99))
+    }
+
     pub fn is_building(&self) -> bool {
         matches!(self.state, State::Building(_))
     }

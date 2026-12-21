@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::app::RowSource;
+use super::search::{Reply as SearchReply, ResultsHandle};
 use crate::imap::trash::Listed;
 use crate::store::StoreError;
 use crate::store::attachments::StoredAttachment;
@@ -466,11 +467,37 @@ pub fn failure_words(failure: Failure) -> &'static str {
 pub struct TrashSource<'a> {
     base: &'a dyn RowSource,
     trash: TrashHandle,
+    /// The search results held for `View::Search`, and what runs a search.
+    results: Option<ResultsHandle>,
+    find: Option<&'a SearchFn<'a>>,
 }
+
+/// Runs a search: the query text, rows to skip, rows wanted.
+pub type SearchFn<'a> = dyn Fn(&str, usize, usize) -> SearchReply + 'a;
 
 impl<'a> TrashSource<'a> {
     pub fn new(base: &'a dyn RowSource, trash: TrashHandle) -> Self {
-        Self { base, trash }
+        Self {
+            base,
+            trash,
+            results: None,
+            find: None,
+        }
+    }
+
+    /// Also answers for the search view from `results`, and runs searches
+    /// with `find`.
+    pub fn with_search(mut self, results: ResultsHandle, find: &'a SearchFn<'a>) -> Self {
+        self.results = Some(results);
+        self.find = Some(find);
+        self
+    }
+
+    fn found(&self, view: &View) -> Option<Vec<ThreadRow>> {
+        match (&self.results, view) {
+            (Some(results), View::Search) => Some(results.rows()),
+            _ => None,
+        }
     }
 
     fn waiting(&self) -> Result<HashMap<u64, bool>, StoreError> {
@@ -484,6 +511,9 @@ impl<'a> TrashSource<'a> {
 
 impl RowSource for TrashSource<'_> {
     fn count(&self, view: &View) -> Result<usize, StoreError> {
+        if let Some(rows) = self.found(view) {
+            return Ok(rows.len());
+        }
         if *view == View::Trash {
             return Ok(self.trash.rows(&self.waiting()?).len());
         }
@@ -491,6 +521,9 @@ impl RowSource for TrashSource<'_> {
     }
 
     fn page(&self, view: &View, offset: usize, limit: usize) -> Result<Vec<ThreadRow>, StoreError> {
+        if let Some(rows) = self.found(view) {
+            return Ok(rows.into_iter().skip(offset).take(limit).collect());
+        }
         if *view == View::Trash {
             let rows = self.trash.rows(&self.waiting()?);
             return Ok(rows.into_iter().skip(offset).take(limit).collect());
@@ -499,6 +532,9 @@ impl RowSource for TrashSource<'_> {
     }
 
     fn thread(&self, view: &View, gm_thrid: u64) -> Result<Option<ThreadRow>, StoreError> {
+        if let Some(rows) = self.found(view) {
+            return Ok(rows.into_iter().find(|r| r.gm_thrid == gm_thrid));
+        }
         if *view == View::Trash {
             let rows = self.trash.rows(&self.waiting()?);
             return Ok(rows.into_iter().find(|r| r.gm_thrid == gm_thrid));
@@ -507,11 +543,21 @@ impl RowSource for TrashSource<'_> {
     }
 
     fn position(&self, view: &View, key: (i64, i64)) -> Result<usize, StoreError> {
+        if let Some(rows) = self.found(view) {
+            return Ok(rows.iter().filter(|r| r.key() > key).count());
+        }
         if *view == View::Trash {
             let rows = self.trash.rows(&self.waiting()?);
             return Ok(rows.iter().filter(|r| r.key() > key).count());
         }
         self.base.position(view, key)
+    }
+
+    fn search(&self, query: &str, skip: usize, limit: usize) -> SearchReply {
+        match self.find {
+            Some(find) => find(query, skip, limit),
+            None => self.base.search(query, skip, limit),
+        }
     }
 
     fn tabs(&self) -> Result<Vec<Category>, StoreError> {

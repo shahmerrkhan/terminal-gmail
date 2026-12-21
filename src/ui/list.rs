@@ -216,6 +216,10 @@ fn draw_list(app: &App, area: Rect, buf: &mut Buffer, now: i64, zone: Zone) {
         tabs::render(shown, current, Rect::new(area.x, top, area.width, 1), buf);
         top += 1;
     }
+    if let Some(bar) = app.search_bar() {
+        draw_search_bar(app, bar, Rect::new(area.x, top, area.width, 1), buf);
+        top += 1;
+    }
     let cols = Columns::for_width(usize::from(area.width));
     for (y, index) in (top..area.y + area.height).zip(app.top()..app.total()) {
         let line = Rect::new(area.x, y, area.width, 1);
@@ -228,6 +232,44 @@ fn draw_list(app: &App, area: Rect, buf: &mut Buffer, now: i64, zone: Zone) {
             top + 1,
             cut(message, room),
             room,
+            Style::new().add_modifier(Modifier::DIM),
+        );
+    }
+}
+
+/// The search bar: what is typed, and at the right the count, the time and
+/// the notes.
+fn draw_search_bar(app: &App, bar: &super::search::Bar, line: Rect, buf: &mut Buffer) {
+    let width = usize::from(line.width);
+    let info = super::search::info(app.total(), bar, app.search_partial());
+    let info_width = info.chars().count().min(width / 2);
+    let typed = format!(
+        "/ {}{}",
+        display_clean(&bar.text),
+        if bar.focus == super::search::Focus::Bar {
+            "_"
+        } else {
+            ""
+        }
+    );
+    let room = width.saturating_sub(info_width + 3);
+    // A long query shows its end, where the typing is.
+    let skip = typed.chars().count().saturating_sub(room);
+    let typed: String = typed.chars().skip(skip).collect();
+    buf.set_stringn(
+        line.x + 1,
+        line.y,
+        &typed,
+        room,
+        Style::new().add_modifier(Modifier::BOLD),
+    );
+    if info_width > 0 {
+        let x = line.x + line.width - u16::try_from(info_width).unwrap_or(0) - 1;
+        buf.set_stringn(
+            x,
+            line.y,
+            cut(&info, info_width),
+            info_width,
             Style::new().add_modifier(Modifier::DIM),
         );
     }
@@ -374,7 +416,7 @@ const HELP: [&str; 17] = [
     "  Tab, S-Tab    next, previous tab",
     "  h, l          to the sidebar and back",
     "  Esc, S        back to the Inbox, Settings (S: Shift)",
-    "  r, ?, q       connect now, help, quit",
+    "  /, r, ?, q    search, connect now, help, quit",
     "Mouse: the wheel scrolls, a click selects.",
     "Hold Shift to select text with the mouse.",
     "Press any key to close.",
@@ -399,7 +441,7 @@ const READER_HELP: [&str; 22] = [
     "  t             show or hide quoted text",
     "  v             plain or formatted text",
     "  w             open in Gmail",
-    "  r, ?, q       connect now, help, quit",
+    "  /, r, ?, q    search, connect now, help, quit",
     "Mouse: the wheel scrolls, a click picks.",
     "Hold Shift to select text with the mouse.",
     "Press any key to close.",

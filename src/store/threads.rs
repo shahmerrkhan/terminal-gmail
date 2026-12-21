@@ -85,6 +85,9 @@ pub enum View {
     /// Gmail's Trash, kept in memory only (step 14b). The database has
     /// nothing for it.
     Trash,
+    /// Search results, kept in memory only (the screen holds the rows). The
+    /// database has nothing for it.
+    Search,
 }
 
 /// The SQL for one view: the tables (the conversation row is `t`), the
@@ -114,7 +117,7 @@ impl View {
             Self::Starred => plain("t.starred = 1 AND ?2 IS NULL", Value::Null),
             Self::Sent => plain("t.sent = 1 AND ?2 IS NULL", Value::Null),
             Self::AllMail => plain("?2 IS NULL", Value::Null),
-            Self::Trash => plain("0 = 1 AND ?2 IS NULL", Value::Null),
+            Self::Trash | Self::Search => plain("0 = 1 AND ?2 IS NULL", Value::Null),
             Self::Label(name) => Query {
                 from: "thread_labels l JOIN threads t
                          ON t.account_id = l.account_id AND t.gm_thrid = l.gm_thrid",

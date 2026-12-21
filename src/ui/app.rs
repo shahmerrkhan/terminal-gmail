@@ -20,6 +20,7 @@ use super::compose::{Compose, Outcome as ComposeOutcome};
 use super::labels::{Hit, Picker};
 use super::outbox::{OutboxScreen, Outcome as OutboxOutcome};
 use super::reader::{FileChoice, Reader, Target, trash_url, web_url};
+use super::search::{self, Bar, Focus, Note, Reply, ResultsHandle};
 use super::trash::{self, TrashHandle};
 use super::{sidebar, tabs};
 use crate::store::attachments::StoredAttachment;
@@ -122,6 +123,11 @@ pub trait RowSource {
     /// The database and account that drafts and outgoing mail are kept in.
     fn outbox_store(&self) -> Option<(&Store, i64)> {
         None
+    }
+    /// Runs a search: `skip` results are passed over and up to `limit` come
+    /// back, newest first.
+    fn search(&self, _query: &str, _skip: usize, _limit: usize) -> Reply {
+        Reply::Off
     }
 }
 
@@ -330,6 +336,10 @@ pub struct App {
     /// Forwarded files already asked for, so each is asked for once.
     forward_asked: Vec<(u64, String)>,
     forward_wanted: Vec<(u64, String)>,
+    /// The search bar, while a search is open.
+    search: Option<Bar>,
+    /// The search results, in memory.
+    results: ResultsHandle,
 }
 
 impl App {
@@ -374,7 +384,154 @@ impl App {
             unsent: Counts::default(),
             forward_asked: Vec::new(),
             forward_wanted: Vec::new(),
+            search: None,
+            results: ResultsHandle::default(),
         }
+    }
+
+    /// The search results, to build the source that answers for them.
+    pub fn results(&self) -> ResultsHandle {
+        self.results.clone()
+    }
+
+    /// The search bar, while a search is open.
+    pub fn search_bar(&self) -> Option<&Bar> {
+        self.search.as_ref()
+    }
+
+    /// The results may be missing mail that is not downloaded yet.
+    pub fn search_partial(&self) -> bool {
+        !self.downloaded
+            || matches!(
+                self.status,
+                SyncStatus::Saving { .. } | SyncStatus::Waiting(_)
+            )
+    }
+
+    /// Looks again at an index that was still being built.
+    pub fn tick_search(&mut self, src: &dyn RowSource) {
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|b| matches!(b.note, Note::Indexing(_)))
+        {
+            self.refresh(src);
+        }
+    }
+
+    fn open_search(&mut self, src: &dyn RowSource) {
+        if let Some(bar) = &mut self.search {
+            bar.focus = Focus::Bar;
+            return;
+        }
+        self.search = Some(Bar::new(self.view.clone()));
+        self.results.set(Vec::new());
+        self.set_view(View::Search);
+        self.refresh(src);
+    }
+
+    fn close_search(&mut self, src: &dyn RowSource) {
+        let Some(bar) = self.search.take() else {
+            return;
+        };
+        self.results.set(Vec::new());
+        self.open_view(bar.back, src);
+    }
+
+    /// Asks the index for rows `skip..skip + limit` and keeps them (from 0
+    /// they replace the rows held, later they follow them).
+    fn run_search(&mut self, src: &dyn RowSource, skip: usize, limit: usize) {
+        let Some(bar) = &mut self.search else {
+            return;
+        };
+        if bar.text.trim().is_empty() {
+            self.results.set(Vec::new());
+            (bar.ran, bar.more, bar.took_ms, bar.note) = (false, false, None, Note::None);
+            return;
+        }
+        match src.search(&bar.text, skip, limit) {
+            Reply::Rows {
+                rows,
+                took_ms,
+                unavailable,
+            } => {
+                bar.more = rows.len() >= limit;
+                bar.took_ms = Some(took_ms);
+                bar.note = unavailable.map_or(Note::None, Note::Unavailable);
+                bar.ran = true;
+                if skip == 0 {
+                    self.results.set(rows);
+                } else {
+                    self.results.extend(rows);
+                }
+            }
+            other => {
+                bar.more = false;
+                bar.took_ms = None;
+                bar.ran = false;
+                bar.note = match other {
+                    Reply::Building(percent) => Note::Indexing(percent),
+                    Reply::Unreadable => Note::Unreadable,
+                    Reply::Failed => Note::Failed,
+                    _ => Note::Off,
+                };
+                if skip == 0 {
+                    self.results.set(Vec::new());
+                }
+            }
+        }
+    }
+
+    /// The bar's text changed: start the results again from the top.
+    fn search_changed(&mut self, src: &dyn RowSource) {
+        self.results.set(Vec::new());
+        self.selected = 0;
+        self.top = 0;
+        self.selected_key = None;
+        self.refresh(src);
+    }
+
+    fn on_search_key(&mut self, key: KeyEvent, ctrl: bool, src: &dyn RowSource) {
+        let Some(bar) = &mut self.search else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.close_search(src),
+            KeyCode::Enter => bar.focus = Focus::List,
+            KeyCode::Backspace => {
+                if bar.text.pop().is_some() {
+                    self.search_changed(src);
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                bar.text.clear();
+                self.search_changed(src);
+            }
+            KeyCode::Char(c)
+                if !ctrl
+                    && !c.is_control()
+                    && bar.text.chars().count() < crate::search::query::MAX_CHARS =>
+            {
+                bar.text.push(c);
+                self.search_changed(src);
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrolling to the last row loads the next page of results.
+    fn more_results(&mut self, src: &dyn RowSource) {
+        if self.view != View::Search
+            || self.total == 0
+            || self.selected + 1 < self.total
+            || !self.search.as_ref().is_some_and(|b| b.more)
+        {
+            return;
+        }
+        let held = self.results.len();
+        self.run_search(src, held, search::PAGE);
+        self.total = self.results.len();
+        self.window.clear();
     }
 
     /// The Trash list, to build the source that answers for it.
@@ -605,6 +762,9 @@ impl App {
         if self.total > 0 {
             return None;
         }
+        if let Some(bar) = &self.search {
+            return Some(search::empty_words(bar));
+        }
         if self.in_trash() {
             return Some(self.trash.empty_message());
         }
@@ -616,6 +776,7 @@ impl App {
                 View::AllMail => "No mail.",
                 View::Label(_) => "No conversations with this label.",
                 View::Trash => "Trash is empty.",
+                View::Search => "No matches",
             }
         } else if matches!(self.status, SyncStatus::Offline { .. }) {
             "Offline. Nothing is saved yet."
@@ -625,7 +786,7 @@ impl App {
     }
 
     fn lay_out(&mut self) {
-        let lines = 1 + usize::from(self.tab_line().is_some());
+        let lines = 1 + usize::from(self.tab_line().is_some()) + usize::from(self.search.is_some());
         self.list_height = usize::from(self.height).saturating_sub(lines);
     }
 
@@ -674,6 +835,9 @@ impl App {
         self.side_focus = false;
         self.reader = None;
         self.stop_download();
+        if view != View::Search && self.search.take().is_some() {
+            self.results.set(Vec::new());
+        }
         if view != self.view {
             self.set_view(view);
         } else if self.in_trash() {
@@ -814,6 +978,10 @@ impl App {
         }
         self.reload_reader(src);
         self.drop_stale_download();
+        if self.view == View::Search {
+            let held = self.results.len();
+            self.run_search(src, 0, held.max(search::PAGE));
+        }
         let total = match self
             .refresh_places(src)
             .and_then(|()| src.count(&self.view))
@@ -860,6 +1028,7 @@ impl App {
             Input::Key(key) => self.on_key(key, now, src),
             Input::Mouse(mouse) => self.on_mouse(mouse, now, src),
         };
+        self.more_results(src);
         self.load(src);
         action
     }
@@ -901,6 +1070,10 @@ impl App {
                 Action::None
             };
         }
+        if self.reader.is_none() && self.search.as_ref().is_some_and(|b| b.focus == Focus::Bar) {
+            self.on_search_key(key, ctrl, src);
+            return Action::None;
+        }
         if self.reader.as_ref().is_some_and(|r| r.is_asking()) {
             // Only Enter opens and only Esc cancels; other keys wait.
             return match key.code {
@@ -911,6 +1084,11 @@ impl App {
         match key.code {
             KeyCode::Char('q') if !ctrl => return Action::Quit,
             KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('/') if !ctrl && self.reader.is_none() && !self.side_focus => {
+                if key.kind == KeyEventKind::Press {
+                    self.open_search(src);
+                }
+            }
             KeyCode::Char('r') if !ctrl => {
                 if self.in_trash() {
                     self.begin_trash();
@@ -953,6 +1131,7 @@ impl App {
                 self.drop_stale_download();
                 return action;
             }
+            KeyCode::Esc if self.search.is_some() && !self.side_focus => self.close_search(src),
             KeyCode::Esc => self.open_view(START_VIEW, src),
             _ if self.side_focus => self.on_side_key(key.code, ctrl, src),
             _ => self.on_list_key(key.code, ctrl, src),
@@ -1673,6 +1852,9 @@ impl App {
 
     fn on_mouse(&mut self, mouse: MouseEvent, now: Instant, src: &dyn RowSource) -> Action {
         let left = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+        if left && let Some(bar) = &mut self.search {
+            bar.focus = Focus::List;
+        }
         if self.failed.is_some() {
             if left {
                 self.dismiss(src);
