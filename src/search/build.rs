@@ -260,7 +260,7 @@ mod tests {
             store,
             account,
             dir,
-            key: SearchKey::derive(&db),
+            key: SearchKey::derive(&db, file::TEST_ROUNDS),
         }
     }
 
@@ -291,7 +291,7 @@ mod tests {
         fn run(&self) -> Built {
             let saved = Some((
                 self.idx(),
-                SearchKey::derive(&key_from_passphrase("test").unwrap()),
+                SearchKey::derive(&key_from_passphrase("test").unwrap(), file::TEST_ROUNDS),
             ));
             let file = saved.as_ref().map(|(p, k)| (p.as_path(), k));
             load_or_build(&self.store, self.account, file, &Progress::default()).unwrap()
@@ -348,7 +348,7 @@ mod tests {
             f.account,
             Some((
                 f.idx(),
-                SearchKey::derive(&key_from_passphrase("test").unwrap()),
+                SearchKey::derive(&key_from_passphrase("test").unwrap(), file::TEST_ROUNDS),
             )),
         );
         let built = job.finish().unwrap();
@@ -437,7 +437,7 @@ mod tests {
         let f = fixture("wrongkey");
         f.put(10, 1, "Zebra", "b", body_state::COMPLETE);
         f.run();
-        let wrong = SearchKey::derive(&key_from_passphrase("other").unwrap());
+        let wrong = SearchKey::derive(&key_from_passphrase("other").unwrap(), file::TEST_ROUNDS);
         assert!(file::load(&f.idx(), &wrong, f.account).is_none());
         let built = load_or_build(
             &f.store,

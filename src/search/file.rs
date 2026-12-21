@@ -1,7 +1,7 @@
 //! The saved index: one encrypted file next to the database. It is written
 //! whole to `search.idx.new` and then renamed over `search.idx`, so a crash
 //! leaves the old file or the new one, never half of each. The header (magic,
-//! format number, nonce) is not secret but is authenticated. Anything wrong
+//! format number, nonce, salt) is not secret but is authenticated. Anything wrong
 //! with a file (cut short, damaged, wrong key, other format, other account)
 //! makes `load` answer `None`, and the caller rebuilds; nothing is reported
 //! and nothing from the file is logged.
@@ -10,25 +10,37 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use ring::aead::{self, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
-use ring::hkdf;
+use ring::{hkdf, pbkdf2};
 
 use super::build::{Built, Mark};
 use crate::secrets::DbKey;
 
 const MAGIC: &[u8; 8] = b"TGMSIDX\0";
 /// Bump when the layout changes. An older or newer file is rebuilt.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 const NONCE_LEN: usize = 12;
-const HEADER_LEN: usize = 8 + 4 + NONCE_LEN;
+const SALT_LEN: usize = 16;
+const HEADER_LEN: usize = 8 + 4 + NONCE_LEN + SALT_LEN;
+/// PBKDF2 rounds used when a passphrase is set.
+pub const STRETCH_ROUNDS: u32 = 600_000;
+/// A small round count so tests stay fast.
+#[cfg(test)]
+pub(crate) const TEST_ROUNDS: u32 = 1_000;
 /// The label that makes this key different from every other use of the
 /// database key.
 const CONTEXT: &[u8] = b"terminal-gmail search index file v1";
 
-/// The key of the index file, derived from the database key.
-pub struct SearchKey(LessSafeKey);
+/// The key of the index file, derived from the database key. With a typed
+/// passphrase the key is stretched with PBKDF2 and a salt that is new on
+/// every save; with a random keyring key it is not.
+pub struct SearchKey {
+    secret: Vec<u8>,
+    rounds: Option<NonZeroU32>,
+}
 
 struct Len32;
 
@@ -38,19 +50,62 @@ impl hkdf::KeyType for Len32 {
     }
 }
 
+fn hkdf_key(material: &[u8]) -> LessSafeKey {
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"terminal-gmail");
+    let prk = salt.extract(material);
+    let mut bytes = [0u8; 32];
+    // Cannot fail: 32 bytes is far below the limit of HKDF-SHA256.
+    if let Ok(okm) = prk.expand(&[CONTEXT], Len32) {
+        let _ = okm.fill(&mut bytes);
+    }
+    UnboundKey::new(&CHACHA20_POLY1305, &bytes)
+        .map(LessSafeKey::new)
+        .unwrap_or_else(|_| unreachable!("a 32-byte key fits ChaCha20-Poly1305"))
+}
+
 impl SearchKey {
-    pub fn derive(db: &DbKey) -> Self {
-        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"terminal-gmail");
-        let prk = salt.extract(db.pragma_literal().as_bytes());
-        let mut bytes = [0u8; 32];
-        // Cannot fail: 32 bytes is far below the limit of HKDF-SHA256.
-        if let Ok(okm) = prk.expand(&[CONTEXT], Len32) {
-            let _ = okm.fill(&mut bytes);
+    /// `rounds` is the PBKDF2 round count, used only for a passphrase key.
+    /// Production passes [`STRETCH_ROUNDS`]; tests pass a small number.
+    pub fn derive(db: &DbKey, rounds: u32) -> Self {
+        Self {
+            secret: db.pragma_literal().as_bytes().to_vec(),
+            rounds: if db.is_passphrase() {
+                NonZeroU32::new(rounds)
+            } else {
+                None
+            },
         }
-        let key = UnboundKey::new(&CHACHA20_POLY1305, &bytes)
-            .map(LessSafeKey::new)
-            .unwrap_or_else(|_| unreachable!("a 32-byte key fits ChaCha20-Poly1305"));
-        Self(key)
+    }
+
+    /// The key for a file with this salt.
+    fn key_for(&self, salt: &[u8; SALT_LEN]) -> LessSafeKey {
+        match self.rounds {
+            None => hkdf_key(&self.secret),
+            Some(rounds) => {
+                let mut stretched = [0u8; 32];
+                pbkdf2::derive(
+                    pbkdf2::PBKDF2_HMAC_SHA256,
+                    rounds,
+                    salt,
+                    &self.secret,
+                    &mut stretched,
+                );
+                let key = hkdf_key(&stretched);
+                stretched.fill(0);
+                key
+            }
+        }
+    }
+
+    fn is_stretched(&self) -> bool {
+        self.rounds.is_some()
+    }
+}
+
+impl Drop for SearchKey {
+    fn drop(&mut self) {
+        self.secret.fill(0);
+        std::hint::black_box(&self.secret);
     }
 }
 
@@ -131,11 +186,18 @@ pub fn write_new(
     let mut body = encode(account_id, built).ok_or_else(too_big)?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce_bytes).map_err(|_| io::Error::other("no random numbers"))?;
+    // A new salt on every save. Without a passphrase there is no stretching
+    // and the salt is all zeros.
+    let mut salt = [0u8; SALT_LEN];
+    if key.is_stretched() {
+        getrandom::fill(&mut salt).map_err(|_| io::Error::other("no random numbers"))?;
+    }
     let mut header = Vec::with_capacity(HEADER_LEN);
     header.extend_from_slice(MAGIC);
     header.extend_from_slice(&FORMAT.to_le_bytes());
     header.extend_from_slice(&nonce_bytes);
-    key.0
+    header.extend_from_slice(&salt);
+    key.key_for(&salt)
         .seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce_bytes),
             Aad::from(&header),
@@ -211,9 +273,10 @@ pub fn load(path: &Path, key: &SearchKey, account_id: i64) -> Option<Built> {
     if &header[..8] != MAGIC || header[8..12] != FORMAT.to_le_bytes() {
         return None;
     }
-    let nonce = Nonce::try_assume_unique_for_key(&header[12..]).ok()?;
+    let nonce = Nonce::try_assume_unique_for_key(&header[12..12 + NONCE_LEN]).ok()?;
+    let salt: [u8; SALT_LEN] = header[12 + NONCE_LEN..].try_into().ok()?;
     let plain = key
-        .0
+        .key_for(&salt)
         .open_in_place(nonce, Aad::from(&*header), sealed)
         .ok()?;
     decode(plain, account_id)
@@ -284,4 +347,123 @@ fn decode(plain: &[u8], account_id: i64) -> Option<Built> {
         built.marks.insert(row.id, row.mark);
     }
     Some(built)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::{key_from_passphrase, raw_key};
+
+    fn sample() -> Built {
+        let mut built = Built::default();
+        built
+            .index
+            .add_mail(10, 1, vec!["zebra".into(), "quartz".into()]);
+        built.index.set_thread_date(1, 1_600_000_000);
+        built.marks.insert(
+            10,
+            Mark {
+                thrid: 1,
+                body_state: 2,
+                has_body: true,
+            },
+        );
+        built
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tg-file-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn pass(text: &str) -> SearchKey {
+        SearchKey::derive(&key_from_passphrase(text).unwrap(), TEST_ROUNDS)
+    }
+
+    fn salt_of(path: &Path) -> Vec<u8> {
+        let bytes = fs::read(path).unwrap();
+        bytes[12 + NONCE_LEN..HEADER_LEN].to_vec()
+    }
+
+    #[test]
+    fn a_passphrase_file_saves_and_loads_the_same() {
+        let d = dir("same");
+        let path = d.join("search.idx");
+        let key = pass("hunter two");
+        save(&path, &key, 1, &sample()).unwrap();
+        let back = load(&path, &key, 1).unwrap();
+        assert_eq!(back.index.word("zebra"), sample().index.word("zebra"));
+        assert_eq!(back.index.word("quartz"), vec![1]);
+        assert_eq!(back.index.mail_count(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn two_salts_give_two_keys() {
+        let key = pass("hunter two");
+        let (a, b) = ([1u8; SALT_LEN], [2u8; SALT_LEN]);
+        let seal = |salt: &[u8; SALT_LEN]| {
+            let mut data = b"same text".to_vec();
+            key.key_for(salt)
+                .seal_in_place_append_tag(
+                    Nonce::assume_unique_for_key([0; NONCE_LEN]),
+                    Aad::empty(),
+                    &mut data,
+                )
+                .unwrap();
+            data
+        };
+        assert_ne!(seal(&a), seal(&b));
+        assert_eq!(seal(&a), seal(&a));
+    }
+
+    #[test]
+    fn every_save_has_a_new_salt() {
+        let d = dir("salts");
+        let path = d.join("search.idx");
+        let key = pass("hunter two");
+        save(&path, &key, 1, &sample()).unwrap();
+        let first = salt_of(&path);
+        save(&path, &key, 1, &sample()).unwrap();
+        let second = salt_of(&path);
+        assert_eq!(first.len(), SALT_LEN);
+        assert_ne!(first, second);
+        assert_ne!(first, vec![0u8; SALT_LEN]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_wrong_passphrase_or_old_format_is_missing() {
+        let d = dir("missing");
+        let path = d.join("search.idx");
+        save(&path, &pass("right"), 1, &sample()).unwrap();
+        assert!(load(&path, &pass("wrong"), 1).is_none());
+        // Old format: format number 1 and the old, shorter header.
+        let mut old = fs::read(&path).unwrap();
+        old[8..12].copy_from_slice(&1u32.to_le_bytes());
+        old.drain(12 + NONCE_LEN..HEADER_LEN);
+        fs::write(&path, &old).unwrap();
+        assert!(load(&path, &pass("right"), 1).is_none());
+        // Short garbage after the header must not panic either.
+        fs::write(&path, &old[..20]).unwrap();
+        assert!(load(&path, &pass("right"), 1).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn without_a_passphrase_there_is_no_stretching() {
+        let d = dir("raw");
+        let path = d.join("search.idx");
+        let raw = raw_key(&"ab".repeat(32));
+        let key = SearchKey::derive(&raw, TEST_ROUNDS);
+        assert!(!key.is_stretched());
+        save(&path, &key, 1, &sample()).unwrap();
+        assert_eq!(salt_of(&path), vec![0u8; SALT_LEN]);
+        // The key does not depend on the round count.
+        let other = SearchKey::derive(&raw, 5);
+        assert!(load(&path, &other, 1).is_some());
+        let _ = fs::remove_dir_all(&d);
+    }
 }
