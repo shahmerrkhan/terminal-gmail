@@ -2,6 +2,12 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## One window at a time (each system, no Gmail needed)
+
+### MW-1 A second `tgm` is refused
+
+Open two terminals. Run `tgm` in the first and leave it open. Run `tgm` in the second: it should print "tgm is already running in another window." and return to the prompt, with exit code 1 (`echo $?`; on Windows `echo %ERRORLEVEL%`). `tgm background status` and `tgm --version` should still work in the second one. Quit the first window, then run `tgm` in the second: it should start normally.
+
 ## Step 20: search (real Gmail, real machines)
 
 Step 20 adds offline search and a saved index file, `search.idx`, next to `mail.db`. The database stays at version 13. None of these steps is run automatically and nothing in the tests touches real Gmail. Use the throwaway account. Write down counts and times only, never mail text, addresses of other people, a password or a passphrase. Risky ones first; each says which part of the build it checks.

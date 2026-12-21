@@ -27,6 +27,7 @@ use terminal_gmail::sync::budget::{
 use terminal_gmail::sync::runner::{Control, SyncStatus};
 use terminal_gmail::sync::{self, Pacing, Progress, Reconnect, Wait};
 use terminal_gmail::ui::onboarding;
+use terminal_gmail::window_lock;
 use terminal_gmail::{logging, ui, ui::setup};
 
 /// Where the app keeps its files. The variable is for manual tests, so they
@@ -183,6 +184,23 @@ fn run(command: Command) -> ExitCode {
     let Some(dir) = data_dir() else {
         say_error("No home folder found.");
         return ExitCode::FAILURE;
+    };
+    // The full window takes its lock first: before the log, the attachment
+    // cleanup, any prompt. A second window touches nothing. Held until exit.
+    let _window = if matches!(command, Command::App) {
+        match window_lock::WindowLock::acquire(&dir) {
+            Ok(lock) => Some(lock),
+            Err(window_lock::WindowLockError::Busy) => {
+                say_error(window_lock::BUSY_MESSAGE);
+                return ExitCode::FAILURE;
+            }
+            Err(window_lock::WindowLockError::Io(kind)) => {
+                say_error(&format!("Could not take the window lock: {kind}."));
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
     };
     // A broken log must not stop the app from starting.
     if let Err(error) = logging::init(&dir) {

@@ -21,3 +21,4 @@ pub mod smtp;
 pub mod store;
 pub mod sync;
 pub mod ui;
+pub mod window_lock;

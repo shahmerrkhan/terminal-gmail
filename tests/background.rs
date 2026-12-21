@@ -35,6 +35,8 @@ use terminal_gmail::sync::budget::{
     Budget, Limits, SystemClock, TEST_BATCH_VARIABLE, TEST_LIMIT_VARIABLE, TEST_WINDOW_VARIABLE,
 };
 
+use terminal_gmail::window_lock::{WindowLock, WindowLockError};
+
 const ADDRESS: &str = "someone@example.test";
 /// The Gmail app password the tests save. Must never show up in a file.
 const SECRET: &str = "zqxjvkwpmbtnrhgf";
@@ -377,6 +379,27 @@ fn background_a_second_start_says_it_is_already_running() {
     assert!(again.contains("already running"), "{again}");
     // One login in all.
     assert_eq!(server.accepted(), 1);
+}
+
+/// The hidden copy is started while a window holds the window lock, as after
+/// quit. When the window ends, a new window must start at once: the copy must
+/// not have inherited the lock.
+#[test]
+fn background_the_hidden_copy_does_not_keep_the_window_lock() {
+    let server = serve(40, Plan::Normal);
+    let folder = passphrase_folder("window-lock");
+    let window = WindowLock::acquire(&folder.dir).unwrap();
+    folder.start(&server, SLOW).unwrap();
+    folder.wait_for_state(State::Waiting);
+    drop(window);
+    // The copy is still alive (it holds the writer lock) and the window lock
+    // is free.
+    assert!(matches!(probe(&folder.dir), Ok(Probe::Busy(_))));
+    let again = WindowLock::acquire(&folder.dir);
+    assert!(
+        !matches!(again, Err(WindowLockError::Busy)),
+        "the hidden copy kept the window lock"
+    );
 }
 
 #[test]
