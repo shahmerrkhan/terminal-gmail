@@ -2,7 +2,8 @@
 
 `tgm` is the command for the `terminal-gmail` package. A full-screen Gmail app for the terminal, written in Rust. It is for checking mail while you code, without opening a browser. You start it by typing `tgm`.
 
-https://github.com/user-attachments/assets/348b8ffa-d664-4ae2-a6c5-dd6df33eafa5
+https://github.com/user-attachments/assets/e5499f3b-7ae2-42a0-9477-337ad12b8f2b
+
 Music: "Floating Cities" by Kevin MacLeod (incompetech.com)<br>
 Licensed under Creative Commons: By Attribution 4.0 License<br>
 http://creativecommons.org/licenses/by/4.0/
