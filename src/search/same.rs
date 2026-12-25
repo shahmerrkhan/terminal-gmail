@@ -120,10 +120,36 @@ fn queries(rng: &mut Rng) -> Vec<String> {
     out
 }
 
+/// The same mail put into a new index in one go, as a loaded file is.
+fn bulk_loaded(index: &Index) -> Index {
+    let mut out = Index::new();
+    for (thrid, date) in index.dates() {
+        out.set_thread_date(thrid, date);
+    }
+    let mails = index
+        .mails()
+        .map(|(id, thrid, ws)| {
+            let ws = ws.iter().map(|w| out.word_number(index.word_text(*w)));
+            (id, thrid, ws.collect())
+        })
+        .collect();
+    out.add_mails_numbers(mails);
+    out
+}
+
 #[test]
 fn new_search_gives_the_same_results_as_the_old_search() {
+    same_results(false);
+}
+
+#[test]
+fn a_bulk_loaded_index_gives_the_same_results_as_the_old_search() {
+    same_results(true);
+}
+
+fn same_results(bulk: bool) {
     let mut rng = Rng(7);
-    let dir = std::env::temp_dir().join(format!("tg-same-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tg-same-{}-{bulk}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::open(&dir.join("mail.db"), &key_from_passphrase("test").unwrap()).unwrap();
@@ -177,6 +203,10 @@ fn new_search_gives_the_same_results_as_the_old_search() {
     store.save_batch(account, &batch).unwrap();
     for t in 1..=threads {
         pair.date(t, BASE + 1000 * (1 + (t % 12) as i64));
+    }
+
+    if bulk {
+        pair.new = bulk_loaded(&pair.new);
     }
 
     let check = |pair: &Pair, rng: &mut Rng, round: &str| {

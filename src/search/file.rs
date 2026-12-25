@@ -326,10 +326,19 @@ pub fn load(path: &Path, key: &SearchKey, account_id: i64) -> Option<Built> {
         .key_for(&salt)
         .open_in_place(nonce, Aad::from(&*header), sealed)
         .ok()?;
-    decode(plain, account_id)
+    let (mut built, mails) = decode(plain, account_id)?;
+    // The decrypted file is not needed while the word lists are made.
+    drop(bytes);
+    built.index.add_mails_numbers(mails);
+    Some(built)
 }
 
-fn decode(plain: &[u8], account_id: i64) -> Option<Built> {
+/// Mails to add to an index: ID, conversation, word numbers.
+type Mails = Vec<(u64, u64, Vec<u32>)>;
+
+/// The file's contents: an index that has the dates and words, and the mails
+/// still to be added to it.
+fn decode(plain: &[u8], account_id: i64) -> Option<(Built, Mails)> {
     let mut r = Reader(plain);
     if r.u64()? != account_id as u64 {
         return None;
@@ -417,8 +426,7 @@ fn decode(plain: &[u8], account_id: i64) -> Option<Built> {
         built.marks.insert(row.id, row.mark);
         batch.push((row.id, row.mark.thrid, row.words));
     }
-    built.index.add_mails_numbers(batch);
-    Some(built)
+    Some((built, batch))
 }
 
 #[cfg(test)]
