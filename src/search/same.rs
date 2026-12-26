@@ -129,7 +129,7 @@ fn bulk_loaded(index: &Index) -> Index {
     let mails = index
         .mails()
         .map(|(id, thrid, ws)| {
-            let ws = ws.iter().map(|w| out.word_number(index.word_text(*w)));
+            let ws = ws.map(|w| out.word_number(index.word_text(w)));
             (id, thrid, ws.collect())
         })
         .collect();

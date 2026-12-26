@@ -23,6 +23,8 @@ getrandom = "0.4.4"
 keyring = "4.2.0"
 log = { version = "0.4", features = ["std"] }
 mail-parser = { version = "0.11.9", default-features = false }
+# Byte search for phrases (already in the tree).
+memchr = "2"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 ring = "0.17"
 rusqlite = { version = "0.40.2", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }

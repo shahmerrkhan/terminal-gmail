@@ -6,6 +6,7 @@
 pub mod build;
 pub mod file;
 pub mod index;
+mod pack;
 pub mod query;
 pub mod run;
 pub mod words;

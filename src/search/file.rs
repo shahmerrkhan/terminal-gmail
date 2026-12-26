@@ -16,6 +16,7 @@ use ring::aead::{self, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::{hkdf, pbkdf2};
 
 use super::build::{Built, Mark};
+use super::pack;
 use crate::secrets::DbKey;
 
 const MAGIC: &[u8; 8] = b"TGMSIDX\0";
@@ -146,7 +147,7 @@ fn encode(account_id: i64, built: &Built) -> Option<Vec<u8>> {
     let mut uses: Vec<u32> = vec![0; built.index.word_number_bound()];
     for (_, _, words) in built.index.mails() {
         for w in words {
-            uses[*w as usize] += 1;
+            uses[w as usize] += 1;
         }
     }
     let mut list: Vec<(u32, &str)> = built.index.dictionary().collect();
@@ -178,9 +179,9 @@ fn encode(account_id: i64, built: &Built) -> Option<Vec<u8>> {
         put_u64(&mut out, thrid);
         out.push(mark.body_state);
         out.push(u8::from(mark.has_body));
-        put_var(&mut out, u32::try_from(words.len()).ok()?);
+        put_var(&mut out, u32::try_from(words.clone().count()).ok()?);
         for w in words {
-            put_var(&mut out, rank[*w as usize]);
+            put_var(&mut out, rank[w as usize]);
         }
     }
     let dates: Vec<(u64, i64)> = built.index.dates().collect();
@@ -329,12 +330,38 @@ pub fn load(path: &Path, key: &SearchKey, account_id: i64) -> Option<Built> {
     let (mut built, mails) = decode(plain, account_id)?;
     // The decrypted file is not needed while the word lists are made.
     drop(bytes);
-    built.index.add_mails_numbers(mails);
+    built.index.add_mails_packed(mails);
     Some(built)
 }
 
-/// Mails to add to an index: ID, conversation, word numbers.
-type Mails = Vec<(u64, u64, Vec<u32>)>;
+/// Number the words of a freshly built index again, most used first, as a
+/// loaded file has them, so the common ones take the fewest bytes. It goes
+/// through the file's own encoding, in memory. False means the index could
+/// not be read back and `built` is now empty: build it again.
+#[must_use]
+pub(crate) fn repack(account_id: i64, built: &mut Built) -> bool {
+    match encode(account_id, built) {
+        Some(plain) => reload(plain, account_id, built),
+        // Not encoded: the index stays as it was.
+        None => true,
+    }
+}
+
+/// Replace `built` with what `plain` holds. The old index is dropped first, so
+/// there are never two of them in memory. False leaves `built` empty.
+fn reload(plain: Vec<u8>, account_id: i64, built: &mut Built) -> bool {
+    *built = Built::default();
+    let Some((mut fresh, mails)) = decode(&plain, account_id) else {
+        return false;
+    };
+    drop(plain);
+    fresh.index.add_mails_packed(mails);
+    *built = fresh;
+    true
+}
+
+/// Mails to add to an index: ID, conversation, packed word numbers.
+type Mails = Vec<(u64, u64, Box<[u8]>)>;
 
 /// The file's contents: an index that has the dates and words, and the mails
 /// still to be added to it.
@@ -352,16 +379,18 @@ fn decode(plain: &[u8], account_id: i64) -> Option<(Built, Mails)> {
         let len = usize::try_from(r.u32()?).ok()?;
         dict.push(String::from_utf8(r.take(len)?.to_vec()).ok()?);
     }
+    // The index's own number for each word of the file. Given in dictionary
+    // order, which is most used first.
+    let mut built = Built::default();
+    let own: Vec<u32> = dict.iter().map(|w| built.index.word_number(w)).collect();
+    drop(dict);
+    let mut used = vec![false; built.index.word_number_bound()];
     // Mails come before dates in the file; hold them until the dates are set
     // so each lands in its place at once.
-    struct Row {
-        id: u64,
-        mark: Mark,
-        /// Numbers in the file's dictionary, until the index gives its own.
-        words: Vec<u32>,
-    }
     let nmails = r.count(8 + 8 + 1 + 1 + 1)?;
-    let mut rows = Vec::with_capacity(nmails);
+    let mut batch = Vec::with_capacity(nmails);
+    let mut ids = std::collections::HashSet::with_capacity(nmails);
+    let mut record = Vec::new();
     for _ in 0..nmails {
         let id = r.u64()?;
         let thrid = r.u64()?;
@@ -375,26 +404,30 @@ fn decode(plain: &[u8], account_id: i64) -> Option<(Built, Mails)> {
         if n > r.0.len() {
             return None;
         }
-        let mut words = Vec::with_capacity(n);
+        record.clear();
         for _ in 0..n {
-            let number = r.var()?;
-            if usize::try_from(number).ok()? >= dict.len() {
-                return None;
-            }
-            words.push(number);
+            let rank = usize::try_from(r.var()?).ok()?;
+            let number = *own.get(rank)?;
+            used[number as usize] = true;
+            // Written afresh, never copied: a number stored longer than it
+            // needs to be would break phrase matching.
+            pack::push(&mut record, number);
         }
-        rows.push(Row {
+        if !ids.insert(id) {
+            // A mail twice in one file: damaged.
+            return None;
+        }
+        built.marks.insert(
             id,
-            mark: Mark {
+            Mark {
                 thrid,
                 body_state,
                 has_body,
             },
-            words,
-        });
+        );
+        batch.push((id, thrid, Box::from(record.as_slice())));
     }
     let ndates = r.count(16)?;
-    let mut built = Built::default();
     for _ in 0..ndates {
         let thrid = r.u64()?;
         let date = r.u64()? as i64;
@@ -403,29 +436,8 @@ fn decode(plain: &[u8], account_id: i64) -> Option<(Built, Mails)> {
     if !r.0.is_empty() {
         return None;
     }
-    // The index's own number for each word of the file, given on first use.
-    let mut own: Vec<Option<u32>> = vec![None; dict.len()];
-    let mut batch = Vec::with_capacity(rows.len());
-    let mut ids = std::collections::HashSet::with_capacity(rows.len());
-    for mut row in rows {
-        if !ids.insert(row.id) {
-            // A mail twice in one file: damaged.
-            return None;
-        }
-        for number in &mut row.words {
-            let slot = &mut own[*number as usize];
-            *number = match *slot {
-                Some(id) => id,
-                None => {
-                    let id = built.index.word_number(&dict[*number as usize]);
-                    *slot = Some(id);
-                    id
-                }
-            };
-        }
-        built.marks.insert(row.id, row.mark);
-        batch.push((row.id, row.mark.thrid, row.words));
-    }
+    // Only a damaged file has a word no mail holds.
+    built.index.release_unused(&used);
     Some((built, batch))
 }
 
@@ -664,6 +676,322 @@ mod tests {
         // The key does not depend on the round count.
         let other = SearchKey::derive(&raw, 5);
         assert!(load(&path, &other, 1).is_some());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The decrypted body of a saved file.
+    fn plain_of(path: &Path, key: &SearchKey) -> Vec<u8> {
+        let mut bytes = fs::read(path).unwrap();
+        let (header, sealed) = bytes.split_at_mut(HEADER_LEN);
+        let nonce = Nonce::try_assume_unique_for_key(&header[12..12 + NONCE_LEN]).unwrap();
+        let salt: [u8; SALT_LEN] = header[12 + NONCE_LEN..].try_into().unwrap();
+        key.key_for(&salt)
+            .open_in_place(nonce, Aad::from(&*header), sealed)
+            .unwrap()
+            .to_vec()
+    }
+
+    /// The same body with mails and dates in ID order (they are written in
+    /// hash-map order).
+    fn in_id_order(plain: &[u8]) -> Vec<u8> {
+        let mut r = Reader(plain);
+        let mut out = r.take(8).unwrap().to_vec();
+        let nwords = r.u32().unwrap();
+        put_u32(&mut out, nwords);
+        for _ in 0..nwords {
+            let len = r.u32().unwrap();
+            put_u32(&mut out, len);
+            out.extend_from_slice(r.take(len as usize).unwrap());
+        }
+        let nmails = r.u64().unwrap();
+        put_u64(&mut out, nmails);
+        let mut mails = Vec::new();
+        for _ in 0..nmails {
+            let start = r.0;
+            let id = r.u64().unwrap();
+            r.take(10).unwrap();
+            for _ in 0..r.var().unwrap() {
+                r.var().unwrap();
+            }
+            mails.push((id, &start[..start.len() - r.0.len()]));
+        }
+        mails.sort_unstable();
+        for (_, mail) in mails {
+            out.extend_from_slice(mail);
+        }
+        let ndates = r.u64().unwrap();
+        put_u64(&mut out, ndates);
+        let mut dates: Vec<(u64, u64)> = (0..ndates)
+            .map(|_| (r.u64().unwrap(), r.u64().unwrap()))
+            .collect();
+        assert!(r.0.is_empty());
+        dates.sort_unstable();
+        for (thrid, date) in dates {
+            put_u64(&mut out, thrid);
+            put_u64(&mut out, date);
+        }
+        out
+    }
+
+    /// Mails with more than 127 words, many of them used equally often.
+    fn many_words() -> Vec<(u64, u64, Vec<String>)> {
+        let w = |n: usize| format!("w{n:03}");
+        vec![
+            (1, 1, (0..200).map(w).collect()),
+            (2, 1, (150..200).rev().map(w).collect()),
+            (3, 2, [190, 3, 190, 3, 190, 199].map(w).to_vec()),
+            (4, 3, (100..140).chain(100..120).map(w).collect()),
+        ]
+    }
+
+    fn built_from(mails: &[(u64, u64, Vec<String>)]) -> Built {
+        let mut built = Built::default();
+        // Words that come and go leave free numbers behind.
+        built
+            .index
+            .add_mail(999, 9, vec!["gone".into(), "lost".into()]);
+        for (id, thrid, words) in mails {
+            built.index.add_mail(*id, *thrid, words.clone());
+            built.marks.insert(
+                *id,
+                Mark {
+                    thrid: *thrid,
+                    body_state: 2,
+                    has_body: true,
+                },
+            );
+        }
+        built.index.remove_mail(999);
+        for t in 1..=3 {
+            built.index.set_thread_date(t, 1_000 - t as i64);
+        }
+        built
+    }
+
+    /// What a save of `built_from(mails)` must hold, worked out from the text.
+    fn expected(mails: &[(u64, u64, Vec<String>)]) -> Vec<u8> {
+        let mut uses = std::collections::BTreeMap::<&str, usize>::new();
+        for word in mails.iter().flat_map(|m| &m.2) {
+            *uses.entry(word).or_default() += 1;
+        }
+        let mut list: Vec<(&str, usize)> = uses.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let mut out = Vec::new();
+        put_u64(&mut out, 7);
+        put_u32(&mut out, list.len() as u32);
+        for (word, _) in &list {
+            put_u32(&mut out, word.len() as u32);
+            out.extend_from_slice(word.as_bytes());
+        }
+        put_u64(&mut out, mails.len() as u64);
+        for (id, thrid, words) in mails {
+            put_u64(&mut out, *id);
+            put_u64(&mut out, *thrid);
+            out.extend_from_slice(&[2, 1]);
+            put_var(&mut out, words.len() as u32);
+            for word in words {
+                let rank = list.iter().position(|w| w.0 == word).unwrap();
+                put_var(&mut out, rank as u32);
+            }
+        }
+        put_u64(&mut out, 3);
+        for t in 1..=3u64 {
+            put_u64(&mut out, t);
+            put_u64(&mut out, 1_000 - t);
+        }
+        out
+    }
+
+    #[test]
+    fn a_save_holds_exactly_these_bytes() {
+        let d = dir("bytes");
+        let path = d.join("search.idx");
+        let key = pass("hunter two");
+        let mails = many_words();
+        save(&path, &key, 7, &built_from(&mails)).unwrap();
+        assert_eq!(in_id_order(&plain_of(&path, &key)), expected(&mails));
+        // And again from the loaded file.
+        let back = load(&path, &key, 7).unwrap();
+        save(&path, &key, 7, &back).unwrap();
+        assert_eq!(in_id_order(&plain_of(&path, &key)), expected(&mails));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn phrases_among_very_many_words_survive_a_save_and_load() {
+        let d = dir("manywords");
+        let path = d.join("search.idx");
+        let key = pass("hunter two");
+        let word = |n: usize| format!("v{n}");
+        let mut mails: Vec<Vec<usize>> = (0..100)
+            .map(|m| (m * 200..(m + 1) * 200).collect())
+            .collect();
+        // Mails that mix low and high numbers around the size edges.
+        let edges = [0, 1, 126, 127, 128, 129, 16_383, 16_384, 16_385, 19_999];
+        for m in 0..40 {
+            mails.push(
+                (0..30)
+                    .map(|i| edges[(i * 7 + m * (i + 3)) % edges.len()])
+                    .collect(),
+            );
+        }
+        let mut built = Built::default();
+        let mut old = crate::search::reference::index::Index::new();
+        for (i, mail) in mails.iter().enumerate() {
+            let text: Vec<String> = mail.iter().map(|n| word(*n)).collect();
+            let (id, thrid) = (i as u64 + 1, i as u64 % 50 + 1);
+            built.index.add_mail(id, thrid, text.clone());
+            old.add_mail(id, thrid, text);
+        }
+        for t in 1..=50 {
+            built.index.set_thread_date(t, (t % 7) as i64);
+            old.set_thread_date(t, (t % 7) as i64);
+        }
+        save(&path, &key, 1, &built).unwrap();
+        let back = load(&path, &key, 1).unwrap();
+        let mut queries: Vec<Vec<usize>> = Vec::new();
+        for a in edges {
+            for b in edges {
+                queries.push(vec![a, b]);
+            }
+        }
+        for mail in &mails {
+            queries.push(mail[..3].to_vec());
+            queries.push(mail[mail.len() - 3..].to_vec());
+        }
+        let mut found = 0;
+        for q in queries {
+            let text: Vec<String> = q.iter().map(|n| word(*n)).collect();
+            let text: Vec<&str> = text.iter().map(String::as_str).collect();
+            let want = old.phrase(&text);
+            found += usize::from(!want.is_empty());
+            assert_eq!(built.index.phrase(&text), want, "{q:?}");
+            assert_eq!(back.index.phrase(&text), want, "{q:?} after load");
+        }
+        assert!(found > 200);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A file body with these words and mails (ID, ranks), written by hand.
+    fn crafted(words: &[&str], mails: &[(u64, &[u32])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u64(&mut out, 1);
+        put_u32(&mut out, words.len() as u32);
+        for word in words {
+            put_u32(&mut out, word.len() as u32);
+            out.extend_from_slice(word.as_bytes());
+        }
+        put_u64(&mut out, mails.len() as u64);
+        for (id, ranks) in mails {
+            put_u64(&mut out, *id);
+            put_u64(&mut out, *id);
+            out.extend_from_slice(&[2, 1]);
+            put_var(&mut out, ranks.len() as u32);
+            for rank in *ranks {
+                put_var(&mut out, *rank);
+            }
+        }
+        put_u64(&mut out, 0);
+        out
+    }
+
+    fn opened(plain: &[u8]) -> Built {
+        let (mut built, mails) = decode(plain, 1).unwrap();
+        built.index.add_mails_packed(mails);
+        built
+    }
+
+    #[test]
+    fn a_loaded_index_numbers_words_in_dictionary_order() {
+        let built = opened(&crafted(&["cc", "aa", "bb"], &[(1, &[2, 0, 1])]));
+        for (number, word) in ["cc", "aa", "bb"].into_iter().enumerate() {
+            assert_eq!(built.index.word_text(number as u32), word);
+        }
+    }
+
+    #[test]
+    fn a_word_no_mail_uses_is_not_kept() {
+        let built = opened(&crafted(&["aa", "unused", "bb"], &[(1, &[0, 2])]));
+        assert_eq!(built.index.word_count(), 2);
+        assert!(built.index.prefix("u").is_empty());
+        assert_eq!(built.index.phrase(&["aa", "bb"]), vec![1]);
+    }
+
+    #[test]
+    fn a_word_twice_in_the_dictionary_is_merged() {
+        // The second "aa" shifts every later number.
+        let plain = crafted(&["aa", "aa", "bb", "cc"], &[(1, &[0, 2, 3]), (2, &[1, 3])]);
+        let built = opened(&plain);
+        assert_eq!(built.index.word_count(), 3);
+        assert_eq!(built.index.word("aa").len(), 2);
+        assert_eq!(built.index.phrase(&["bb", "cc"]), vec![1]);
+        assert_eq!(built.index.phrase(&["aa", "cc"]), vec![2]);
+    }
+
+    #[test]
+    fn a_number_stored_too_long_still_matches_phrases() {
+        let mut plain = crafted(&["aa", "bb"], &[(1, &[0, 1])]);
+        // Rewrite the two one-byte ranks, before the dates count, as longer ones.
+        let at = plain.len() - 8 - 2;
+        plain.splice(at..at + 2, [0x80, 0x00, 0x81, 0x00]);
+        let built = opened(&plain);
+        assert_eq!(built.index.phrase(&["aa", "bb"]), vec![1]);
+        assert_eq!(built.index.record_bytes(), 2);
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_read_back_leaves_an_empty_index() {
+        let mut built = sample();
+        assert!(!reload(vec![1, 2, 3], 1, &mut built));
+        assert_eq!(built.index.mail_count(), 0);
+        assert!(built.marks.is_empty());
+    }
+
+    #[test]
+    fn repacking_keeps_answers_marks_and_the_saved_bytes() {
+        let d = dir("repack");
+        let path = d.join("search.idx");
+        let key = pass("hunter two");
+        let mails = many_words();
+        let mut built = built_from(&mails);
+        let before = built.index.record_bytes();
+        let marks = built.marks.clone();
+        let mut old = crate::search::reference::index::Index::new();
+        for (id, thrid, words) in &mails {
+            old.add_mail(*id, *thrid, words.clone());
+        }
+        for t in 1..=3 {
+            old.set_thread_date(t, 1_000 - t as i64);
+        }
+        assert!(repack(7, &mut built));
+        assert!(built.index.record_bytes() <= before);
+        assert_eq!(built.marks, marks);
+        save(&path, &key, 7, &built).unwrap();
+        assert_eq!(in_id_order(&plain_of(&path, &key)), expected(&mails));
+        let check = |built: &Built, old: &crate::search::reference::index::Index| {
+            let words = ["w003", "w100", "w101", "w190", "w199", "new"];
+            assert_eq!(built.index.all_threads(), old.all_threads());
+            for a in words {
+                assert_eq!(built.index.word(a), old.word(a));
+                assert_eq!(built.index.prefix(&a[..2]), old.prefix(&a[..2]));
+                for b in words {
+                    assert_eq!(built.index.all_of(&[a, b]), old.all_of(&[a, b]));
+                    assert_eq!(built.index.any_of(&[a, b]), old.any_of(&[a, b]));
+                    assert_eq!(built.index.phrase(&[a, b]), old.phrase(&[a, b]));
+                }
+            }
+        };
+        check(&built, &old);
+        let text: Vec<String> = ["new", "w003", "w190"].map(str::to_string).to_vec();
+        built.index.add_mail(5, 2, text.clone());
+        old.add_mail(5, 2, text.clone());
+        built.index.update_mail(1, text.clone());
+        old.update_mail(1, text);
+        built.index.remove_mail(2);
+        old.remove_mail(2);
+        built.index.set_thread_date(2, 5_000);
+        old.set_thread_date(2, 5_000);
+        check(&built, &old);
         let _ = fs::remove_dir_all(&d);
     }
 }

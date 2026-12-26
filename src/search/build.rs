@@ -228,6 +228,16 @@ pub fn load_or_build(
     let fresh = loaded.is_none();
     let mut built = loaded.unwrap_or_default();
     let changed = reconcile(store, account_id, &mut built, progress)?;
+    if fresh && !file::repack(account_id, &mut built) {
+        reconcile(store, account_id, &mut built, progress)?;
+    }
+    // Counts only: no words, nothing from any mail.
+    log::info!(
+        "search index: mails {}, distinct words {}, word record bytes {}",
+        built.index.mail_count(),
+        built.index.word_count(),
+        built.index.record_bytes()
+    );
     if let Some((path, key)) = saved
         && (fresh || changed)
         && let Err(error) = file::save(path, key, account_id, &built)
@@ -420,6 +430,25 @@ mod tests {
         let mut built = Built::default();
         reconcile(&f.store, f.account, &mut built, &progress).unwrap();
         assert_eq!(progress.counts(), (5, 5));
+    }
+
+    #[test]
+    fn a_fresh_build_is_renumbered_and_still_up_to_date() {
+        let f = fixture("repack");
+        f.put(
+            1,
+            1,
+            "rare words",
+            "often often often",
+            body_state::COMPLETE,
+        );
+        f.put(2, 2, "other", &"often ".repeat(20), body_state::COMPLETE);
+        let mut built = f.run();
+        // The most used word has the first number.
+        assert_eq!(built.index.word_text(0), "often");
+        assert_eq!(built.index.phrase(&["rare", "words"]), vec![1]);
+        let again = reconcile(&f.store, f.account, &mut built, &Progress::default());
+        assert!(!again.unwrap());
     }
 
     #[test]
