@@ -230,6 +230,7 @@ mod screen {
     use terminal_gmail::store::threads::View;
     use terminal_gmail::ui::app::{App, Input, StoreSource};
     use terminal_gmail::ui::focus::Worker;
+    use terminal_gmail::ui::focus_rules::{FocusRules, Outcome};
     use terminal_gmail::ui::list::{Zone, render};
     use terminal_gmail::ui::trash::TrashSource;
 
@@ -469,6 +470,39 @@ mod screen {
         e.changed();
         assert_eq!(e.listed(), [5, 4, 1]);
         assert_eq!(e.app.selected(), 2, "still on the same conversation");
+    }
+
+    #[test]
+    fn focus_view_follows_the_rules_page() {
+        let mut e = env("page", &inbox());
+        e.char('f');
+        let mut page = FocusRules::open(&e.store, e.account).unwrap();
+        let mut press = |e: &mut Env, code| {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            if page.handle_key(key, &e.store, e.account) == Outcome::Changed {
+                e.changed();
+            }
+        };
+        press(&mut e, KeyCode::Char('s'));
+        for c in "run failed".chars() {
+            press(&mut e, KeyCode::Char(c));
+        }
+        press(&mut e, KeyCode::Enter);
+        assert_eq!(e.listed(), [4, 1]);
+        press(&mut e, KeyCode::Enter);
+        for c in ", docs".chars() {
+            press(&mut e, KeyCode::Char(c));
+        }
+        press(&mut e, KeyCode::Enter);
+        assert_eq!(e.listed(), [4]);
+        assert!(
+            e.status().contains("Set: run failed + docs"),
+            "{}",
+            e.status()
+        );
+        press(&mut e, KeyCode::Char('d'));
+        press(&mut e, KeyCode::Char('d'));
+        assert!(e.screen().contains("No focus rules yet."), "{}", e.screen());
     }
 
     #[test]

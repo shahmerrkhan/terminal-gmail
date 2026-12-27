@@ -12,6 +12,7 @@ pub mod compose;
 pub mod edit;
 pub mod filepick;
 pub mod focus;
+pub mod focus_rules;
 pub mod held_index;
 pub mod labels;
 pub mod list;
@@ -429,6 +430,7 @@ enum Front {
     Loading(loading::Loading),
     Welcome,
     Settings(Box<settings::Settings>),
+    FocusRules(focus_rules::FocusRules),
     Attention(attention::Kind),
 }
 
@@ -589,6 +591,7 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                     Front::Loading(page) => page.render(area, frame.buffer_mut()),
                     Front::Welcome => loading::render_welcome(area, frame.buffer_mut()),
                     Front::Settings(page) => page.render(area, frame.buffer_mut()),
+                    Front::FocusRules(page) => page.render(area, frame.buffer_mut()),
                     Front::Attention(kind) => {
                         attention::render_dialog(*kind, area, frame.buffer_mut());
                     }
@@ -725,6 +728,16 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                                 control.quit();
                                 return Ok(Exit::Background);
                             }
+                            settings::Effect::FocusRules => {
+                                match focus_rules::FocusRules::open(&reader, account_id) {
+                                    Ok(page) => front = Front::FocusRules(page),
+                                    Err(error) => {
+                                        log::error!("ui: could not read the rules: {error}");
+                                        app.hint = Some("Could not read the focus rules.".into());
+                                        front = Front::Inbox;
+                                    }
+                                }
+                            }
                             settings::Effect::StopBackground => {
                                 let line = crate::background::stop(
                                     &data_dir,
@@ -751,6 +764,23 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                                 )),
                             },
                         },
+                        Front::FocusRules(page) => {
+                            match page.handle_key(key, &reader, account_id) {
+                                focus_rules::Outcome::Nothing => {}
+                                // The focus list is worked out again.
+                                focus_rules::Outcome::Changed => app.refresh(&src),
+                                focus_rules::Outcome::Close => {
+                                    front = match extras.settings.clone() {
+                                        Some(facts) => {
+                                            let line = crate::background::status(&data_dir);
+                                            let page = settings::Settings::new(facts, line);
+                                            Front::Settings(Box::new(page))
+                                        }
+                                        None => Front::Inbox,
+                                    };
+                                }
+                            }
+                        }
                         Front::Attention(kind) => match code {
                             crossterm::event::KeyCode::Char('p') if kind.offers_new_password() => {
                                 if let Some(facts) = extras.settings.clone() {
