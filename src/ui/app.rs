@@ -8,6 +8,7 @@
 //! The selection is remembered by conversation, not by row number, so new
 //! mail arriving above does not move it.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -801,8 +802,24 @@ impl App {
         }
     }
 
+    /// Why the selected conversation is in the focus view, while its list is
+    /// what is on screen.
+    pub fn focus_reason(&self) -> Option<String> {
+        if self.view != View::Focus || !self.is_plain_list() {
+            return None;
+        }
+        self.focus.why(self.row(self.selected)?.gm_thrid)
+    }
+
     /// Message for an empty list, when it is.
-    pub fn empty_message(&self) -> Option<&'static str> {
+    pub fn empty_message(&self) -> Option<Cow<'static, str>> {
+        if self.total == 0 && self.view == View::Focus {
+            return Some(self.focus.empty_words().into());
+        }
+        self.empty_words().map(Cow::Borrowed)
+    }
+
+    fn empty_words(&self) -> Option<&'static str> {
         if self.total > 0 {
             return None;
         }
@@ -821,7 +838,7 @@ impl App {
                 View::Label(_) => "No conversations with this label.",
                 View::Trash => "Trash is empty.",
                 View::Search => "No matches",
-                View::Focus => "Nothing in your inbox matches your focus rules.",
+                View::Focus => "Nothing here.",
             }
         } else if matches!(self.status, SyncStatus::Offline { .. }) {
             "Offline. Nothing is saved yet."
@@ -1895,6 +1912,7 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.select(0),
             KeyCode::End | KeyCode::Char('G') => self.select(self.total.saturating_sub(1)),
             KeyCode::Enter => self.open_selected(src),
+            KeyCode::Char('f') if !ctrl => self.open_focus(src),
             _ => {}
         }
     }
@@ -2466,14 +2484,20 @@ pub(crate) mod tests {
         let mut empty = App::new("me@example.test", false);
         empty.refresh(&none);
         empty.resize(24, &none);
-        assert_eq!(empty.empty_message(), Some("Downloading your mail..."));
+        assert_eq!(
+            empty.empty_message().as_deref(),
+            Some("Downloading your mail...")
+        );
         empty.set_status(SyncStatus::Offline { retry_in: None });
         assert_eq!(
-            empty.empty_message(),
+            empty.empty_message().as_deref(),
             Some("Offline. Nothing is saved yet.")
         );
         empty.set_status(SyncStatus::UpToDate);
-        assert_eq!(empty.empty_message(), Some("Your inbox is empty."));
+        assert_eq!(
+            empty.empty_message().as_deref(),
+            Some("Your inbox is empty.")
+        );
     }
 
     #[test]

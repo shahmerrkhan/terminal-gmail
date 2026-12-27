@@ -212,3 +212,273 @@ fn focus_subject_words_count_only_when_the_sender_is_unclear() {
         hidden(Reason::SenderHabit)
     );
 }
+
+// ---- the view on screen ----------------------------------------------------
+
+mod screen {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use terminal_gmail::focus::rules::SetText;
+    use terminal_gmail::secrets::key_from_passphrase;
+    use terminal_gmail::store::Store;
+    use terminal_gmail::store::messages::{NewMessage, body_state};
+    use terminal_gmail::store::threads::View;
+    use terminal_gmail::ui::app::{App, Input, StoreSource};
+    use terminal_gmail::ui::focus::Worker;
+    use terminal_gmail::ui::list::{Zone, render};
+    use terminal_gmail::ui::trash::TrashSource;
+
+    const NOW: i64 = 1_800_000_000;
+    const SIZE: (u16, u16) = (100, 12);
+
+    struct Env {
+        app: App,
+        /// Writes, like the sync thread.
+        writer: Store,
+        /// The screen's own connection.
+        store: Store,
+        account: i64,
+        _worker: Worker,
+        dir: PathBuf,
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn mail(id: u64, from: &str, subject: &str) -> NewMessage {
+        NewMessage {
+            gm_msgid: id,
+            gm_thrid: id,
+            uid: Some(u32::try_from(id).unwrap()),
+            labels: "\\\\Inbox".into(),
+            internal_date: Some(NOW - 10_000 + i64::try_from(id).unwrap()),
+            subject: subject.into(),
+            from_addr: from.into(),
+            body_state: body_state::COMPLETE,
+            ..NewMessage::default()
+        }
+    }
+
+    fn env(name: &str, mails: &[NewMessage]) -> Env {
+        let dir =
+            std::env::temp_dir().join(format!("tg-focus-screen-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (path, key) = (dir.join("mail.db"), key_from_passphrase("k").unwrap());
+        let writer = Store::open(&path, &key).unwrap();
+        let account = writer.ensure_account("me@example.test").unwrap();
+        writer.save_batch(account, mails).unwrap();
+        let store = Store::open_screen(&path, &key).unwrap();
+        let mut app = App::new("me@example.test", true);
+        app.set_width(SIZE.0);
+        let worker = Worker::start(&app.focus(), account, move || {
+            Store::open_reader(&path, &key)
+        });
+        let mut e = Env {
+            app,
+            writer,
+            store,
+            account,
+            _worker: worker,
+            dir,
+        };
+        e.with(|app, src| {
+            app.refresh(src);
+            app.resize(SIZE.1, src);
+        });
+        e.settle();
+        e
+    }
+
+    impl Env {
+        fn with(&mut self, act: impl FnOnce(&mut App, &TrashSource<'_>)) {
+            let base = StoreSource {
+                store: &self.store,
+                account_id: self.account,
+            };
+            let src = TrashSource::new(&base, self.app.trash()).with_focus(self.app.focus());
+            act(&mut self.app, &src);
+        }
+
+        /// What the screen loop does until the focus thread rests.
+        fn settle(&mut self) {
+            let began = Instant::now();
+            while self.app.focus().is_busy() {
+                assert!(began.elapsed() < Duration::from_secs(60), "never finished");
+                std::thread::sleep(Duration::from_millis(2));
+                self.with(|app, src| app.tick_focus(src));
+            }
+            self.with(|app, src| app.tick_focus(src));
+        }
+
+        fn key(&mut self, code: KeyCode) {
+            let key = Input::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            self.with(|app, src| {
+                app.handle(key, Instant::now(), src);
+            });
+        }
+
+        fn char(&mut self, c: char) {
+            self.key(KeyCode::Char(c));
+        }
+
+        /// Something changed in the database.
+        fn changed(&mut self) {
+            self.with(|app, src| app.refresh(src));
+            self.settle();
+        }
+
+        fn add_set(&mut self, words: &[&str]) {
+            let set = SetText {
+                words: words.iter().map(ToString::to_string).collect(),
+                ..SetText::default()
+            };
+            self.store.focus_save_set(self.account, None, &set).unwrap();
+            self.changed();
+        }
+
+        fn listed(&self) -> Vec<u64> {
+            (0..self.app.total())
+                .map(|i| self.app.row(i).unwrap().gm_thrid)
+                .collect()
+        }
+
+        fn lines(&self) -> Vec<String> {
+            let area = Rect::new(0, 0, SIZE.0, SIZE.1);
+            let mut buf = Buffer::empty(area);
+            render(&self.app, area, &mut buf, NOW, Zone::Local);
+            (0..SIZE.1)
+                .map(|y| (0..SIZE.0).map(|x| buf[(x, y)].symbol()).collect())
+                .collect()
+        }
+
+        fn screen(&self) -> String {
+            self.lines().join("\n")
+        }
+
+        fn status(&self) -> String {
+            self.lines()[usize::from(SIZE.1) - 1].clone()
+        }
+    }
+
+    fn inbox() -> Vec<NewMessage> {
+        vec![
+            mail(1, "Bot <bot@example.test>", "Run failed: main"),
+            mail(2, "Shop <shop@example.test>", "Big sale"),
+            mail(3, "Sara <sara@example.test>", "Lunch"),
+            mail(4, "Bot <bot@example.test>", "Run failed: docs"),
+        ]
+    }
+
+    #[test]
+    fn focus_view_shows_what_matters_and_the_status_line_says_why() {
+        let mut e = env("why", &inbox());
+        e.store
+            .focus_add_address(e.account, "sara@example.test")
+            .unwrap();
+        e.add_set(&["run failed"]);
+        e.char('f');
+        assert_eq!(e.app.view(), &View::Focus);
+        assert_eq!(e.listed(), [4, 3, 1]);
+        assert!(!e.screen().contains("Big sale"), "{}", e.screen());
+        assert!(e.status().contains("Set: run failed"), "{}", e.status());
+        e.char('j');
+        assert!(
+            e.status().contains("You added this address"),
+            "{}",
+            e.status()
+        );
+        // The reader shows its own things, and Esc comes back here.
+        e.key(KeyCode::Enter);
+        assert!(e.app.reader().is_some());
+        assert!(!e.status().contains("You added"), "{}", e.status());
+        e.key(KeyCode::Esc);
+        assert_eq!(e.app.view(), &View::Focus);
+        e.key(KeyCode::Esc);
+        assert!(matches!(e.app.view(), View::Inbox(_)));
+        assert!(!e.status().contains("Set:"), "{}", e.status());
+    }
+
+    #[test]
+    fn focus_view_opens_from_the_sidebar_under_the_inbox() {
+        let mut e = env("side", &inbox());
+        e.add_set(&["sale"]);
+        assert_eq!(e.app.side_entries()[1].text, "Focus");
+        e.char('h');
+        e.char('j');
+        e.key(KeyCode::Enter);
+        assert_eq!(e.app.view(), &View::Focus);
+        assert_eq!(e.listed(), [2]);
+        // `f` typed in the search bar is a letter.
+        e.char('/');
+        e.char('f');
+        assert_eq!(e.app.search_bar().unwrap().text, "f");
+        e.key(KeyCode::Esc);
+        assert_eq!(e.app.view(), &View::Focus);
+        assert_eq!(e.listed(), [2]);
+    }
+
+    #[test]
+    fn focus_view_that_is_empty_says_what_to_do() {
+        let mut e = env("empty", &inbox());
+        e.char('f');
+        assert!(e.screen().contains("No focus rules yet."), "{}", e.screen());
+        e.add_set(&["nothing like this"]);
+        assert!(
+            e.screen().contains("Nothing in your inbox matches"),
+            "{}",
+            e.screen()
+        );
+    }
+
+    #[test]
+    fn focus_view_archived_mail_leaves_and_undo_brings_it_back() {
+        let mut e = env("archive", &inbox());
+        e.add_set(&["run failed"]);
+        e.char('f');
+        assert_eq!(e.listed(), [4, 1]);
+        e.char('e');
+        assert_eq!(e.listed(), [1], "at once");
+        e.settle();
+        assert_eq!(e.listed(), [1]);
+        e.char('z');
+        e.settle();
+        assert_eq!(e.listed(), [4, 1]);
+    }
+
+    #[test]
+    fn focus_view_keeps_the_place_when_new_mail_arrives() {
+        let mut e = env("arrive", &inbox());
+        e.add_set(&["run failed"]);
+        e.char('f');
+        e.char('j');
+        assert_eq!(e.app.selected(), 1);
+        let new = [
+            mail(5, "Bot <bot@example.test>", "Run failed: again"),
+            mail(6, "Shop <shop@example.test>", "Bigger sale"),
+        ];
+        e.writer.save_batch(e.account, &new).unwrap();
+        e.changed();
+        assert_eq!(e.listed(), [5, 4, 1]);
+        assert_eq!(e.app.selected(), 2, "still on the same conversation");
+    }
+
+    #[test]
+    fn focus_reason_with_odd_characters_stays_one_clean_line() {
+        let mut e = env("odd", &inbox());
+        e.add_set(&["run\u{1b}[31m failed\u{202e}"]);
+        e.add_set(&["\u{1b} sale \u{202e}"]);
+        e.char('f');
+        assert_eq!(e.listed(), [2]);
+        assert!(e.status().contains("Set:"), "{}", e.status());
+        assert!(!e.status().contains(['\u{1b}', '\u{202e}']));
+    }
+}

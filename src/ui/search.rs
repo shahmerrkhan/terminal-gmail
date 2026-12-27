@@ -372,14 +372,17 @@ mod tests {
         let find = |t: &str, s, l| world.find(t, s, l);
         let src = TrashSource::new(&world, app.trash()).with_search(app.results(), &find);
         press(&mut app, &src, key(KeyCode::Char('/')));
-        assert_ne!(app.empty_message(), Some("No matches"));
+        assert_ne!(app.empty_message().as_deref(), Some("No matches"));
         type_text(&mut app, &src, "none");
         assert_eq!(app.total(), 0);
-        assert_eq!(app.empty_message(), Some("No matches"));
+        assert_eq!(app.empty_message().as_deref(), Some("No matches"));
         // Not the same as a query that cannot be read.
         press(&mut app, &src, ctrl('u'));
         type_text(&mut app, &src, "bad");
-        assert_eq!(app.empty_message(), Some("Can't read that search."));
+        assert_eq!(
+            app.empty_message().as_deref(),
+            Some("Can't read that search.")
+        );
     }
 
     #[test]
