@@ -2,8 +2,10 @@
 //! it, newest first (the same order as the list: `ThreadRow::key()`). Per
 //! mail it keeps the word sequence, so phrases can be checked. Every different
 //! word has a number, and a mail's sequence is those numbers packed into
-//! bytes, one to five a word (see `pack`). Pure data in, IDs out: nothing here
-//! reads the store or logs, and no text is printed.
+//! bytes, one to five a word (see `pack`). A conversation with mail also has a
+//! short number: the word lists hold that, and its long ID and date are looked
+//! up in one table. Pure data in, IDs out: nothing here reads the store or
+//! logs, and no text is printed.
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque, vec_deque};
 use std::iter::Rev;
@@ -19,22 +21,36 @@ fn pos(thrid: u64, last_date: i64) -> Pos {
     (last_date, i64::try_from(thrid).unwrap_or(0), thrid)
 }
 
-/// One conversation in a word's list: 20 bytes, so the fields are read by
-/// value only.
+/// One conversation in a word's list: 8 bytes.
 #[derive(Clone, Copy)]
-#[repr(C, packed(4))]
 struct Entry {
-    /// The same date `dates` holds for the conversation (0 if none).
-    date: i64,
-    thrid: u64,
+    /// The conversation's number: its place in `slots`.
+    thread: u32,
     /// How many of its mails hold the word; never 0.
     count: u32,
 }
 
+/// What a thread number stands for.
+#[derive(Clone, Copy)]
+struct Slot {
+    thrid: u64,
+    /// The same date `dates` holds for the conversation (0 if none). The word
+    /// lists are sorted by it, so it changes only once they have been redone.
+    date: i64,
+}
+
 impl Entry {
-    fn pos(self) -> Pos {
-        pos(self.thrid, self.date)
+    #[inline(always)]
+    fn pos(self, slots: &[Slot]) -> Pos {
+        let s = slots[self.thread as usize];
+        pos(s.thrid, s.date)
     }
+}
+
+/// A conversation that holds mail.
+struct Thread {
+    number: u32,
+    mails: BTreeSet<u64>,
 }
 
 /// The conversations that hold one word, each once, sorted by `pos` (read
@@ -48,12 +64,12 @@ struct Posting {
 
 impl Posting {
     /// Where the conversation with this key is, or where it would go.
-    fn find(&self, key: Pos) -> Result<usize, usize> {
-        self.list.binary_search_by(|e| e.pos().cmp(&key))
+    fn find(&self, slots: &[Slot], key: Pos) -> Result<usize, usize> {
+        self.list.binary_search_by(|e| e.pos(slots).cmp(&key))
     }
 
-    fn holds(&self, key: Pos) -> bool {
-        self.find(key).is_ok()
+    fn holds(&self, slots: &[Slot], key: Pos) -> bool {
+        self.find(slots, key).is_ok()
     }
 
     /// Insert, growing a full list by about an eighth instead of doubling.
@@ -75,31 +91,32 @@ impl Posting {
     }
 
     /// The conversation moved from `old` to `date`. It is taken out before
-    /// it goes back in, so this never needs more room.
+    /// it goes back in, so this never needs more room. `slots` still holds
+    /// the old date; the caller writes the new one afterwards.
     #[inline(always)]
-    fn move_to(&mut self, old: Pos, date: i64) {
-        let Ok(at) = self.find(old) else {
+    fn move_to(&mut self, slots: &[Slot], old: Pos, date: i64) {
+        let Ok(at) = self.find(slots, old) else {
             return;
         };
         let new = pos(old.2, date);
-        let after_left = at == 0 || self.list[at - 1].pos() < new;
-        let before_right = self.list.get(at + 1).is_none_or(|e| new < e.pos());
-        if after_left && before_right {
-            self.list[at].date = date;
-        } else if let Some(mut entry) = self.list.remove(at) {
-            entry.date = date;
-            let to = self.find(new).unwrap_or_else(|to| to);
+        let after_left = at == 0 || self.list[at - 1].pos(slots) < new;
+        let before_right = self.list.get(at + 1).is_none_or(|e| new < e.pos(slots));
+        if !(after_left && before_right)
+            && let Some(entry) = self.list.remove(at)
+        {
+            let to = self.find(slots, new).unwrap_or_else(|to| to);
             self.list.insert(to, entry);
         }
     }
 
     /// Several conversations changed date at once. Their entries are taken
     /// out, sorted by where they go now and merged back in, so the others
-    /// move once, not once per change. The length does not change.
-    fn move_many(&mut self, old: &[Pos], date_of: impl Fn(u64) -> i64) {
+    /// move once, not once per change. The length does not change. `slots`
+    /// still holds the old dates, as for `move_to`.
+    fn move_many(&mut self, slots: &[Slot], old: &[Pos], date_of: impl Fn(u64) -> i64) {
         let mut at: Vec<(usize, u64)> = old
             .iter()
-            .filter_map(|key| Some((self.find(*key).ok()?, key.2)))
+            .filter_map(|key| Some((self.find(slots, *key).ok()?, key.2)))
             .collect();
         if at.is_empty() {
             return;
@@ -111,9 +128,7 @@ impl Posting {
         let mut moved = Vec::with_capacity(at.len());
         let mut end = at[0].0;
         for (n, &(from, thrid)) in at.iter().enumerate() {
-            let mut entry = list[from];
-            entry.date = date_of(thrid);
-            moved.push(entry);
+            moved.push((pos(thrid, date_of(thrid)), list[from]));
             let next = at.get(n + 1).map_or(list.len(), |a| a.0);
             list.copy_within(from + 1..next, end);
             end += next - from - 1;
@@ -121,11 +136,11 @@ impl Posting {
 
         // Merge from the back: everything above where an entry goes shifts
         // up past the entries still to be placed.
-        moved.sort_unstable_by_key(|e| e.pos());
-        for (n, entry) in moved.iter().enumerate().rev() {
-            let to = list[..end].partition_point(|e| e.pos() < entry.pos());
+        moved.sort_unstable_by_key(|m| m.0);
+        for (n, &(key, entry)) in moved.iter().enumerate().rev() {
+            let to = list[..end].partition_point(|e| e.pos(slots) < key);
             list.copy_within(to..end, to + n + 1);
-            list[to + n] = *entry;
+            list[to + n] = entry;
             end = to;
         }
     }
@@ -152,8 +167,12 @@ pub struct Index {
     /// Numbers no word uses now.
     free: Vec<u32>,
     mails: HashMap<u64, Mail>,
-    /// Conversation -> its mails.
-    threads: HashMap<u64, BTreeSet<u64>>,
+    /// Conversation with mail -> its number and mails.
+    threads: HashMap<u64, Thread>,
+    /// Thread number -> long ID and date.
+    slots: Vec<Slot>,
+    /// Thread numbers no conversation uses now.
+    free_slots: Vec<u32>,
     /// Conversation -> newest date; absent means 0.
     dates: HashMap<u64, i64>,
     /// Every conversation that holds a mail, in list order (read from the
@@ -191,6 +210,33 @@ impl Index {
     /// Number of different words held.
     pub fn word_count(&self) -> usize {
         self.lookup.len()
+    }
+
+    /// The thread number of a conversation, given one (with no mail yet) if
+    /// it has none.
+    fn number_thread(&mut self, thrid: u64, date: i64) -> u32 {
+        if let Some(t) = self.threads.get(&thrid) {
+            return t.number;
+        }
+        let slot = Slot { thrid, date };
+        let number = match self.free_slots.pop() {
+            Some(n) => {
+                self.slots[n as usize] = slot;
+                n
+            }
+            None => {
+                self.slots.push(slot);
+                u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
+            }
+        };
+        self.threads.insert(
+            thrid,
+            Thread {
+                number,
+                mails: BTreeSet::new(),
+            },
+        );
+        number
     }
 
     /// Bytes all the mails' word records take.
@@ -277,25 +323,20 @@ impl Index {
             self.names.len(),
             pack::numbers(&words),
         );
+        let thread = self.number_thread(thrid, date);
         for id in found {
             let posting = &mut self.postings[id as usize];
-            match posting.find(key) {
+            match posting.find(&self.slots, key) {
                 Ok(at) => posting.list[at].count += 1,
-                Err(at) => posting.insert(
-                    at,
-                    Entry {
-                        date,
-                        thrid,
-                        count: 1,
-                    },
-                ),
+                Err(at) => posting.insert(at, Entry { thread, count: 1 }),
             }
         }
-        let set = self.threads.entry(thrid).or_default();
-        if set.is_empty() {
-            self.all.insert(pos(thrid, date));
+        if let Some(t) = self.threads.get_mut(&thrid) {
+            if t.mails.is_empty() {
+                self.all.insert(pos(thrid, date));
+            }
+            t.mails.insert(msgid);
         }
-        set.insert(msgid);
         self.mails.insert(msgid, Mail { thrid, words });
     }
 
@@ -320,7 +361,15 @@ impl Index {
             return;
         }
         for (msgid, thrid, words) in mails {
-            self.threads.entry(thrid).or_default().insert(msgid);
+            let new = || Thread {
+                number: 0,
+                mails: BTreeSet::new(),
+            };
+            self.threads
+                .entry(thrid)
+                .or_insert_with(new)
+                .mails
+                .insert(msgid);
             self.mails.insert(msgid, Mail { thrid, words });
         }
         let mut all: Vec<Pos> = self
@@ -330,13 +379,24 @@ impl Index {
             .collect();
         all.sort_unstable();
 
+        // Number the conversations afresh, oldest first, so neighbours in a
+        // list are neighbours in the table. No list holds a number yet.
+        self.slots = Vec::with_capacity(all.len() + all.len() / 8 + 4);
+        self.free_slots.clear();
+        for &(date, _, thrid) in &all {
+            if let Some(t) = self.threads.get_mut(&thrid) {
+                t.number = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+                self.slots.push(Slot { thrid, date });
+            }
+        }
+
         // How long each word's list will be, so each is made once, with a
         // little room for new mail. `last` marks the conversation (or below,
         // the mail) a word was last counted for.
         let mut lengths = vec![0usize; self.names.len()];
         let mut last = vec![0usize; self.names.len()];
         for (n, key) in all.iter().enumerate() {
-            for mail in self.threads[&key.2].iter().map(|id| &self.mails[id]) {
+            for mail in self.threads[&key.2].mails.iter().map(|id| &self.mails[id]) {
                 for word in pack::numbers(&mail.words).map(|w| w as usize) {
                     if last[word] != n + 1 {
                         last[word] = n + 1;
@@ -354,8 +414,9 @@ impl Index {
         // Oldest conversation first, so every entry goes on the end.
         last.fill(0);
         let mut n = 0;
-        for &(date, _, thrid) in &all {
-            for mail in self.threads[&thrid].iter().map(|id| &self.mails[id]) {
+        for &(_, _, thrid) in &all {
+            let thread = self.threads[&thrid].number;
+            for mail in self.threads[&thrid].mails.iter().map(|id| &self.mails[id]) {
                 n += 1;
                 for word in pack::numbers(&mail.words).map(|w| w as usize) {
                     if last[word] == n {
@@ -364,12 +425,8 @@ impl Index {
                     last[word] = n;
                     let list = &mut self.postings[word].list;
                     match list.back_mut() {
-                        Some(entry) if { entry.thrid } == thrid => entry.count += 1,
-                        _ => list.push_back(Entry {
-                            date,
-                            thrid,
-                            count: 1,
-                        }),
+                        Some(entry) if entry.thread == thread => entry.count += 1,
+                        _ => list.push_back(Entry { thread, count: 1 }),
                     }
                 }
             }
@@ -393,7 +450,7 @@ impl Index {
         );
         for id in found {
             let posting = &mut self.postings[id as usize];
-            if let Ok(at) = posting.find(key) {
+            if let Ok(at) = posting.find(&self.slots, key) {
                 posting.list[at].count -= 1;
                 if posting.list[at].count == 0 {
                     posting.remove(at);
@@ -403,9 +460,11 @@ impl Index {
                 self.release(id);
             }
         }
-        if let Some(set) = self.threads.get_mut(&thrid) {
-            set.remove(&msgid);
-            if set.is_empty() {
+        if let Some(t) = self.threads.get_mut(&thrid) {
+            t.mails.remove(&msgid);
+            if t.mails.is_empty() {
+                let number = t.number;
+                self.free_slots.push(number);
                 self.threads.remove(&thrid);
                 self.all.remove(&pos(thrid, date));
             }
@@ -432,8 +491,9 @@ impl Index {
         self.all.remove(&pos(thrid, old));
         self.all.insert(pos(thrid, last_date));
         for id in self.thread_words(thrid) {
-            self.postings[id as usize].move_to(pos(thrid, old), last_date);
+            self.postings[id as usize].move_to(&self.slots, pos(thrid, old), last_date);
         }
+        self.write_slot(thrid, last_date);
     }
 
     /// Many dates changed at once (catching up): the same index as calling
@@ -451,6 +511,7 @@ impl Index {
         }
         // Word -> the keys of its entries that have to move.
         let mut words: HashMap<u32, Vec<Pos>> = HashMap::new();
+        let mut changed = Vec::new();
         for (thrid, was) in old {
             let date = self.date(thrid);
             if was == date || !self.threads.contains_key(&thrid) {
@@ -458,6 +519,7 @@ impl Index {
             }
             self.all.remove(&pos(thrid, was));
             self.all.insert(pos(thrid, date));
+            changed.push((thrid, date));
             for id in self.thread_words(thrid) {
                 words.entry(id).or_default().push(pos(thrid, was));
             }
@@ -467,9 +529,18 @@ impl Index {
         for (id, keys) in words {
             let posting = &mut self.postings[id as usize];
             match keys.as_slice() {
-                [one] => posting.move_to(*one, date_of(one.2)),
-                many => posting.move_many(many, date_of),
+                [one] => posting.move_to(&self.slots, *one, date_of(one.2)),
+                many => posting.move_many(&self.slots, many, date_of),
             }
+        }
+        for (thrid, date) in changed {
+            self.write_slot(thrid, date);
+        }
+    }
+
+    fn write_slot(&mut self, thrid: u64, date: i64) {
+        if let Some(t) = self.threads.get(&thrid) {
+            self.slots[t.number as usize].date = date;
         }
     }
 
@@ -488,7 +559,7 @@ impl Index {
             .threads
             .get(&thrid)
             .into_iter()
-            .flatten()
+            .flat_map(|t| &t.mails)
             .filter_map(|msgid| mails.get(msgid))
             .flat_map(|mail| pack::numbers(&mail.words));
         distinct(&mut self.seen, &mut self.round, self.names.len(), words)
@@ -608,6 +679,7 @@ impl Index {
     fn has_run(&self, thrid: u64, phrase: &pack::Phrase) -> bool {
         self.threads.get(&thrid).is_some_and(|mails| {
             mails
+                .mails
                 .iter()
                 .filter_map(|id| self.mails.get(id))
                 .any(|m| phrase.is_in(&m.words))
@@ -663,10 +735,11 @@ impl<'a> Hits<'a> {
         let key = pos(thrid, self.index.date(thrid));
         match &self.kind {
             Kind::Nothing => false,
-            Kind::Any(l) => l.iter().any(|p| p.holds(key)),
-            Kind::All(l) => l.iter().all(|p| p.holds(key)),
+            Kind::Any(l) => l.iter().any(|p| p.holds(&self.index.slots, key)),
+            Kind::All(l) => l.iter().all(|p| p.holds(&self.index.slots, key)),
             Kind::Phrase(l, phrase) => {
-                l.iter().all(|p| p.holds(key)) && self.index.has_run(thrid, phrase)
+                l.iter().all(|p| p.holds(&self.index.slots, key))
+                    && self.index.has_run(thrid, phrase)
             }
         }
     }
@@ -677,8 +750,13 @@ impl<'a> Hits<'a> {
             Kind::Nothing => Box::new(std::iter::empty()),
             Kind::Any(l) => match l.as_slice() {
                 [] => Box::new(std::iter::empty()),
-                [one] => Box::new(one.list.iter().rev().map(|e| e.thrid)),
-                many => Box::new(Union::new(many)),
+                [one] => Box::new(
+                    one.list
+                        .iter()
+                        .rev()
+                        .map(|e| self.index.slots[e.thread as usize].thrid),
+                ),
+                many => Box::new(Union::new(&self.index.slots, many)),
             },
             Kind::All(l) | Kind::Phrase(l, _) => {
                 let Some(&rarest) = l.iter().min_by_key(|p| p.list.len()) else {
@@ -689,10 +767,11 @@ impl<'a> Hits<'a> {
                     .iter()
                     .rev()
                     .filter(move |e| {
-                        let key = e.pos();
-                        l.iter().all(|p| std::ptr::eq(*p, rarest) || p.holds(key))
+                        let key = e.pos(&self.index.slots);
+                        l.iter()
+                            .all(|p| std::ptr::eq(*p, rarest) || p.holds(&self.index.slots, key))
                     })
-                    .map(|e| e.thrid);
+                    .map(|e| self.index.slots[e.thread as usize].thrid);
                 match &self.kind {
                     Kind::Phrase(_, phrase) => {
                         Box::new(all.filter(move |t| self.index.has_run(*t, phrase)))
@@ -706,21 +785,23 @@ impl<'a> Hits<'a> {
 
 /// Several postings read together, newest first, each conversation once.
 struct Union<'a> {
+    slots: &'a [Slot],
     walks: Vec<Walk<'a>>,
     heap: BinaryHeap<(Pos, usize)>,
     last: Option<Pos>,
 }
 
 impl<'a> Union<'a> {
-    fn new(postings: &[&'a Posting]) -> Self {
+    fn new(slots: &'a [Slot], postings: &[&'a Posting]) -> Self {
         let mut walks: Vec<Walk<'a>> = postings.iter().map(|p| p.list.iter().rev()).collect();
         let mut heap = BinaryHeap::with_capacity(walks.len());
         for (i, walk) in walks.iter_mut().enumerate() {
             if let Some(e) = walk.next() {
-                heap.push((e.pos(), i));
+                heap.push((e.pos(slots), i));
             }
         }
         Self {
+            slots,
             walks,
             heap,
             last: None,
@@ -734,7 +815,7 @@ impl Iterator for Union<'_> {
     fn next(&mut self) -> Option<u64> {
         while let Some((key, i)) = self.heap.pop() {
             if let Some(next) = self.walks[i].next() {
-                self.heap.push((next.pos(), i));
+                self.heap.push((next.pos(self.slots), i));
             }
             if self.last != Some(key) {
                 self.last = Some(key);
@@ -960,22 +1041,32 @@ mod tests {
     /// Every list holds exactly the conversations its mails say, in order,
     /// with the right date and count, and not much spare room.
     fn check_lists(ix: &Index) {
-        assert_eq!(std::mem::size_of::<Entry>(), 20);
+        assert_eq!(std::mem::size_of::<Entry>(), 8);
         let mut want: HashMap<(u32, u64), u32> = HashMap::new();
         for (_, thrid, words) in ix.mails() {
             for word in words.collect::<BTreeSet<u32>>() {
                 *want.entry((word, thrid)).or_default() += 1;
             }
         }
+        // Every number is either one conversation's or free.
+        assert_eq!(ix.slots.len(), ix.threads.len() + ix.free_slots.len());
+        let mut numbers: BTreeSet<u32> = ix.free_slots.iter().copied().collect();
+        assert_eq!(numbers.len(), ix.free_slots.len(), "freed twice");
+        for (thrid, t) in &ix.threads {
+            assert!(numbers.insert(t.number), "number used twice");
+            let slot = ix.slots[t.number as usize];
+            assert_eq!((slot.thrid, slot.date), (*thrid, ix.date(*thrid)));
+        }
         let mut got = HashMap::new();
         for (word, posting) in ix.postings.iter().enumerate() {
             let len = posting.list.len();
             assert!(posting.list.capacity() <= len + len / 4 + 8, "spare room");
-            let keys: Vec<Pos> = posting.list.iter().map(|e| e.pos()).collect();
+            let keys: Vec<Pos> = posting.list.iter().map(|e| e.pos(&ix.slots)).collect();
             assert!(keys.windows(2).all(|w| w[0] < w[1]), "order");
             for e in &posting.list {
-                let (date, thrid, count) = (e.date, e.thrid, e.count);
-                assert_eq!(date, ix.date(thrid));
+                assert!(!ix.free_slots.contains(&e.thread), "freed number held");
+                let thrid = ix.slots[e.thread as usize].thrid;
+                let count = e.count;
                 assert!(count > 0);
                 got.insert((word as u32, thrid), count);
             }
@@ -1066,7 +1157,13 @@ mod tests {
     }
 
     fn entries(ix: &Index) -> Vec<Vec<(i64, u64, u32)>> {
-        let list = |p: &Posting| p.list.iter().map(|e| (e.date, e.thrid, e.count)).collect();
+        let list = |p: &Posting| {
+            let one = |e: &Entry| {
+                let s = ix.slots[e.thread as usize];
+                (s.date, s.thrid, e.count)
+            };
+            p.list.iter().map(one).collect()
+        };
         ix.postings.iter().map(list).collect()
     }
 
@@ -1140,6 +1237,49 @@ mod tests {
             assert_eq!(ix.word("x"), want);
             check_lists(&ix);
         }
+    }
+
+    #[test]
+    fn a_deleted_conversation_leaves_nothing_for_the_next_one() {
+        let mut ix = Index::new();
+        ix.add_mail(1, 10, w("march invoice"));
+        ix.add_mail(2, 10, w("invoice again"));
+        ix.add_mail(3, 20, w("lunch plan"));
+        ix.set_thread_date(10, 100);
+        ix.set_thread_date(20, 50);
+        // One of two mails goes: the conversation stays.
+        ix.remove_mail(1);
+        assert_eq!(ix.word("invoice"), [10]);
+        ix.remove_mail(2);
+        ix.set_thread_date(10, 0);
+        ix.add_mail(4, 30, w("flight booking"));
+        ix.set_thread_date(30, 75);
+        assert!(ix.word("invoice").is_empty());
+        assert!(ix.word("march").is_empty());
+        assert_eq!(ix.word("flight"), [30]);
+        assert_eq!(ix.all_threads(), [30, 20]);
+        check_lists(&ix);
+    }
+
+    #[test]
+    fn a_bulk_add_into_an_emptied_index_keeps_conversations_apart() {
+        let mut ix = Index::new();
+        for t in 1..=4 {
+            ix.add_mail(t, t, w("old"));
+        }
+        for t in 1..=4 {
+            ix.remove_mail(t);
+        }
+        let apple = ix.word_number("apple");
+        let pear = ix.word_number("pear");
+        ix.add_mails_numbers(vec![(11, 101, vec![apple]), (12, 102, vec![pear])]);
+        for t in 103..=108 {
+            ix.add_mail(t, t, w("plum"));
+        }
+        assert_eq!(ix.word("apple"), [101]);
+        assert_eq!(ix.word("pear"), [102]);
+        assert_eq!(ix.word("plum"), [108, 107, 106, 105, 104, 103]);
+        check_lists(&ix);
     }
 
     #[test]
