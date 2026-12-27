@@ -254,3 +254,138 @@ Median in ms, from the same last-round logs. Cases in the first table are left o
 | subject: a common word cold | 0.25 | 0.39 |
 
 Worst single runs (`max`) are not listed. The query target (under 2 ms, p95) is still met by every search shape in these runs.
+
+## Search memory: before and after (2026-12-26)
+
+Three changes made the search index smaller. This section gives the memory for all three together, and what each one cost in speed. All mail here is synthetic (made up from a fixed seed), not real mail.
+
+In plain words: with 100,000 synthetic emails, the search index needs 112 MB once loaded, down from 447 MB. The most it needs while being built for the first time is 178 MB, down from 576 MB. The price is that some index updates, saving and a few searches got slower, and several of those checks missed our limits. They are listed below.
+
+### Where the data goes
+
+Mail goes into the encrypted database first. The search index is built from the database, never from Gmail directly, and only the open window holds it.
+
+```mermaid
+flowchart TD
+    gmail["Gmail"]
+    takeout["Google Takeout file"]
+
+    subgraph computer["Your computer"]
+        sync["Sync<br/>first download, then changes"]
+        import["Takeout import"]
+        db[("mail.db<br/>encrypted mail, plus your<br/>waiting changes and drafts")]
+        send["Senders<br/>changes and new mail"]
+        words["Split mail into words"]
+        index["Search index in memory"]
+        file[("search.idx<br/>encrypted saved index")]
+        query["Search<br/>newest matches first"]
+        screen["Screen"]
+    end
+
+    gmail -->|"IMAP, read only"| sync
+    gmail -->|"IMAP, IDs, labels and dates"| import
+    takeout -->|"mail text"| import
+    sync --> db
+    import --> db
+    db -->|"inbox and conversations"| screen
+    screen -->|"your changes and drafts"| db
+    db --> send
+    send -->|"IMAP and SMTP"| gmail
+
+    db -->|"new or changed mail"| words
+    words --> index
+    index -->|"saved after a build or on close"| file
+    file -->|"loaded at start"| index
+    screen -->|"what you type after /"| query
+    index -->|"matching conversations"| query
+    db -->|"labels, read, starred, dates"| query
+    query -->|"results"| screen
+```
+
+### What changed inside the index
+
+The index keeps two big things: for each word, a list of the conversations that hold it, and for each mail, a record of its words in order (needed for phrases).
+
+```mermaid
+flowchart LR
+    subgraph before["Before"]
+        direction TB
+        b1["Word list<br/>a hash map plus a sorted tree"]
+        b2["Mail record<br/>4 bytes for every word"]
+    end
+
+    subgraph after["Now"]
+        direction TB
+        a1["Word list<br/>one sorted queue, 8 bytes an entry:<br/>thread number and mail count"]
+        a2["Thread table<br/>number to Gmail thread ID and date,<br/>once per conversation"]
+        a3["Mail record<br/>1 to 5 bytes a word,<br/>common words get the short ones"]
+        a1 -->|"looks up"| a2
+    end
+
+    b1 -->|"1. merged lists<br/>3. short thread numbers"| a1
+    b2 -->|"2. packed records"| a3
+```
+
+1. **Merged word lists** (4dc3268). Each word had a hash map and a sorted tree holding the same conversations. Now it has one sorted queue, 20 bytes an entry.
+2. **Packed records** (a8bf60a). A word in a mail's record took 4 bytes. Now it takes 1 to 5, and the most used words get the shortest numbers. On the normal set all records together went from 151,772,716 to 53,329,358 bytes.
+3. **Short thread numbers** (7eac31f). A list entry held the long thread ID and the date. Now it holds a short number, and the ID and date are in one table, once per conversation instead of once per entry. An entry went from 20 to 8 bytes.
+
+The saved file's format did not change, so no rebuild is needed.
+
+### Memory
+
+Measured on 2026-12-26 with the same small program built against both versions: the commit just before the first change (d2182a1) and `main` with all three (6b45088). Both read identical copies of the same mailboxes. Release builds, same machine as above, 2 runs each. The runs agreed to within 1 MB; the higher one is shown. MB is 1,048,576 bytes.
+
+- **Normal set:** 100,000 synthetic emails, 14,692 different words.
+- **Heavy set:** 100,000 synthetic emails with many one-off words, such as order numbers would be: 2,229,052 different words. It shows how the saving shrinks when the words themselves take most of the room.
+
+| Memory | Normal, before | Normal, now | Heavy, before | Heavy, now |
+|---|---|---|---|---|
+| Peak during the first build and save | 576 MB | 178 MB (-69%) | 2,172 MB | 913 MB (-58%) |
+| Held after the first build | 511 MB | 112 MB (-78%) | 1,975 MB | 716 MB (-64%) |
+| Peak while loading the saved index | 502 MB | 114 MB (-77%) | 2,119 MB | 750 MB (-65%) |
+| Held after loading | 447 MB | 112 MB (-75%) | 1,906 MB | 716 MB (-62%) |
+
+This counts what the program asked for, not what the system shows for the process, which is somewhat higher (normal set after loading: 464 MB before, 123 MB now). About 97,000 of the 100,000 emails are in the index; the rest are marked removed. Real mail has not been measured.
+
+### What it cost in speed
+
+Each change was timed against the version just before it, old and new in turn, on the same machine. The three were **not** timed together from start to finish, so do not add the percentages up. Times also differ between days on this machine: compare only within a row.
+
+The limit was 10% slower for every check, on the median of the runs' p50 (packed records: 3 runs, short thread numbers: 5 runs, but 3 for the build). Search results were identical in every comparison.
+
+**Merged word lists.** Several checks were slower than the original, some by a lot. They are in "Date changes and memory (2026-12-25)" above.
+
+**Packed records** missed the limit in these checks:
+
+| Set | Check | Before | After | |
+|---|---|---|---|---|
+| normal | save the index | 560 ms | 687 ms | +23% |
+| normal | load, as read before the other checks | 0.772 s | 0.860 s | +11% |
+| normal | first add after load | 0.169 ms | 0.196 ms | +16% |
+| normal | remove a mail, newest conversation | 0.017 ms | 0.020 ms | +18% |
+| normal | remove a mail, oldest conversation | 0.009 ms | 0.011 ms | +22% |
+| normal | date: newest to oldest | 3.968 ms | 5.578 ms | +41% |
+| normal | date: oldest to newest, most words (allowed to miss) | 3.271 ms | 3.611 ms | +10.4% |
+| heavy | first build and save | 33.07 s | 36.97 s | +12% |
+| heavy | first add after load | 1.022 ms | 2.774 ms | +171% |
+| heavy | add a mail, new conversation | 0.049 ms | 0.055 ms | +12% |
+| heavy | add a mail, newest conversation | 0.049 ms | 0.054 ms | +10.2% |
+
+- Load was read three times per run on the normal set: +7%, +11% and +11%.
+- A 12-round rerun of some of these checks agreed on save (+18%), removing mail (+16% and +26%) and the heavy build (4 rounds, +11%). It did not repeat the normal set's "first add after load" miss (-1%). It also put adding a mail to a new conversation, normal set, at +11%.
+- Phrase search got faster: the three common-word phrases take 56 to 79% less time in the index.
+
+**Short thread numbers** missed the limit in these checks:
+
+| Set | Check | Before | After | |
+|---|---|---|---|---|
+| normal | remove a mail, oldest conversation | 0.011 ms | 0.014 ms | +27% |
+| normal | search: the most common word then a rare one, as a phrase | 0.017 ms | 0.021 ms | +24% |
+| normal | search: a common word without another | 1.338 ms | 1.588 ms | +19% |
+| heavy | search: a common word without another | 1.525 ms | 1.696 ms | +11% |
+
+- "A common word without another" had its own limit, under 2 ms, and meets it: the p95 is 1.74 ms (normal) and 1.84 ms (heavy).
+- Most date changes got faster. On the normal set, a middle conversation moving to newest went from 0.104 to 0.037 ms, a reply from 0.604 to 0.302 ms, and catching up 50 changes from 17.7 to 11.8 ms.
+
+**Slow runs (p95).** The limit was not judged on p95, but these p95 medians also rose by more than 10% where the p50 did not: with packed records, a common word without another (normal, 1.553 to 2.390 ms), a rare phrase search (normal, 0.180 to 0.268 ms), adding a mail to a new conversation (normal, 0.067 to 0.074 ms) and an update with new words (heavy, 0.114 to 0.147 ms); with short thread numbers, removing a mail from the newest conversation (heavy, 0.023 to 0.026 ms).
