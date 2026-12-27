@@ -20,11 +20,14 @@ use super::actions::{self, Command};
 use super::compose::{Compose, Outcome as ComposeOutcome};
 use super::focus::FocusHandle;
 use super::labels::{Hit, Picker};
+use super::list::{MIN_HEIGHT, MIN_WIDTH};
 use super::outbox::{OutboxScreen, Outcome as OutboxOutcome};
+use super::passes::{self, Passes};
 use super::reader::{FileChoice, Reader, Target, trash_url, web_url};
 use super::search::{self, Bar, Focus, Note, Reply, ResultsHandle};
 use super::trash::{self, TrashHandle};
 use super::{sidebar, tabs};
+use crate::focus::habits::Did;
 use crate::store::attachments::StoredAttachment;
 use crate::store::conversation::{Body, MessageHead};
 use crate::store::labels::{Category, Label};
@@ -366,6 +369,10 @@ pub struct App {
     results: ResultsHandle,
     /// The focus list, worked out on its own thread.
     focus: FocusHandle,
+    /// The rows looked at and passed over, for the focus view's habits.
+    passes: Passes,
+    /// The height the list is drawn in, while it is what the screen shows.
+    drawn: Option<u16>,
 }
 
 impl App {
@@ -413,6 +420,8 @@ impl App {
             search: None,
             results: ResultsHandle::default(),
             focus: FocusHandle::default(),
+            passes: Passes::default(),
+            drawn: None,
         }
     }
 
@@ -431,6 +440,73 @@ impl App {
     pub fn tick_focus(&mut self, src: &dyn RowSource) {
         if self.focus.take_news() && self.view == View::Focus {
             self.refresh(src);
+        }
+    }
+
+    /// The unread rows on screen, to know what is passed over. Trash is not
+    /// saved mail, so it has none.
+    fn rows_on_screen(&self) -> Vec<passes::Row> {
+        let Some(drawn) = self.drawn else {
+            return Vec::new();
+        };
+        let sidebar_over_list = self.side_focus && self.sidebar_width() == 0;
+        if !self.is_plain_list()
+            || self.in_trash()
+            || sidebar_over_list
+            || self.width < MIN_WIDTH
+            || drawn < MIN_HEIGHT
+        {
+            return Vec::new();
+        }
+        // A banner above the list takes away its last rows.
+        let cut = usize::from(self.height.saturating_sub(drawn));
+        let end = self.top + self.list_height.saturating_sub(cut);
+        (self.top..end.min(self.total))
+            .filter_map(|i| self.row(i))
+            .filter(|row| row.unread_count > 0)
+            .map(|row| (row.last_date, row.gm_thrid))
+            .collect()
+    }
+
+    /// Call it after each draw. `drawn` is the height the inbox screen was
+    /// drawn in, `None` while another page is shown. Notes what was looked at
+    /// and saves it now and then.
+    pub fn tick_habits(&mut self, now: Instant, drawn: Option<u16>, src: &dyn RowSource) {
+        self.passes.count(now, self.clock.now());
+        let left = drawn.is_none() && self.drawn.is_some();
+        self.drawn = drawn;
+        self.passes.show(&self.rows_on_screen(), now);
+        if left || self.passes.is_due(now) {
+            self.save_passes(now, src);
+        }
+    }
+
+    /// When [`App::tick_habits`] next has something to do.
+    pub fn habits_wait(&self, now: Instant) -> Option<Duration> {
+        self.passes.wait(now)
+    }
+
+    /// Saves what was passed over. Also called before the program ends.
+    pub fn save_passes(&mut self, now: Instant, src: &dyn RowSource) {
+        let passes = self.passes.take();
+        if passes.is_empty() {
+            return;
+        }
+        if let Some((store, account)) = src.outbox_store()
+            && let Err(error) = store.focus_record_passes(account, &passes)
+        {
+            log::error!("focus: could not save what was passed over: {error}");
+            self.passes.put_back(passes, now);
+        }
+    }
+
+    /// Writes down what was done with these emails, for the focus view's
+    /// habits. A failure is only logged: the change itself is made.
+    fn record(did: Did, msgids: &[u64], at: i64, src: &dyn RowSource) {
+        if let Some((store, account)) = src.outbox_store()
+            && let Err(error) = store.focus_record(account, did, msgids, passes::local_day(at), at)
+        {
+            log::error!("focus: could not save what was done: {error}");
         }
     }
 
@@ -1095,6 +1171,8 @@ impl App {
     }
 
     pub fn handle(&mut self, input: Input, now: Instant, src: &dyn RowSource) -> Action {
+        self.passes.count(now, self.clock.now());
+        self.passes.input(now);
         self.hint = None;
         let action = match input {
             Input::Key(key) => self.on_key(key, now, src),
@@ -1102,6 +1180,10 @@ impl App {
         };
         self.more_results(src);
         self.load(src);
+        self.passes.show(&self.rows_on_screen(), now);
+        if action == Action::Quit {
+            self.save_passes(now, src);
+        }
         action
     }
 
@@ -1592,13 +1674,23 @@ impl App {
     }
 
     /// Queues what a key or button asks for. `false`: nothing to change.
-    fn queue_change(&mut self, thread: u64, command: Command, src: &dyn RowSource) -> bool {
+    fn queue_change(
+        &mut self,
+        thread: u64,
+        command: Command,
+        now: i64,
+        src: &dyn RowSource,
+    ) -> bool {
         let result = src.conversation(thread).and_then(|heads| {
             let (change, messages) = actions::targets(command, &heads);
             if messages.is_empty() {
                 return Ok(None);
             }
-            src.queue(&messages, change.clone(), self.clock.now(), !self.can_send)?;
+            src.queue(&messages, change.clone(), now, !self.can_send)?;
+            // The same time as the queued change, so an undo finds it.
+            if matches!(change, Change::Archive | Change::Trash | Change::Spam) {
+                Self::record(Did::PutAway, &messages, now, src);
+            }
             Ok(Some(change))
         });
         match result {
@@ -1632,7 +1724,7 @@ impl App {
         let Some(thread) = self.target_thread() else {
             return;
         };
-        if !self.queue_change(thread, command, src) {
+        if !self.queue_change(thread, command, self.clock.now(), src) {
             return;
         }
         // Back to the list, on the next conversation.
@@ -1662,13 +1754,28 @@ impl App {
     /// `z`: the newest change still waiting; if none, the marked change of
     /// this conversation.
     fn undo(&mut self, src: &dyn RowSource) {
-        let result = src.undo(self.clock.now()).and_then(|undone| match undone {
+        let now = self.clock.now();
+        // What was written down for a change goes with the change.
+        let waiting = src.outbox_store().and_then(|(store, account)| {
+            let found = store.focus_waiting(account, now);
+            found
+                .inspect_err(|error| log::error!("focus: could not read the queue: {error}"))
+                .ok()
+                .filter(|changes| !changes.is_empty())
+                .map(|changes| (store, account, changes))
+        });
+        let result = src.undo(now).and_then(|undone| match undone {
             Some(undone) => Ok((Some(undone.gm_thrid), actions::UNDONE)),
             None => Ok(match self.target_thread() {
                 Some(thread) if src.cancel_stuck(thread)? => (None, actions::CANCELLED),
                 _ => (None, actions::NOTHING_TO_UNDO),
             }),
         });
+        if let Some((store, account, changes)) = waiting
+            && let Err(error) = store.focus_take_back(account, &changes)
+        {
+            log::error!("focus: could not take a count back: {error}");
+        }
         match result {
             Ok((restored, words)) => {
                 self.hint = Some(words.into());
@@ -2114,14 +2221,18 @@ impl App {
         }
         match Reader::open(id, &subject, &self.own_address, self.reader_size(), src) {
             Ok(Some(reader)) => {
+                let (opened, now) = (reader.opened(), self.clock.now());
                 self.reader = Some(reader);
                 if self.in_trash() {
                     // Reading in Trash marks nothing read, and the text is
                     // fetched now.
                     self.trash_requests.extend(self.trash.bodies_for(id));
-                } else if self.queue_change(id, Command::Read, src) {
+                } else {
+                    Self::record(Did::Opened, &opened, now, src);
                     // Opening marks the whole conversation read.
-                    self.refresh(src);
+                    if self.queue_change(id, Command::Read, now, src) {
+                        self.refresh(src);
+                    }
                 }
             }
             Ok(None) => self.hint = Some(NOT_SAVED.into()),

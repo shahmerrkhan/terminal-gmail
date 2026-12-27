@@ -218,16 +218,19 @@ fn focus_subject_words_count_only_when_the_sender_is_unclear() {
 mod screen {
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
+    use terminal_gmail::focus::habits::{Action, Did, actions};
     use terminal_gmail::focus::rules::SetText;
     use terminal_gmail::secrets::key_from_passphrase;
     use terminal_gmail::store::Store;
     use terminal_gmail::store::messages::{NewMessage, body_state};
     use terminal_gmail::store::threads::View;
+    use terminal_gmail::sync::budget::ManualClock;
     use terminal_gmail::ui::app::{App, Input, StoreSource};
     use terminal_gmail::ui::focus::Worker;
     use terminal_gmail::ui::focus_rules::{FocusRules, Outcome};
@@ -514,5 +517,233 @@ mod screen {
         assert_eq!(e.listed(), [2]);
         assert!(e.status().contains("Set:"), "{}", e.status());
         assert!(!e.status().contains(['\u{1b}', '\u{202e}']));
+    }
+
+    /// The screen with a clock that only moves when told to.
+    struct Days {
+        e: Env,
+        clock: Arc<ManualClock>,
+        at: Instant,
+    }
+
+    const HOUR: u64 = 3_600;
+    const DAY: u64 = 24 * HOUR;
+
+    impl Days {
+        fn new(name: &str, mails: &[NewMessage]) -> Self {
+            let mut e = env(name, mails);
+            let clock = Arc::new(ManualClock::new(NOW));
+            e.app.set_clock(clock.clone());
+            let mut days = Self {
+                e,
+                clock,
+                at: Instant::now(),
+            };
+            days.tick(true);
+            days
+        }
+
+        fn tick(&mut self, listed: bool) {
+            let (at, drawn) = (self.at, listed.then_some(SIZE.1));
+            self.e.with(|app, src| app.tick_habits(at, drawn, src));
+        }
+
+        fn pass_time(&mut self, secs: u64) {
+            self.at += Duration::from_secs(secs);
+            self.clock.advance(i64::try_from(secs).unwrap());
+            self.tick(true);
+        }
+
+        fn key(&mut self, code: KeyCode) {
+            let (at, key) = (self.at, KeyEvent::new(code, KeyModifiers::NONE));
+            self.e.with(|app, src| {
+                app.handle(Input::Key(key), at, src);
+            });
+            self.tick(true);
+        }
+
+        fn char(&mut self, c: char) {
+            self.key(KeyCode::Char(c));
+        }
+
+        /// A key, a few seconds on the list, and time to save.
+        fn look(&mut self) {
+            self.key(KeyCode::Down);
+            self.pass_time(3);
+            self.pass_time(10);
+        }
+
+        /// How often each kind was written down for an email.
+        fn did(&self, id: u64) -> (usize, usize, usize) {
+            let all = self.e.store.focus_records(self.e.account).unwrap();
+            let count = |did| {
+                all.get(&id)
+                    .map_or(0, |r| r.iter().filter(|r| r.did == did).count())
+            };
+            (count(Did::Opened), count(Did::PutAway), count(Did::Passed))
+        }
+
+        fn ignored(&self, id: u64) -> bool {
+            let all = self.e.store.focus_records(self.e.account).unwrap();
+            all.get(&id).is_some_and(|records| {
+                actions(records)
+                    .iter()
+                    .any(|(action, _)| *action == Action::Ignored)
+            })
+        }
+    }
+
+    #[test]
+    fn focus_habits_three_days_of_passing_over_count() {
+        let mut d = Days::new("three-days", &inbox());
+        for day in 1..=3 {
+            assert!(!d.ignored(2), "before day {day}");
+            d.look();
+            assert_eq!(d.did(2), (0, 0, day));
+            d.pass_time(DAY - 13);
+        }
+        assert!(d.ignored(2));
+    }
+
+    #[test]
+    fn focus_habits_three_looks_in_one_day_count_once() {
+        let mut d = Days::new("one-day", &inbox());
+        for _ in 0..3 {
+            d.look();
+            d.pass_time(120);
+        }
+        assert_eq!(d.did(2), (0, 0, 1));
+        assert!(!d.ignored(2));
+    }
+
+    #[test]
+    fn focus_habits_a_week_away_counts_nothing() {
+        let mut d = Days::new("week", &inbox());
+        d.look();
+        // The screen stays open and wakes up by itself.
+        for _ in 0..7 * 24 {
+            d.pass_time(HOUR);
+        }
+        assert_eq!(d.did(2), (0, 0, 1));
+        d.look();
+        assert_eq!(d.did(2), (0, 0, 2));
+        assert!(!d.ignored(2));
+    }
+
+    #[test]
+    fn focus_habits_only_unread_inbox_mail_on_screen_is_passed_over() {
+        let mut mails: Vec<_> = (1..=30)
+            .map(|id| mail(id, "Bot <bot@example.test>", "Run"))
+            .collect();
+        mails[28].flags = 1;
+        // Same conversation as the newest: one archived, one in the inbox.
+        mails[0].gm_thrid = 30;
+        mails[0].labels = String::new();
+        mails[1].gm_thrid = 30;
+        let mut d = Days::new("which", &mails);
+        d.look();
+        assert_eq!(d.did(30), (0, 0, 1));
+        assert_eq!(d.did(29), (0, 0, 0), "read");
+        assert_eq!(d.did(28), (0, 0, 1));
+        assert_eq!(d.did(1), (0, 0, 0), "not in the inbox");
+        assert_eq!(d.did(2), (0, 0, 1));
+        assert_eq!(d.did(3), (0, 0, 0), "not scrolled to");
+    }
+
+    #[test]
+    fn focus_habits_a_covered_list_is_not_looked_at() {
+        let mut d = Days::new("covered", &inbox());
+        d.char('?');
+        d.pass_time(30);
+        assert_eq!(d.did(2), (0, 0, 0), "under the help");
+        // Another page, such as the settings.
+        d.key(KeyCode::Esc);
+        d.tick(false);
+        d.at += Duration::from_secs(30);
+        d.tick(false);
+        assert_eq!(d.did(2), (0, 0, 0));
+        // Leaving the list saves at once.
+        d.tick(true);
+        d.key(KeyCode::Down);
+        d.pass_time(3);
+        assert_eq!(d.did(2), (0, 0, 0), "not yet");
+        d.tick(false);
+        assert_eq!(d.did(2), (0, 0, 1));
+    }
+
+    #[test]
+    fn focus_habits_passes_are_saved_when_quitting() {
+        let mut d = Days::new("quit", &inbox());
+        d.key(KeyCode::Down);
+        d.pass_time(3);
+        assert_eq!(d.did(2), (0, 0, 0));
+        d.char('q');
+        assert_eq!(d.did(2), (0, 0, 1));
+    }
+
+    #[test]
+    fn focus_habits_opening_counts_and_undo_takes_it_back() {
+        let mut mails = inbox();
+        mails[0].gm_thrid = 4;
+        mails[0].flags = 1;
+        let mut d = Days::new("open", &mails);
+        d.key(KeyCode::Enter);
+        assert_eq!(d.did(4), (1, 0, 0));
+        assert_eq!(d.did(1), (0, 0, 0), "it was read before");
+        d.pass_time(30);
+        assert_eq!(d.did(2), (0, 0, 0), "the list is not on screen");
+        d.char('j');
+        assert_eq!(d.did(3), (1, 0, 0));
+        d.char('z');
+        assert_eq!(d.did(3), (0, 0, 0));
+        assert_eq!(d.did(4), (1, 0, 0), "too late to undo");
+        // Marking read without opening is not opening.
+        d.key(KeyCode::Esc);
+        d.char('I');
+        assert_eq!(d.did(3), (0, 0, 0));
+    }
+
+    #[test]
+    fn focus_habits_archive_and_delete_count_and_undo_takes_them_back() {
+        let mut d = Days::new("away", &inbox());
+        d.char('e');
+        assert_eq!(d.did(4), (0, 1, 0));
+        d.char('z');
+        assert_eq!(d.did(4), (0, 0, 0));
+        d.char('#');
+        assert_eq!(d.did(4), (0, 1, 0));
+        d.pass_time(6);
+        d.char('!');
+        assert_eq!(d.did(3), (0, 1, 0));
+        d.char('z');
+        assert_eq!(d.did(3), (0, 0, 0));
+        assert_eq!(d.did(4), (0, 1, 0), "too late to undo");
+        d.char('s');
+        assert_eq!(d.did(3), (0, 0, 0), "a star is read from the mail");
+    }
+
+    #[test]
+    fn focus_habits_undo_keeps_what_was_done_before() {
+        let mut d = Days::new("before", &inbox());
+        d.key(KeyCode::Enter);
+        d.key(KeyCode::Esc);
+        d.pass_time(20);
+        d.char('e');
+        assert_eq!(d.did(4), (1, 1, 0));
+        d.char('z');
+        assert_eq!(d.did(4), (1, 0, 0));
+    }
+
+    #[test]
+    fn focus_habits_cancelling_a_stuck_archive_takes_it_back() {
+        let mut d = Days::new("stuck", &inbox());
+        d.e.app.set_can_send(false);
+        d.char('e');
+        assert_eq!(d.did(4), (0, 1, 0));
+        d.pass_time(60);
+        // It could not be sent, so it is still in the list, marked.
+        assert_eq!(d.e.app.selected(), 0);
+        d.char('z');
+        assert_eq!(d.did(4), (0, 0, 0));
     }
 }

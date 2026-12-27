@@ -1,11 +1,16 @@
-//! The focus view's rules, as the owner typed them. They are private like
-//! mail: never log them, only counts and errors.
+//! The focus view's rules, as the owner typed them, and what they did with
+//! an email (its ID, what and when). Both are private like mail: never log
+//! them, only counts and errors.
+
+use std::collections::HashMap;
 
 use rusqlite::{Transaction, TransactionBehavior, params};
 
 use super::conversation::is_inbox;
-use super::messages::gmail_id_from_i64;
+use super::messages::{flag, gmail_id_from_i64, gmail_id_to_i64};
+use super::queue::{HOLD_SECS, MARK_AFTER};
 use super::{Store, StoreError};
+use crate::focus::habits::{Did, Record};
 use crate::focus::rules::{Rules, SetText, clean_address};
 
 /// One saved set.
@@ -58,7 +63,159 @@ pub struct InboxMail {
     pub from: String,
 }
 
+/// The number a [`Did`] is stored as. Never change one: they are on disk.
+fn number(did: Did) -> i64 {
+    match did {
+        Did::Opened => 1,
+        Did::PutAway => 2,
+        Did::Passed => 3,
+    }
+}
+
+fn from_number(kind: i64) -> Option<Did> {
+    [Did::Opened, Did::PutAway, Did::Passed]
+        .into_iter()
+        .find(|did| number(*did) == kind)
+}
+
+/// A conversation whose row was looked at and not opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pass {
+    pub gm_thrid: u64,
+    /// The date of the newest email the row stood for: later ones were not
+    /// seen.
+    pub last_date: i64,
+    pub day: i64,
+    pub at: i64,
+}
+
+/// A queued change that can be taken back, and what it was written down as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    action: i64,
+    gm_msgid: i64,
+    did: Did,
+    at: i64,
+}
+
 impl Store {
+    /// Writes down what was done with these emails. The first time of a day
+    /// is kept.
+    pub fn focus_record(
+        &self,
+        account_id: i64,
+        did: Did,
+        msgids: &[u64],
+        day: i64,
+        at: i64,
+    ) -> Result<(), StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for id in msgids {
+            if let Ok(id) = gmail_id_to_i64(*id) {
+                insert_action(&tx, account_id, id, did, day, at)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes down that these conversations were passed over: every email of
+    /// theirs that is in the inbox and still unread.
+    pub fn focus_record_passes(&self, account_id: i64, passes: &[Pass]) -> Result<(), StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut unread = tx.prepare_cached(
+                "SELECT gm_msgid, labels FROM messages
+                  WHERE account_id = ?1 AND gm_thrid = ?2 AND removed_at IS NULL
+                    AND pending_trashed = 0 AND pending_archived = 0
+                    AND ((flags | pending_set) & ~pending_clear) & ?3 = 0
+                    AND coalesce(internal_date, 0) <= ?4",
+            )?;
+            for pass in passes {
+                let Ok(thread) = gmail_id_to_i64(pass.gm_thrid) else {
+                    continue;
+                };
+                let not = flag::SEEN | flag::DRAFT;
+                let mut rows = unread.query(params![account_id, thread, not, pass.last_date])?;
+                while let Some(row) = rows.next()? {
+                    if row.get::<_, String>(1)?.lines().any(is_inbox) {
+                        let id = row.get(0)?;
+                        insert_action(&tx, account_id, id, Did::Passed, pass.day, pass.at)?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The queued changes that `z` could take back now. Read it before the
+    /// undo, for [`Store::focus_take_back`] after it.
+    pub fn focus_waiting(&self, account_id: i64, now: i64) -> Result<Vec<Waiting>, StoreError> {
+        // Kinds: 1 read (opening queues it), 3 archive, 4 trash, 5 spam.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, gm_msgid, kind, ready_at FROM actions
+              WHERE account_id = ?1 AND failed = 0
+                AND (kind IN (3, 4, 5) OR (kind = 1 AND value = 1))
+                AND (ready_at >= ?2 OR held = 1 OR refusals >= ?3)",
+        )?;
+        let rows = stmt.query_map(params![account_id, now, MARK_AFTER], |row| {
+            Ok(Waiting {
+                action: row.get(0)?,
+                gm_msgid: row.get(1)?,
+                did: if row.get::<_, i64>(2)? == 1 {
+                    Did::Opened
+                } else {
+                    Did::PutAway
+                },
+                at: row.get::<_, i64>(3)? - HOLD_SECS,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Removes what was written down for the changes of `before` that are no
+    /// longer queued. The time tells which record belongs to a change, so an
+    /// earlier one of the same email stays.
+    pub fn focus_take_back(&self, account_id: i64, before: &[Waiting]) -> Result<(), StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for change in before {
+            tx.execute(
+                "DELETE FROM focus_actions
+                  WHERE account_id = ?1 AND gm_msgid = ?2 AND kind = ?3 AND at = ?4
+                    AND NOT EXISTS (SELECT 1 FROM actions WHERE id = ?5)",
+                params![
+                    account_id,
+                    change.gm_msgid,
+                    number(change.did),
+                    change.at,
+                    change.action
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Everything written down, by email.
+    pub fn focus_records(&self, account_id: i64) -> Result<HashMap<u64, Vec<Record>>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT gm_msgid, kind, day, at FROM focus_actions WHERE account_id = ?1
+              ORDER BY gm_msgid, kind, day",
+        )?;
+        let mut rows = stmt.query([account_id])?;
+        let mut out: HashMap<u64, Vec<Record>> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            if let (Some(id), Some(did)) =
+                (gmail_id_from_i64(row.get(0)?), from_number(row.get(1)?))
+            {
+                let (day, at) = (row.get(2)?, row.get(3)?);
+                out.entry(id).or_default().push(Record { did, day, at });
+            }
+        }
+        Ok(out)
+    }
+
     /// Every email shown in the inbox, newest first.
     pub fn focus_inbox(&self, account_id: i64) -> Result<Vec<InboxMail>, StoreError> {
         // The conversation row says which conversations have inbox mail; the
@@ -244,6 +401,22 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+fn insert_action(
+    tx: &Transaction<'_>,
+    account_id: i64,
+    gm_msgid: i64,
+    did: Did,
+    day: i64,
+    at: i64,
+) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO focus_actions (account_id, gm_msgid, kind, day, at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![account_id, gm_msgid, number(did), day, at])?;
+    Ok(())
 }
 
 #[cfg(test)]

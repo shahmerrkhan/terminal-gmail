@@ -8,6 +8,8 @@ const SHOW_AT: f64 = 0.6;
 const HIDE_AT: f64 = 0.4;
 /// Enough history, when there is no reply or star.
 const ENOUGH_EMAILS: u32 = 3;
+/// An email passed over on this many different days counts as ignored.
+pub const IGNORED_AFTER_DAYS: usize = 3;
 /// Room for rounding, so exactly 60% counts as 60%.
 const ROUNDING: f64 = 1e-9;
 
@@ -32,6 +34,47 @@ impl Action {
             Action::PutAway | Action::Ignored => -1,
         }
     }
+}
+
+/// What is written down about one email.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Did {
+    Opened,
+    /// Archived, deleted or marked as spam.
+    PutAway,
+    /// It was on screen, and was not opened.
+    Passed,
+}
+
+/// One thing written down: at most one of each kind for an email and day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Record {
+    pub did: Did,
+    /// The local day, as a running number.
+    pub day: i64,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+/// What the records of one email count as, for [`Tally::add_email`]. Passing
+/// it over counts only from the day that makes it [`IGNORED_AFTER_DAYS`]
+/// different days. Days without a look are not records, so they add nothing.
+pub fn actions(records: &[Record]) -> Vec<(Action, i64)> {
+    let mut out = Vec::new();
+    let mut passed: Vec<(i64, i64)> = Vec::new();
+    for record in records {
+        match record.did {
+            Did::Opened => out.push((Action::Opened, record.at)),
+            Did::PutAway => out.push((Action::PutAway, record.at)),
+            Did::Passed => passed.push((record.day, record.at)),
+        }
+    }
+    passed.sort_unstable();
+    passed.dedup_by_key(|(day, _)| *day);
+    if let Some(&(_, at)) = passed.get(IGNORED_AFTER_DAYS - 1) {
+        out.push((Action::Ignored, at));
+    }
+    out
 }
 
 /// Counted habits, for one sender or for a subject's words.
@@ -161,6 +204,25 @@ mod tests {
         // An email nothing was done with is not history.
         tally.add_email(&[], NOW);
         assert_eq!(tally.emails, 1);
+    }
+
+    #[test]
+    fn focus_passing_over_counts_on_the_third_different_day() {
+        let passed = |days: &[i64]| -> Vec<Record> {
+            let one = |&day: &i64| Record {
+                did: Did::Passed,
+                day,
+                at: day * DAY,
+            };
+            days.iter().map(one).collect()
+        };
+        assert_eq!(actions(&passed(&[1, 2])), []);
+        assert_eq!(actions(&passed(&[1, 1, 1])), [], "one day, three looks");
+        // A week away between the looks adds nothing.
+        assert_eq!(actions(&passed(&[1, 9])), []);
+        let ignored = [(Action::Ignored, 9 * DAY)];
+        assert_eq!(actions(&passed(&[9, 1, 2])), ignored);
+        assert_eq!(actions(&passed(&[1, 2, 9, 10])), ignored);
     }
 
     #[test]

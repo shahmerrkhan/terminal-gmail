@@ -19,6 +19,7 @@ pub mod list;
 pub mod loading;
 pub mod onboarding;
 pub mod outbox;
+pub mod passes;
 pub mod reader;
 pub mod search;
 pub mod settings;
@@ -598,6 +599,12 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                 }
             })
             .map_err(|e| format!("Could not draw the screen: {e}"))?;
+        // What is looked at and passed over, for the focus view's habits.
+        let drawn = matches!(front, Front::Inbox).then(|| {
+            let line = u16::from(banner.is_some() && size.height > 3);
+            size.height - line
+        });
+        app.tick_habits(Instant::now(), drawn, &src);
         if first_frame {
             first_frame = false;
             log::info!(
@@ -643,6 +650,9 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
         } else {
             wait
         };
+        let wait = app
+            .habits_wait(Instant::now())
+            .map_or(wait, |habits| wait.min(habits));
         let first = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
             Err(RecvTimeoutError::Timeout) => None,
@@ -667,6 +677,7 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
         {
             match msg {
                 Msg::Quit => {
+                    app.save_passes(Instant::now(), &src);
                     control.quit();
                     return Ok(Exit::Quit);
                 }
@@ -923,6 +934,7 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             }
         }
     }
+    app.save_passes(Instant::now(), &src);
     control.quit();
     Ok(Exit::Quit)
 }

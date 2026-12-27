@@ -223,7 +223,7 @@ impl Engine {
         let here: HashSet<u64> = inbox.iter().map(|m| m.gm_msgid).collect();
         self.decided.retain(|id, _| here.contains(id));
 
-        // Habits are not recorded yet, so nothing is known about a sender.
+        // Habits are recorded but not used yet, so nothing is known here.
         let history = History::default();
         let mut to_read: Vec<&InboxMail> = Vec::new();
         for mail in &inbox {
