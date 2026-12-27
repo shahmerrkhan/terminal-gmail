@@ -3,6 +3,8 @@
 
 use rusqlite::{Transaction, TransactionBehavior, params};
 
+use super::conversation::is_inbox;
+use super::messages::gmail_id_from_i64;
 use super::{Store, StoreError};
 use crate::focus::rules::{Rules, SetText, clean_address};
 
@@ -44,7 +46,80 @@ impl SavedRules {
     }
 }
 
+/// One email in the inbox, without its text.
+#[derive(Clone)]
+pub struct InboxMail {
+    pub gm_msgid: u64,
+    pub gm_thrid: u64,
+    pub body_state: i64,
+    /// Not fully stored, and nothing of its text is.
+    pub body_empty: bool,
+    /// As stored: `Name <address>`.
+    pub from: String,
+}
+
 impl Store {
+    /// Every email shown in the inbox, newest first.
+    pub fn focus_inbox(&self, account_id: i64) -> Result<Vec<InboxMail>, StoreError> {
+        // The conversation row says which conversations have inbox mail; the
+        // labels say which of their emails it is. Everything comes from the
+        // index, which has no mail text; only an email that is not fully
+        // stored is looked up to see if its text has come.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.gm_msgid, m.gm_thrid, m.body_state,
+                    CASE WHEN m.body_state = 1 THEN 0 ELSE
+                        (SELECT b.body_text = '' AND b.body_html = '' FROM messages b
+                          WHERE b.account_id = m.account_id AND b.gm_msgid = m.gm_msgid) END,
+                    m.from_addr, m.labels
+               FROM threads t
+               JOIN messages m INDEXED BY messages_for_threads
+                 ON m.account_id = t.account_id AND m.gm_thrid = t.gm_thrid
+              WHERE t.account_id = ?1 AND t.in_inbox = 1 AND m.removed_at IS NULL
+                AND m.pending_trashed = 0 AND m.pending_archived = 0
+              ORDER BY coalesce(m.internal_date, 0) DESC, m.gm_msgid DESC",
+        )?;
+        let rows = stmt.query_map([account_id], |row| {
+            let labels: String = row.get(5)?;
+            let ids = (
+                gmail_id_from_i64(row.get(0)?),
+                gmail_id_from_i64(row.get(1)?),
+            );
+            let (Some(gm_msgid), Some(gm_thrid)) = ids else {
+                return Ok(None);
+            };
+            if !labels.lines().any(is_inbox) {
+                return Ok(None);
+            }
+            Ok(Some(InboxMail {
+                gm_msgid,
+                gm_thrid,
+                body_state: row.get(2)?,
+                body_empty: row.get(3)?,
+                from: row.get(4)?,
+            }))
+        })?;
+        let mails: Result<Vec<_>, _> = rows.filter_map(Result::transpose).collect();
+        Ok(mails?)
+    }
+
+    /// Date and ID of every inbox conversation, in the order of the list.
+    pub fn inbox_order(&self, account_id: i64) -> Result<Vec<(i64, u64)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT last_date, gm_thrid FROM threads WHERE account_id = ?1 AND in_inbox = 1
+              ORDER BY last_date DESC, gm_thrid DESC",
+        )?;
+        let rows = stmt.query_map([account_id], |row| {
+            Ok((row.get(0)?, gmail_id_from_i64(row.get(1)?)))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let (date, Some(id)) = row? {
+                out.push((date, id));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn focus_rules(&self, account_id: i64) -> Result<SavedRules, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT address FROM focus_addresses WHERE account_id = ?1 ORDER BY address",

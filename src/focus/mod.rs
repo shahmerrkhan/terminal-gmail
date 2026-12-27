@@ -30,6 +30,15 @@ impl Mail {
         }
     }
 
+    /// `from` is a sender as stored: `Name <address>`, or only an address.
+    pub fn from_stored(from: &str, subject: &str, text: &str, html: &str) -> Mail {
+        let (name, address) = match (from.rfind('<'), from.rfind('>')) {
+            (Some(l), Some(r)) if l < r => (&from[..l], &from[l + 1..r]),
+            _ => ("", from),
+        };
+        Mail::new(address, name, subject, text, html)
+    }
+
     /// The words next to each other and in this order, all in one of the
     /// sender's name, the subject or the text.
     fn has(&self, phrase: &[String]) -> bool {

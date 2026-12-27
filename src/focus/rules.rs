@@ -124,6 +124,16 @@ impl Rules {
         !address.is_empty() && self.gold.insert(address)
     }
 
+    /// Whether the words of an email can change what the rules say. Only the
+    /// sender's address of `mail` is looked at.
+    pub fn needs_words(&self, mail: &Mail) -> bool {
+        !self.gold.contains(&mail.address)
+            && self
+                .sets
+                .iter()
+                .any(|set| set.address.as_ref().is_none_or(|a| *a == mail.address))
+    }
+
     pub(super) fn check(&self, mail: &Mail) -> Match {
         if self.gold.contains(&mail.address) {
             return Match::Gold;

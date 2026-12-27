@@ -11,6 +11,7 @@ pub mod attention;
 pub mod compose;
 pub mod edit;
 pub mod filepick;
+pub mod focus;
 pub mod held_index;
 pub mod labels;
 pub mod list;
@@ -66,6 +67,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 const ATTENTION_EVERY: Duration = Duration::from_secs(5);
 /// How often a running index build is looked at.
 const INDEX_LOOK_EVERY: Duration = Duration::from_millis(250);
+/// How often the focus list is looked at while it is being worked out.
+const FOCUS_LOOK_EVERY: Duration = Duration::from_millis(100);
 /// The screen wakes up once a minute anyway, so dates stay right.
 const IDLE_WAKE: Duration = Duration::from_secs(60);
 
@@ -508,9 +511,13 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             }
         }
     };
-    // Answers for the Trash list and the search results while they are open,
-    // and for the database otherwise.
-    let src = TrashSource::new(&base, app.trash()).with_search(app.results(), &find);
+    // Answers for the Trash list, the search results and the focus list, and
+    // for the database otherwise.
+    let src = TrashSource::new(&base, app.trash())
+        .with_search(app.results(), &find)
+        .with_focus(app.focus());
+    // Works out the focus list; started with the search index.
+    let mut _focus_worker: Option<focus::Worker> = None;
     app.set_status(status);
     app.refresh(&src);
     let mut screen =
@@ -540,6 +547,12 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                     crate::search::file::STRETCH_ROUNDS,
                     &reader,
                 )
+            });
+            _focus_worker = extras.search.as_ref().map(|setup| {
+                let (path, key) = (setup.db_path.clone(), setup.key.clone());
+                focus::Worker::start(&app.focus(), account_id, move || {
+                    Store::open_reader(&path, &key)
+                })
             });
         }
         // The background download's files, now and then. The lock is the
@@ -622,6 +635,11 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
         } else {
             wait
         };
+        let wait = if app.focus().is_busy() {
+            wait.min(FOCUS_LOOK_EVERY)
+        } else {
+            wait
+        };
         let first = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
             Err(RecvTimeoutError::Timeout) => None,
@@ -637,6 +655,7 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             held.tick(&reader);
         }
         app.tick_search(&src);
+        app.tick_focus(&src);
         app.set_can_send(control.has_writer() && !control.is_refused());
         // Everything that is already waiting is handled before the next draw.
         for msg in first

@@ -17,6 +17,7 @@ use crossterm::event::{
 
 use super::actions::{self, Command};
 use super::compose::{Compose, Outcome as ComposeOutcome};
+use super::focus::FocusHandle;
 use super::labels::{Hit, Picker};
 use super::outbox::{OutboxScreen, Outcome as OutboxOutcome};
 use super::reader::{FileChoice, Reader, Target, trash_url, web_url};
@@ -43,6 +44,20 @@ pub trait RowSource {
     fn thread(&self, view: &View, gm_thrid: u64) -> Result<Option<ThreadRow>, StoreError>;
     /// How many rows come before this position.
     fn position(&self, view: &View, key: (i64, i64)) -> Result<usize, StoreError>;
+    /// The rows of these conversations, in this order. One that is not
+    /// there is left out.
+    fn threads(&self, ids: &[u64]) -> Result<Vec<ThreadRow>, StoreError> {
+        let mut out = Vec::new();
+        for id in ids {
+            out.extend(self.thread(&View::AllMail, *id)?);
+        }
+        Ok(out)
+    }
+    /// Date and ID of every inbox conversation, newest first.
+    fn inbox_order(&self) -> Result<Vec<(i64, u64)>, StoreError> {
+        let rows = self.page(&View::Inbox(None), 0, usize::MAX)?;
+        Ok(rows.iter().map(|r| (r.last_date, r.gm_thrid)).collect())
+    }
     /// The inbox tabs that have mail.
     fn tabs(&self) -> Result<Vec<Category>, StoreError> {
         Ok(Vec::new())
@@ -152,6 +167,14 @@ impl RowSource for StoreSource<'_> {
 
     fn position(&self, view: &View, key: (i64, i64)) -> Result<usize, StoreError> {
         self.store.view_position(self.account_id, view, key)
+    }
+
+    fn threads(&self, ids: &[u64]) -> Result<Vec<ThreadRow>, StoreError> {
+        self.store.threads_by_id(self.account_id, ids)
+    }
+
+    fn inbox_order(&self) -> Result<Vec<(i64, u64)>, StoreError> {
+        self.store.inbox_order(self.account_id)
     }
 
     fn tabs(&self) -> Result<Vec<Category>, StoreError> {
@@ -340,6 +363,8 @@ pub struct App {
     search: Option<Bar>,
     /// The search results, in memory.
     results: ResultsHandle,
+    /// The focus list, worked out on its own thread.
+    focus: FocusHandle,
 }
 
 impl App {
@@ -386,6 +411,25 @@ impl App {
             forward_wanted: Vec::new(),
             search: None,
             results: ResultsHandle::default(),
+            focus: FocusHandle::default(),
+        }
+    }
+
+    /// The focus list, for the thread that works it out and the source that
+    /// answers for it.
+    pub fn focus(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// Opens the focus view.
+    pub fn open_focus(&mut self, src: &dyn RowSource) {
+        self.open_view(View::Focus, src);
+    }
+
+    /// Shows what the focus thread worked out since the last call.
+    pub fn tick_focus(&mut self, src: &dyn RowSource) {
+        if self.focus.take_news() && self.view == View::Focus {
+            self.refresh(src);
         }
     }
 
@@ -777,6 +821,7 @@ impl App {
                 View::Label(_) => "No conversations with this label.",
                 View::Trash => "Trash is empty.",
                 View::Search => "No matches",
+                View::Focus => "Nothing in your inbox matches your focus rules.",
             }
         } else if matches!(self.status, SyncStatus::Offline { .. }) {
             "Offline. Nothing is saved yet."
@@ -982,8 +1027,10 @@ impl App {
             let held = self.results.len();
             self.run_search(src, 0, held.max(search::PAGE));
         }
+        self.focus.look();
         let total = match self
             .refresh_places(src)
+            .and_then(|()| self.arrange_focus(src))
             .and_then(|()| src.count(&self.view))
         {
             Ok(total) => total,
@@ -1020,6 +1067,14 @@ impl App {
         }
         self.keep_in_range();
         self.load(src);
+    }
+
+    /// Puts the focus list in the inbox's order as it is now.
+    fn arrange_focus(&mut self, src: &dyn RowSource) -> Result<(), StoreError> {
+        if self.view == View::Focus {
+            self.focus.arrange(&src.inbox_order()?);
+        }
+        Ok(())
     }
 
     pub fn handle(&mut self, input: Input, now: Instant, src: &dyn RowSource) -> Action {

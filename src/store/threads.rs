@@ -88,6 +88,9 @@ pub enum View {
     /// Search results, kept in memory only (the screen holds the rows). The
     /// database has nothing for it.
     Search,
+    /// The inbox mail that matters by the owner's rules. The screen holds
+    /// which conversations those are; the database has nothing for it.
+    Focus,
 }
 
 /// The SQL for one view: the tables (the conversation row is `t`), the
@@ -117,7 +120,7 @@ impl View {
             Self::Starred => plain("t.starred = 1 AND ?2 IS NULL", Value::Null),
             Self::Sent => plain("t.sent = 1 AND ?2 IS NULL", Value::Null),
             Self::AllMail => plain("?2 IS NULL", Value::Null),
-            Self::Trash | Self::Search => plain("0 = 1 AND ?2 IS NULL", Value::Null),
+            Self::Trash | Self::Search | Self::Focus => plain("0 = 1 AND ?2 IS NULL", Value::Null),
             Self::Label(name) => Query {
                 from: "thread_labels l JOIN threads t
                          ON t.account_id = l.account_id AND t.gm_thrid = l.gm_thrid",

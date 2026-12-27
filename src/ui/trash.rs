@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::app::RowSource;
+use super::focus::FocusHandle;
 use super::search::{Reply as SearchReply, ResultsHandle};
 use crate::imap::trash::Listed;
 use crate::store::StoreError;
@@ -470,6 +471,8 @@ pub struct TrashSource<'a> {
     /// The search results held for `View::Search`, and what runs a search.
     results: Option<ResultsHandle>,
     find: Option<&'a SearchFn<'a>>,
+    /// Which conversations the focus view has.
+    focus: Option<FocusHandle>,
 }
 
 /// Runs a search: the query text, rows to skip, rows wanted.
@@ -482,6 +485,7 @@ impl<'a> TrashSource<'a> {
             trash,
             results: None,
             find: None,
+            focus: None,
         }
     }
 
@@ -491,6 +495,17 @@ impl<'a> TrashSource<'a> {
         self.results = Some(results);
         self.find = Some(find);
         self
+    }
+
+    /// Also answers for the focus view: which rows, from `focus`; what is in
+    /// them, from the database.
+    pub fn with_focus(mut self, focus: FocusHandle) -> Self {
+        self.focus = Some(focus);
+        self
+    }
+
+    fn focused(&self, view: &View) -> Option<&FocusHandle> {
+        self.focus.as_ref().filter(|_| *view == View::Focus)
     }
 
     fn found(&self, view: &View) -> Option<Vec<ThreadRow>> {
@@ -511,6 +526,9 @@ impl<'a> TrashSource<'a> {
 
 impl RowSource for TrashSource<'_> {
     fn count(&self, view: &View) -> Result<usize, StoreError> {
+        if let Some(focus) = self.focused(view) {
+            return Ok(focus.len());
+        }
         if let Some(rows) = self.found(view) {
             return Ok(rows.len());
         }
@@ -521,6 +539,9 @@ impl RowSource for TrashSource<'_> {
     }
 
     fn page(&self, view: &View, offset: usize, limit: usize) -> Result<Vec<ThreadRow>, StoreError> {
+        if let Some(focus) = self.focused(view) {
+            return self.base.threads(&focus.ids(offset, limit));
+        }
         if let Some(rows) = self.found(view) {
             return Ok(rows.into_iter().skip(offset).take(limit).collect());
         }
@@ -532,6 +553,12 @@ impl RowSource for TrashSource<'_> {
     }
 
     fn thread(&self, view: &View, gm_thrid: u64) -> Result<Option<ThreadRow>, StoreError> {
+        if let Some(focus) = self.focused(view) {
+            if !focus.has(gm_thrid) {
+                return Ok(None);
+            }
+            return Ok(self.base.threads(&[gm_thrid])?.pop());
+        }
         if let Some(rows) = self.found(view) {
             return Ok(rows.into_iter().find(|r| r.gm_thrid == gm_thrid));
         }
@@ -543,6 +570,9 @@ impl RowSource for TrashSource<'_> {
     }
 
     fn position(&self, view: &View, key: (i64, i64)) -> Result<usize, StoreError> {
+        if let Some(focus) = self.focused(view) {
+            return Ok(focus.position(key));
+        }
         if let Some(rows) = self.found(view) {
             return Ok(rows.iter().filter(|r| r.key() > key).count());
         }
@@ -551,6 +581,14 @@ impl RowSource for TrashSource<'_> {
             return Ok(rows.iter().filter(|r| r.key() > key).count());
         }
         self.base.position(view, key)
+    }
+
+    fn threads(&self, ids: &[u64]) -> Result<Vec<ThreadRow>, StoreError> {
+        self.base.threads(ids)
+    }
+
+    fn inbox_order(&self) -> Result<Vec<(i64, u64)>, StoreError> {
+        self.base.inbox_order()
     }
 
     fn search(&self, query: &str, skip: usize, limit: usize) -> SearchReply {
