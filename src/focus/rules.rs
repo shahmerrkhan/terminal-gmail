@@ -14,6 +14,23 @@ pub struct WordSet {
     blocked: Vec<Vec<String>>,
 }
 
+/// A set as the owner typed it. An empty address means anyone.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SetText {
+    pub address: String,
+    pub words: Vec<String>,
+    pub blocked: Vec<String>,
+}
+
+impl SetText {
+    pub fn compile(&self) -> Result<WordSet, SetError> {
+        fn refs(list: &[String]) -> Vec<&str> {
+            list.iter().map(String::as_str).collect()
+        }
+        WordSet::new(&[&self.address], &refs(&self.words), &refs(&self.blocked))
+    }
+}
+
 /// Why a set can't be made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetError {
@@ -125,7 +142,7 @@ impl Rules {
 }
 
 /// An address as it is compared: capitals and outer spaces don't matter.
-pub(super) fn clean_address(address: &str) -> String {
+pub(crate) fn clean_address(address: &str) -> String {
     address.trim().to_lowercase()
 }
 

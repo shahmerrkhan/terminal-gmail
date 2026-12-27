@@ -39,7 +39,17 @@ const INDEX_NEW: &str = "search.idx.new";
 const RENAME_TRIES: u32 = 8;
 
 /// Tables whose row counts are compared after the copy.
-const COUNTED: [&str; 5] = ["accounts", "messages", "threads", "actions", "secrets"];
+const COUNTED: [&str; 9] = [
+    "accounts",
+    "messages",
+    "threads",
+    "actions",
+    "secrets",
+    "focus_addresses",
+    "focus_sets",
+    "focus_words",
+    "focus_actions",
+];
 
 #[derive(Debug)]
 pub enum RekeyError {
@@ -564,11 +574,34 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, i64::from(crate::store::schema::latest_version()));
-        assert_eq!(version, 13);
         let rows = store.outbox_list(account, &[State::Draft]).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|r| r.draft.body == "waiting 0"));
         assert!(rows.iter().any(|r| r.draft.body == "waiting 1"));
+    }
+
+    #[test]
+    fn rekey_keeps_the_focus_rules() {
+        use crate::focus::rules::SetText;
+        let dir = temp_dir("focus");
+        let (old, new) = (raw_key(), key_from_passphrase("correct horse").unwrap());
+        make(&dir, &old);
+        let (account, before) = {
+            let store = Store::open(&dir.join(DB), &old).unwrap();
+            let account = store.ensure_account("a@example.com").unwrap();
+            store.focus_add_address(account, "b@example.com").unwrap();
+            let set = SetText {
+                address: "c@example.com".into(),
+                words: vec!["run failed".into()],
+                blocked: vec!["webinar".into()],
+            };
+            store.focus_save_set(account, None, &set).unwrap();
+            (account, store.focus_rules(account).unwrap())
+        };
+        change_key(&dir, &old, &new, LockMode::Passphrase).unwrap();
+        let store = Store::open(&dir.join(DB), &new).unwrap();
+        let after = store.focus_rules(account).unwrap();
+        assert!(!after.is_empty() && after == before);
     }
 
     #[cfg(unix)]
