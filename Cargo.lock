@@ -2406,6 +2406,7 @@ dependencies = [
  "libc",
  "log",
  "mail-parser",
+ "memchr",
  "open",
  "ratatui",
  "ring",

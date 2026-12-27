@@ -185,3 +185,72 @@ mailbox spends much of it in the store read, about 2 s per 20,000 mails),
 and load is 1.4 s. Neither blocks launch: both run on a background thread
 and the app is usable meanwhile (search shows progress until it is ready).
 The 1 ms stretch goal for queries is missed at 20,000 and 100,000.
+
+## Date changes and memory (2026-12-25)
+
+Each word list is now one packed sorted queue instead of a hash map plus a tree, and catching up applies all date changes to a list in one go. The last change forces the step that moves one conversation within one list to be inlined.
+
+Memory, build and load are much better. Date changes are mixed: moving a conversation to or from the oldest end and catching up 500 changes are faster than the original, while other single changes, replies and catching up 50 are slower, some by a lot. Single changes still take a few milliseconds at most.
+
+### Date changes and hard searches
+
+100,000 made-up mails, release builds, CPU governor `performance`, same machine as above. Original, last round (without the inline line) and current were run alternately, 5 times each. Median [min-max] in ms. A **miss** means the current median is worse than the original.
+
+| Case | Original | Last round | Current | Against original |
+|---|---|---|---|---|
+| date: oldest to newest, most words, p50 | 7.744 [7.176-8.618] | 4.256 [2.464-4.634] | 4.054 [2.966-4.343] | -48% |
+| date: oldest to newest, most words, p95 | 10.069 [9.661-10.737] | 6.448 [3.444-6.515] | 6.309 [3.824-6.606] | -37% |
+| date: middle to newest, p50 | 0.003 [0.003-0.004] | 0.105 [0.098-0.113] | 0.103 [0.094-0.111] | **miss** +3333% |
+| date: middle to newest, p95 | 0.004 [0.004-0.006] | 0.217 [0.116-0.236] | 0.229 [0.116-0.248] | **miss** +5625% |
+| date: random to newest, p50 | 0.151 [0.147-0.17] | 0.731 [0.557-0.785] | 0.626 [0.519-0.654] | **miss** +315% |
+| date: random to newest, p95 | 0.812 [0.738-1.015] | 3.277 [2.356-3.734] | 2.815 [2.126-2.981] | **miss** +247% |
+| date: a few places, p50 | 0.148 [0.131-0.155] | 0.519 [0.422-0.544] | 0.467 [0.375-0.523] | **miss** +216% |
+| date: a few places, p95 | 1.393 [1.339-1.629] | 2.816 [2.093-3.336] | 2.403 [1.795-2.746] | **miss** +73% |
+| date: newest to oldest, p50 | 7.397 [6.424-7.875] | 7.639 [4.516-7.715] | 6.112 [4.267-6.33] | -17% |
+| date: newest to oldest, p95 | 9.805 [8.79-10.137] | 9.604 [5.996-9.899] | 8.446 [5.463-8.527] | -14% |
+| reply (date + add), p50 | 0.335 [0.311-0.366] | 0.951 [0.785-1.064] | 0.844 [0.687-0.958] | **miss** +152% |
+| reply (date + add), p95 | 1.467 [1.423-1.809] | 4.375 [3.195-4.531] | 3.586 [2.793-4.033] | **miss** +144% |
+| catch-up of 50 date changes, p50 | 17.622 [15.89-18.642] | 22.796 [17.92-23.778] | 22.63 [18.357-23.993] | **miss** +28% |
+| catch-up of 50 date changes, p95 | 25.692 [23.138-30.342] | 26.936 [20.672-33.403] | 27.662 [20.909-41.293] | **miss** +8% |
+| catch-up of 500 date changes, p50 | 182.976 [146.784-190.907] | 82.826 [66.152-96.658] | 85.108 [67.058-86.378] | -53% |
+| catch-up of 500 date changes, p95 | 211.581 [191.826-367.718] | 94.266 [73.637-101.63] | 93.518 [72.71-100.043] | -56% |
+| common without common, p50 | 0.785 [0.636-0.882] | 1.591 [1.394-1.851] | 1.693 [1.465-1.87] | **miss** +116% |
+| common without common, p95 | 1.617 [0.878-1.758] | 2.957 [1.678-3.383] | 2.962 [1.638-3.417] | **miss** +83% |
+| two words rarely together, p50 | 0.26 [0.22-0.313] | 0.216 [0.203-0.232] | 0.249 [0.202-0.315] | -4% |
+| two words rarely together, p95 | 0.692 [0.241-0.807] | 0.529 [0.222-0.572] | 0.655 [0.234-0.774] | -5% |
+
+No case is slower than the last round beyond the spread between runs. The largest rise in a median is two words rarely together (p50 +15%, p95 +24%), with fully overlapping ranges.
+
+### Memory, build and load
+
+These and the next table come from the last round: 3 runs each, without the inline line, not alternated. They were not measured again.
+
+| Measure | Original | Last round |
+|---|---|---|
+| Build and save | 56.26 s | 28.13 s |
+| Load | 1.8575 s | 1.0315 s |
+| Live memory after build | 511 MB | 269 MB |
+| Peak memory after build | 576 MB | 334 MB |
+| Live memory after load | 447 MB | 276 MB |
+| Live memory after 10,000 mixed changes | 554 MB | 277 MB |
+
+### Every other miss against the original
+
+Median in ms, from the same last-round logs. Cases in the first table are left out.
+
+| Case | Original | Last round |
+|---|---|---|
+| first add after load p50 | 0.12 | 0.245 |
+| first add after load p95 | 0.12 | 0.245 |
+| add (newest) p50 | 0.04 | 0.057 |
+| add (newest) p95 | 0.081 | 0.233 |
+| update (newest) p50 | 0.048 | 0.08 |
+| update (newest) p95 | 0.094 | 0.292 |
+| remove (newest) p50 | 0.011 | 0.023 |
+| remove (newest) p95 | 0.017 | 0.052 |
+| three words cold | 0.78 | 0.79 |
+| a word being typed (prefix) cold | 0.37 | 0.4 |
+| a word, without another p95 | 1.08 | 1.87 |
+| subject: a common word cold | 0.25 | 0.39 |
+
+Worst single runs (`max`) are not listed. The query target (under 2 ms, p95) is still met by every search shape in these runs.

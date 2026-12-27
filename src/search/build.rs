@@ -158,7 +158,7 @@ fn reconcile_with(
         .into_iter()
         .filter(|id| !shown.contains_key(id))
         .collect();
-    let todo: Vec<u64> = shown
+    let mut todo: Vec<u64> = shown
         .values()
         .filter(|s| built.marks.get(&s.gm_msgid) != Some(&Mark::of(s)))
         .map(|s| s.gm_msgid)
@@ -176,22 +176,31 @@ fn reconcile_with(
     // Dates first, so new mail goes straight to its place in the list.
     let old: HashMap<u64, i64> = built.index.dates().collect();
     let known: HashSet<u64> = dates.iter().map(|(t, _)| *t).collect();
-    for (thrid, date) in &dates {
-        if old.get(thrid).copied().unwrap_or(0) != *date {
-            changed = true;
-            built.index.set_thread_date(*thrid, *date);
-        }
-    }
-    for thrid in old.keys().filter(|t| !known.contains(t)) {
-        changed = true;
-        built.index.set_thread_date(*thrid, 0);
-    }
+    let mut moved: Vec<(u64, i64)> = dates
+        .iter()
+        .filter(|(thrid, date)| old.get(thrid).copied().unwrap_or(0) != *date)
+        .copied()
+        .collect();
+    let gone = old.keys().filter(|t| !known.contains(t));
+    moved.extend(gone.map(|thrid| (*thrid, 0)));
+    changed |= !moved.is_empty();
+    built.index.set_thread_dates(&moved);
+
+    // Oldest conversation first, so each new entry goes on the end of its
+    // word lists.
+    todo.sort_by_cached_key(|id| {
+        let thrid = shown[id].gm_thrid;
+        (built.index.list_key(thrid), thrid)
+    });
 
     for chunk in todo.chunks(CHUNK) {
         if progress.cancelled() {
             return Err(BuildError::Cancelled);
         }
-        let texts = store.search_texts(account_id, chunk)?;
+        let mut texts = store.search_texts(account_id, chunk)?;
+        // The store gives rows in its own order.
+        let place: HashMap<u64, usize> = chunk.iter().copied().zip(0..).collect();
+        texts.sort_by_key(|t| place.get(&t.gm_msgid).copied());
         let all_words = words_of_all(&texts, workers);
         for (text, words) in texts.iter().zip(all_words) {
             let Some(stamp) = shown.get(&text.gm_msgid) else {
@@ -219,6 +228,16 @@ pub fn load_or_build(
     let fresh = loaded.is_none();
     let mut built = loaded.unwrap_or_default();
     let changed = reconcile(store, account_id, &mut built, progress)?;
+    if fresh && !file::repack(account_id, &mut built) {
+        reconcile(store, account_id, &mut built, progress)?;
+    }
+    // Counts only: no words, nothing from any mail.
+    log::info!(
+        "search index: mails {}, distinct words {}, word record bytes {}",
+        built.index.mail_count(),
+        built.index.word_count(),
+        built.index.record_bytes()
+    );
     if let Some((path, key)) = saved
         && (fresh || changed)
         && let Err(error) = file::save(path, key, account_id, &built)
@@ -352,6 +371,55 @@ mod tests {
         assert!(!new_path(&f.idx()).exists());
     }
 
+    /// What a build and a catch-up give, against the old index fed straight
+    /// from the store.
+    #[test]
+    fn a_reconcile_gives_the_same_results_as_the_old_index() {
+        let f = fixture("reference");
+        let vocab = ["pear", "plum", "fig", "date", "lime"];
+        let put = |i: u64| {
+            let body = format!(
+                "{} {} {}",
+                vocab[i as usize % 5],
+                vocab[i as usize % 3],
+                vocab[i as usize / 7 % 5]
+            );
+            f.put(i, 1 + i * 13 % 40, "s", &body, body_state::COMPLETE);
+        };
+        let compare = |built: &Built, ids: &[u64]| {
+            let mut old = crate::search::reference::index::Index::new();
+            let stamps = f.store.search_stamps(f.account).unwrap();
+            for text in f.store.search_texts(f.account, ids).unwrap() {
+                let stamp = stamps.iter().find(|s| s.gm_msgid == text.gm_msgid);
+                old.add_mail(text.gm_msgid, stamp.unwrap().gm_thrid, mail_words(&text));
+            }
+            for (thrid, date) in f.store.thread_dates(f.account).unwrap() {
+                old.set_thread_date(thrid, date);
+            }
+            assert_eq!(built.index.all_threads(), old.all_threads());
+            for a in vocab {
+                assert_eq!(built.index.word(a), old.word(a));
+                for b in vocab {
+                    assert_eq!(built.index.all_of(&[a, b]), old.all_of(&[a, b]));
+                    assert_eq!(built.index.phrase(&[a, b]), old.phrase(&[a, b]));
+                }
+            }
+        };
+        // More than one chunk.
+        let mut ids: Vec<u64> = (1..=450).collect();
+        ids.iter().for_each(|i| put(*i));
+        let mut built = Built::default();
+        reconcile(&f.store, f.account, &mut built, &Progress::default()).unwrap();
+        compare(&built, &ids);
+
+        (451..=500).for_each(put);
+        f.store.mark_removed(f.account, &[3, 44, 450], 5).unwrap();
+        ids.extend(451..=500);
+        ids.retain(|i| ![3, 44, 450].contains(i));
+        reconcile(&f.store, f.account, &mut built, &Progress::default()).unwrap();
+        compare(&built, &ids);
+    }
+
     #[test]
     fn progress_counts_the_mails_to_do() {
         let f = fixture("progress");
@@ -362,6 +430,25 @@ mod tests {
         let mut built = Built::default();
         reconcile(&f.store, f.account, &mut built, &progress).unwrap();
         assert_eq!(progress.counts(), (5, 5));
+    }
+
+    #[test]
+    fn a_fresh_build_is_renumbered_and_still_up_to_date() {
+        let f = fixture("repack");
+        f.put(
+            1,
+            1,
+            "rare words",
+            "often often often",
+            body_state::COMPLETE,
+        );
+        f.put(2, 2, "other", &"often ".repeat(20), body_state::COMPLETE);
+        let mut built = f.run();
+        // The most used word has the first number.
+        assert_eq!(built.index.word_text(0), "often");
+        assert_eq!(built.index.phrase(&["rare", "words"]), vec![1]);
+        let again = reconcile(&f.store, f.account, &mut built, &Progress::default());
+        assert!(!again.unwrap());
     }
 
     #[test]

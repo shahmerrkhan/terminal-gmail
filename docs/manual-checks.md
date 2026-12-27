@@ -53,6 +53,10 @@ Step 20 adds offline search and a saved index file, `search.idx`, next to `mail.
 - [ ] After a session with many searches, look through `terminal-gmail.log`: no query text and no mail text, only counts, sizes and internal numbers.
 - [ ] On Linux and Mac, `search.idx` has mode 0600 (`ls -l`), the same as the other private files. The file is not readable as text (it is encrypted).
 
+### M20-C The search index counts in the log (step 20, packed word records)
+
+- [ ] After the index is built or loaded, `terminal-gmail.log` in the data folder has a line `search index: mails N, distinct words N, word record bytes N`. It holds three numbers only. Write them down. After the very first run, quit, start again and read the newest line: the numbers of words are only settled after one restart. *Affects: how much memory the word records take.*
+
 ## Rename: `tmail` to `tgm` (real machine, no Gmail needed except for the lock check)
 
 ### MR-1 (risky: two versions on one data folder) Old command removed, old background copy still reachable
