@@ -2446,8 +2446,15 @@ mod tests {
                 .unwrap();
             conn.pragma_update(None, "user_version", 12).unwrap();
         }
-        let lock = WriterLock::acquire(&dir, Who::Background).unwrap();
-        let watcher_dir = dir.clone();
+        for who in [Who::Background, Who::Watcher] {
+            an_old_copy_is_stopped(&dir, &key, who);
+        }
+    }
+
+    fn an_old_copy_is_stopped(dir: &Path, key: &DbKey, who: Who) {
+        let lock = WriterLock::acquire(dir, who).unwrap();
+        let _ = fs::remove_file(dir.join(STOP_FILE));
+        let watcher_dir = dir.to_path_buf();
         let watcher = std::thread::spawn(move || {
             // The "old copy": it ends when a stop request names its process.
             let pid = std::process::id();
@@ -2460,14 +2467,14 @@ mod tests {
             }
             false
         });
-        let said = stop_old_copy_before_upgrade(&dir, &key);
+        let said = stop_old_copy_before_upgrade(dir, key);
         assert_eq!(
             said.as_deref(),
             Some("Stopped the background copy so the database can be upgraded.")
         );
         assert!(watcher.join().unwrap());
         // `status` and `stop` work from the files and never open the database.
-        assert!(!status(&dir).is_empty());
+        assert!(!status(dir).is_empty());
     }
 
     #[test]

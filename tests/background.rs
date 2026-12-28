@@ -1128,3 +1128,25 @@ fn background_a_download_typed_by_hand_is_left_alone_until_quit_replaces_it() {
     );
     assert_eq!(holder(&folder.dir), Some(Who::Watcher));
 }
+
+#[test]
+fn background_a_lock_change_stops_the_watcher() {
+    let folder = passphrase_folder("watchlock");
+    let server = serve(0, Plan::Normal);
+    quit_window(&folder, &server, &key(), Some(PASSPHRASE));
+    assert_eq!(holder(&folder.dir), Some(Who::Watcher));
+    assert!(background::stop_before_lock_change(&folder.dir));
+    let _window = WriterLock::acquire(&folder.dir, Who::Sync).unwrap();
+}
+
+#[test]
+fn background_deleting_the_local_copy_stops_the_watcher_first() {
+    let folder = passphrase_folder("watchdelete");
+    let server = serve(0, Plan::Normal);
+    quit_window(&folder, &server, &key(), Some(PASSPHRASE));
+    assert_eq!(holder(&folder.dir), Some(Who::Watcher));
+    terminal_gmail::passlock::delete_local_copy(&folder.dir).unwrap();
+    assert_eq!(holder(&folder.dir), None);
+    assert!(matches!(probe(&folder.dir), Ok(Probe::Free)));
+    assert!(!folder.dir.join("mail.db").exists());
+}

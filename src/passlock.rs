@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use crate::lock::{Who, WriterLock};
+use crate::lock::{Probe, Who, WriterLock, probe};
 use crate::secrets::{self, AccountKey, AppPassword, DbKey, KeyStore, LockMode, Passphrase};
 use crate::store::{Store, rekey};
 
@@ -108,6 +108,15 @@ const LOCAL_COPY: [&str; 8] = [
 /// next setup (and counts against Gmail's daily limit again). Gmail is not
 /// touched. The caller asks first.
 pub fn delete_local_copy(dir: &Path) -> std::io::Result<()> {
+    // Asked at the passphrase prompt, before any window stopped a hidden copy.
+    crate::background::stop_before_lock_change(dir);
+    if let Ok(Probe::Busy(Some(holder))) = probe(dir)
+        && holder.who.is_hidden_copy()
+    {
+        return Err(std::io::Error::other(
+            "a hidden copy is still using it: run `tgm background stop`, then try again",
+        ));
+    }
     for name in LOCAL_COPY {
         match std::fs::remove_file(dir.join(name)) {
             Ok(()) => {}
