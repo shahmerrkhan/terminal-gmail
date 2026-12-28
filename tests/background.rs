@@ -1035,3 +1035,96 @@ fn background_watching_says_once_that_it_stopped_when_the_login_is_refused() {
     assert_eq!(lines.len(), 1);
     assert!(lines[0].starts_with("tgm stopped checking for mail\t"));
 }
+
+// ---------------------------------------------------------------------------
+// Handing over between the window and the watcher
+// ---------------------------------------------------------------------------
+
+fn holder(dir: &Path) -> Option<Who> {
+    match probe(dir) {
+        Ok(Probe::Busy(Some(holder))) => Some(holder.who),
+        _ => None,
+    }
+}
+
+fn quit_window(
+    folder: &Folder,
+    server: &Server,
+    key: &terminal_gmail::secrets::DbKey,
+    passphrase: Option<&str>,
+) -> background::AfterQuit {
+    let mut settings = folder.settings(server, FREE);
+    background::after_quit(&mut settings, key, passphrase)
+}
+
+#[test]
+fn background_quit_starts_the_watcher_and_opening_stops_it() {
+    let folder = keyring_folder("handover");
+    let Keyring::Folder(slots) = folder.keyring.clone() else {
+        unreachable!()
+    };
+    let server = serve(0, Plan::Normal);
+    // The key of `keyring_folder`, read the way the window reads it.
+    let hex = fs::read_to_string(slots.join("database-key")).unwrap();
+    struct Hex(String);
+    impl terminal_gmail::secrets::KeyStore for Hex {
+        fn load(&self) -> Result<Option<String>, terminal_gmail::secrets::SecretsError> {
+            Ok(Some(self.0.clone()))
+        }
+        fn save(&self, _: &str) -> Result<(), terminal_gmail::secrets::SecretsError> {
+            unreachable!()
+        }
+        fn delete(&self) -> Result<(), terminal_gmail::secrets::SecretsError> {
+            unreachable!()
+        }
+    }
+    let key = terminal_gmail::secrets::key_from_keyring(&Hex(hex)).unwrap();
+    assert_eq!(
+        quit_window(&folder, &server, &key, None),
+        background::AfterQuit::Watching(0)
+    );
+    folder.wait_for_state(State::Watching);
+    assert_eq!(holder(&folder.dir), Some(Who::Watcher));
+
+    background::stop_watcher(&folder.dir);
+    let _window = WriterLock::acquire(&folder.dir, Who::Sync).unwrap();
+}
+
+#[test]
+fn background_quit_hands_the_passphrase_to_the_watcher_by_pipe_only() {
+    let folder = passphrase_folder("handoverpass");
+    let server = serve(0, Plan::Normal);
+    assert_eq!(
+        quit_window(&folder, &server, &key(), Some(PASSPHRASE)),
+        background::AfterQuit::Watching(0)
+    );
+    let file = folder.wait_for_state(State::Watching);
+    #[cfg(target_os = "linux")]
+    {
+        let line = fs::read(format!("/proc/{}/cmdline", file.pid)).unwrap();
+        assert!(!String::from_utf8_lossy(&line).contains(PASSPHRASE));
+        // Refused to others since core dumps are off; checked if not.
+        if let Ok(env) = fs::read(format!("/proc/{}/environ", file.pid)) {
+            assert!(!String::from_utf8_lossy(&env).contains(PASSPHRASE));
+        }
+    }
+    let _ = file;
+    background::stop(&folder.dir, Duration::from_secs(30)).unwrap();
+    assert_no_secrets_in_files(&folder);
+}
+
+#[test]
+fn background_a_download_typed_by_hand_is_left_alone_until_quit_replaces_it() {
+    let folder = passphrase_folder("handoverplain");
+    let server = serve(40, Plan::Normal);
+    folder.start(&server, SLOW).unwrap();
+    folder.wait_for_state(State::Waiting);
+    background::stop_watcher(&folder.dir);
+    assert_eq!(holder(&folder.dir), Some(Who::Background));
+
+    assert_eq!(
+        quit_window(&folder, &server, &key(), Some(PASSPHRASE)),
+        background::AfterQuit::Watching(0)
+    );
+    assert_eq!(holder(&folder.dir), Some(Who::Watcher));
+}

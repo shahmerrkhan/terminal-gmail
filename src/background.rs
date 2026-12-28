@@ -436,7 +436,7 @@ fn holder_line(holder: Option<Holder>) -> String {
 pub fn status_text(file: Option<&StatusFile>, lock: &Probe, now: i64) -> String {
     let n = sync::format_count;
     match lock {
-        Probe::Busy(Some(holder)) if holder.who == Who::Background => {
+        Probe::Busy(Some(holder)) if holder.who.is_hidden_copy() => {
             let Some(file) = file.filter(|f| f.pid == holder.pid) else {
                 return format!("Running (process {}). No details yet.", holder.pid);
             };
@@ -835,7 +835,7 @@ pub fn start(settings: &Settings, input: &mut StartInput<'_>) -> Result<String, 
     // something is already running.
     match probe(dir).map_err(|e| e.to_string())? {
         Probe::Free => {}
-        Probe::Busy(Some(holder)) if holder.who == Who::Background => {
+        Probe::Busy(Some(holder)) if holder.who.is_hidden_copy() => {
             return Ok(format!(
                 "The background download is already running (process {}).",
                 holder.pid
@@ -972,7 +972,7 @@ fn check_and_spawn(
         if matches!(child.try_wait(), Ok(Some(_))) {
             // It ended without a word. The lock says why, if anyone has it.
             return Err(match probe(dir) {
-                Ok(Probe::Busy(Some(h))) if h.who == Who::Background => format!(
+                Ok(Probe::Busy(Some(h))) if h.who.is_hidden_copy() => format!(
                     "The background download is already running (process {}).",
                     h.pid
                 ),
@@ -1013,7 +1013,7 @@ pub fn stop_old_copy_before_upgrade(dir: &Path, key: &DbKey) -> Option<String> {
         return None;
     }
     match probe(dir) {
-        Ok(Probe::Busy(Some(holder))) if holder.who == Who::Background => {
+        Ok(Probe::Busy(Some(holder))) if holder.who.is_hidden_copy() => {
             match stop(dir, default_stop_wait()) {
                 Ok(_) => {
                     Some("Stopped the background copy so the database can be upgraded.".into())
@@ -1031,7 +1031,7 @@ pub fn stop_old_copy_before_upgrade(dir: &Path, key: &DbKey) -> Option<String> {
 /// by the window that opens next. `true` when one was stopped.
 pub fn stop_before_lock_change(dir: &Path) -> bool {
     match probe(dir) {
-        Ok(Probe::Busy(Some(holder))) if holder.who == Who::Background => {
+        Ok(Probe::Busy(Some(holder))) if holder.who.is_hidden_copy() => {
             stop(dir, default_stop_wait()).is_ok()
         }
         _ => false,
@@ -1047,42 +1047,62 @@ pub fn unsent_count(dir: &Path, key: &DbKey) -> Option<u32> {
     store.outbox_counts(account).ok().map(|c| c.unsent)
 }
 
-/// What happened to mail still waiting when the window was closed.
+/// What happened when the window was closed. The number is the mail still
+/// waiting to be sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outgoing {
-    Nothing,
-    /// A background copy was started and will send it, then stop.
-    Started(u32),
-    /// It could not be started; it goes out next time tgm opens.
-    NextTime(u32),
+pub enum AfterQuit {
+    /// The hidden copy is checking for new mail, and sends what waits.
+    Watching(u32),
+    /// It could not be started; mail goes out next time tgm opens.
+    NotStarted(u32),
 }
 
-/// Called after the window has ended and let go of the writer lock: if mail is
-/// still waiting, starts the hidden copy (keyring mode only: with a
-/// passphrase there is no way to hand it over without asking again).
-pub fn after_quit(dir: &Path, key: &DbKey) -> Outgoing {
-    let Some(waiting) = unsent_count(dir, key).filter(|n| *n > 0) else {
-        return Outgoing::Nothing;
-    };
-    let Ok(settings) = Settings::from_environment(dir) else {
-        return Outgoing::NextTime(waiting);
-    };
-    let mut ask = || -> Result<Option<String>, String> { Err("no terminal".into()) };
+/// `start` in watch mode. A plain download (typed by hand) is ended first:
+/// the watcher goes on with it and then stays.
+pub fn start_watch(settings: &mut Settings, input: &mut StartInput<'_>) -> Result<String, String> {
+    settings.watch = true;
+    if let Ok(Probe::Busy(Some(holder))) = probe(&settings.dir)
+        && holder.who == Who::Background
+    {
+        stop(&settings.dir, default_stop_wait())?;
+    }
+    start(settings, input)
+}
+
+/// Called after the window has ended and let go of the writer lock: starts
+/// the hidden copy in watch mode. `passphrase` is the one of this session, if
+/// there is a lock; it goes to the copy through a pipe.
+pub fn after_quit(settings: &mut Settings, key: &DbKey, passphrase: Option<&str>) -> AfterQuit {
+    let dir = settings.dir.clone();
+    let waiting = unsent_count(&dir, key).unwrap_or(0);
+    let mut give = || Ok(passphrase.map(str::to_string));
     // The window's sync thread may take a moment to let the lock go.
     for _ in 0..10 {
         let mut input = StartInput {
-            has_terminal: false,
-            read_passphrase: &mut ask,
+            has_terminal: passphrase.is_some(),
+            read_passphrase: &mut give,
         };
-        match start(&settings, &mut input) {
-            Ok(_) => return Outgoing::Started(waiting),
-            Err(_) if matches!(probe(dir), Ok(Probe::Busy(Some(h))) if h.who == Who::Sync) => {
+        match start_watch(settings, &mut input) {
+            Ok(_) => return AfterQuit::Watching(waiting),
+            Err(_) if matches!(probe(&dir), Ok(Probe::Busy(Some(h))) if h.who == Who::Sync) => {
                 std::thread::sleep(Duration::from_millis(300));
             }
             Err(_) => break,
         }
     }
-    Outgoing::NextTime(waiting)
+    AfterQuit::NotStarted(waiting)
+}
+
+/// Called when the window opens: ends a watcher, which holds the writer lock.
+/// A download typed by hand is left to finish. If the watcher is slow to end,
+/// the window waits for the lock as it does for any other run.
+pub fn stop_watcher(dir: &Path) {
+    if let Ok(Probe::Busy(Some(holder))) = probe(dir)
+        && holder.who == Who::Watcher
+        && stop(dir, default_stop_wait()).is_err()
+    {
+        log::warn!("background: could not stop the watcher");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,7 +1117,7 @@ pub fn stop(dir: &Path, wait: Duration) -> Result<String, String> {
             let _ = fs::remove_file(dir.join(STOP_FILE));
             Ok("No background download is running.".to_string())
         }
-        Probe::Busy(Some(holder)) if holder.who == Who::Background => {
+        Probe::Busy(Some(holder)) if holder.who.is_hidden_copy() => {
             request_stop(dir, holder.pid)
                 .map_err(|_| "Could not write the stop request.".to_string())?;
             let began = Instant::now();
@@ -1520,7 +1540,8 @@ pub fn run(dir: &Path, keyring: &Keyring, stdin: impl Read + Send + 'static, wat
     let pid = std::process::id();
     // The lock is the only truth. A copy that finds it taken says nothing in
     // the status file: that file belongs to the copy that holds it.
-    let lock = match WriterLock::acquire(dir, Who::Background) {
+    let who = if watch { Who::Watcher } else { Who::Background };
+    let lock = match WriterLock::acquire(dir, who) {
         Ok(lock) => lock,
         Err(_) => {
             log::warn!("background: the mailbox is in use, not starting");
@@ -2468,12 +2489,11 @@ mod tests {
     }
 
     #[test]
-    fn background_after_quit_with_nothing_waiting_does_nothing() {
-        let (dir, store, account) = exit_env("after-quit");
+    fn background_unsent_mail_is_counted_without_writing() {
+        let (dir, store, account) = exit_env("unsent");
         let key = secrets::key_from_passphrase("k").unwrap();
         drop(store);
         assert_eq!(unsent_count(&dir, &key), Some(0));
-        assert_eq!(after_quit(&dir, &key), Outgoing::Nothing);
         let store = Store::open(&dir.join("mail.db"), &key).unwrap();
         queue_one(&store, account);
         assert_eq!(unsent_count(&dir, &key), Some(1));

@@ -181,6 +181,11 @@ fn say_error(message: &str) {
     let _ = writeln!(std::io::stderr(), "{message}");
 }
 
+/// Prints a line where the terminal may be gone (`println!` would panic).
+fn say(message: &str) {
+    let _ = writeln!(std::io::stdout(), "{message}");
+}
+
 fn run(command: Command) -> ExitCode {
     let Some(dir) = data_dir() else {
         say_error("No home folder found.");
@@ -326,7 +331,7 @@ fn open_store(db_path: &Path, key: &DbKey) -> Result<Store, StoreError> {
         .parent()
         .and_then(|dir| background::stop_old_copy_before_upgrade(dir, key))
     {
-        println!("{line}");
+        say(&line);
     }
     Store::open(db_path, key)
 }
@@ -459,6 +464,7 @@ fn start(dir: &Path, restart_with: Option<Passphrase>) -> Result<Next, String> {
     if screen && !dir.join("mail.db").exists() {
         // A hidden copy of an earlier install may hold the lock: say so now,
         // not after the questions.
+        background::stop_watcher(dir);
         early_writer = Some(WriterLock::acquire(dir, Who::Sync).map_err(|e| e.to_string())?);
         match run_first_run()? {
             Some(outcome) => fresh = Some(outcome),
@@ -496,6 +502,9 @@ fn start(dir: &Path, restart_with: Option<Passphrase>) -> Result<Next, String> {
         just_logged_in = Some((outcome.address, outcome.password));
         saved = None;
     }
+    // The check for new mail holds the lock while no window is open. It is
+    // stopped only now, so a cancelled passphrase prompt leaves it running.
+    background::stop_watcher(dir);
     // One writer at a time: a Takeout import must not run while this does.
     // With a screen, a busy lock only means waiting before syncing.
     let writer = match early_writer {
@@ -804,24 +813,40 @@ fn open_screen(
     while !handle.is_finished() && std::time::Instant::now() < end {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    match result? {
+    let exit = match result {
+        Ok(exit) => exit,
+        // Drawing to a closed terminal can fail before the hang-up is read:
+        // that is closing the window.
+        #[cfg(unix)]
+        Err(_) if ui::terminal_hung_up(libc::STDIN_FILENO) => ui::Exit::Quit,
+        Err(error) => return Err(error),
+    };
+    match exit {
         ui::Exit::Quit => {
-            // The window has ended and let go of the writer lock. Mail still
-            // waiting goes out through the hidden copy, or next time tgm
-            // opens. Only a real quit: a lock change or a restart must not
-            // start a copy that would hold the database.
-            match background::after_quit(dir, &lock_key) {
-                background::Outgoing::Nothing => {}
-                background::Outgoing::Started(n) => println!(
-                    "{n} message{} still waiting to send. A background copy will send {} when you are online, then stop.",
-                    if n == 1 { " is" } else { "s are" },
-                    if n == 1 { "it" } else { "them" }
-                ),
-                background::Outgoing::NextTime(n) => println!(
-                    "{n} message{} still waiting to send. {} will go out next time you open tgm.",
-                    if n == 1 { " is" } else { "s are" },
-                    if n == 1 { "It" } else { "They" }
-                ),
+            // The window has ended and let go of the writer lock. The hidden
+            // copy sends what waits and checks for new mail. Only a real
+            // quit: a lock change or a restart must not start a copy that
+            // would hold the database.
+            let passphrase = passphrase.as_ref().map(Passphrase::expose);
+            let after = match background::Settings::from_environment(dir) {
+                Ok(mut settings) => background::after_quit(&mut settings, &lock_key, passphrase),
+                Err(_) => background::AfterQuit::NotStarted(0),
+            };
+            match after {
+                background::AfterQuit::Watching(waiting) => {
+                    if waiting > 0 {
+                        say(&format!(
+                            "{waiting} still waiting to send; it goes out when you are online."
+                        ));
+                    }
+                    say("tgm keeps checking for new mail. To stop it: tgm background stop");
+                }
+                background::AfterQuit::NotStarted(0) => {
+                    say("Could not start checking for new mail. Details are in the log file.");
+                }
+                background::AfterQuit::NotStarted(waiting) => say(&format!(
+                    "{waiting} still waiting to send; it goes out next time you open tgm."
+                )),
             }
             Ok(Next::Done)
         }
@@ -832,7 +857,7 @@ fn open_screen(
             Ok(Next::Done)
         }
         ui::Exit::Restart => {
-            println!("The new app password works and is saved.");
+            say("The new app password works and is saved.");
             Ok(Next::Restart(passphrase))
         }
         ui::Exit::Lock(change) => {
@@ -840,7 +865,7 @@ fn open_screen(
             // database a moment after the screen ends.
             std::thread::sleep(std::time::Duration::from_millis(300));
             if background::stop_before_lock_change(dir) {
-                println!("Stopped the background copy so the lock can be changed.");
+                say("Stopped the background copy so the lock can be changed.");
             }
             let database_slot = SystemKeyring::database_key();
             let app_slot = AccountKey::new(&lock_address)
@@ -861,13 +886,13 @@ fn open_screen(
                         passlock::LockChange::Change(p) => (Some(p), "The passphrase was changed."),
                         passlock::LockChange::Remove => (None, "The passphrase lock is off."),
                     };
-                    println!("{said}");
+                    say(said);
                     Ok(Next::Restart(next))
                 }
                 Err(message) => {
                     // Nothing was changed. Say why, then go back.
-                    println!("{message}");
-                    println!("Press Enter to go back.");
+                    say(&message);
+                    say("Press Enter to go back.");
                     let _ = setup::read_line("");
                     Ok(Next::Restart(passphrase))
                 }
@@ -899,13 +924,13 @@ fn replace_password(dir: &Path, address: String, key: DbKey, mode: KeyMode) -> u
 /// start`. The passphrase of this session (if there is a lock) goes to it
 /// through the pipe, never by command line or environment.
 fn hand_over_to_background(dir: &Path, passphrase: Option<&Passphrase>) -> Result<(), String> {
-    let settings = background::Settings::from_environment(dir)?;
+    let mut settings = background::Settings::from_environment(dir)?;
     let mut give = || Ok(passphrase.map(|p| p.expose().to_string()));
     let mut input = background::StartInput {
         has_terminal: true,
         read_passphrase: &mut give,
     };
-    println!("{}", background::start(&settings, &mut input)?);
+    say(&background::start_watch(&mut settings, &mut input)?);
     Ok(())
 }
 

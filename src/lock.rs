@@ -34,6 +34,8 @@ pub enum Who {
     Import,
     /// `tgm background run`: the hidden copy that downloads with no window.
     Background,
+    /// The hidden copy in watch mode, started by closing the window.
+    Watcher,
 }
 
 impl Who {
@@ -43,6 +45,7 @@ impl Who {
             Self::Watch => "watch",
             Self::Import => "import",
             Self::Background => "background",
+            Self::Watcher => "watcher",
         }
     }
 
@@ -53,7 +56,13 @@ impl Who {
             Self::Watch => "`tgm watch`",
             Self::Import => "A Takeout import",
             Self::Background => "The background download",
+            Self::Watcher => "tgm's check for new mail",
         }
+    }
+
+    /// Is it a hidden copy, which `tgm background stop` ends?
+    pub fn is_hidden_copy(self) -> bool {
+        matches!(self, Self::Background | Self::Watcher)
     }
 }
 
@@ -96,6 +105,12 @@ impl std::fmt::Display for LockError {
                 h.who.name(),
                 h.pid
             ),
+            Some(h) if h.who == Who::Watcher => write!(
+                f,
+                "{} (process {}) is using the mailbox. To stop it, run: tgm background stop",
+                h.who.name(),
+                h.pid
+            ),
             _ => {
                 match holder {
                     Some(h) => write!(f, "{} (process {})", h.who.name(), h.pid)?,
@@ -125,9 +140,15 @@ fn read_holder(dir: &Path) -> Option<Holder> {
         .ok()?;
     let (pid, word) = text.trim().split_once(' ')?;
     let pid: u32 = pid.parse().ok().filter(|p| *p > 1)?;
-    let who = [Who::Sync, Who::Watch, Who::Import, Who::Background]
-        .into_iter()
-        .find(|w| w.word() == word)?;
+    let who = [
+        Who::Sync,
+        Who::Watch,
+        Who::Import,
+        Who::Background,
+        Who::Watcher,
+    ]
+    .into_iter()
+    .find(|w| w.word() == word)?;
     // `None`: that process is gone (only Linux can tell).
     let suspended = crate::platform::holder_is_stopped(pid)?;
     Some(Holder {
@@ -233,6 +254,17 @@ mod tests {
             }),
         }
         .to_string()
+    }
+
+    #[test]
+    fn lock_the_watcher_says_how_to_stop_it() {
+        for asker in [Who::Import, Who::Watch, Who::Sync] {
+            let text = busy(asker, Who::Watcher, false);
+            assert!(
+                text.ends_with("To stop it, run: tgm background stop"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
