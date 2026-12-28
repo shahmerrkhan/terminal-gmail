@@ -142,7 +142,7 @@ impl Tally {
     /// to go by.
     pub fn opened_share(&self) -> Option<f64> {
         let total = self.opened + self.put_away;
-        (total > 0.0).then(|| self.opened / total)
+        (total > 0.0).then_some(self.opened / total)
     }
 }
 
