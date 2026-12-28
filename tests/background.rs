@@ -229,6 +229,7 @@ impl Folder {
             keyring: self.keyring.clone(),
             env,
             wait: Duration::from_secs(30),
+            watch: false,
         }
     }
 
@@ -717,7 +718,7 @@ fn background_a_cancelled_prompt_starts_nothing() {
 #[test]
 fn background_a_copy_that_gets_no_passphrase_ends_with_a_word() {
     let folder = passphrase_folder("nopass");
-    let end = background::run(&folder.dir, &Keyring::Missing, std::io::empty());
+    let end = background::run(&folder.dir, &Keyring::Missing, std::io::empty(), false);
     assert_eq!(end, background::End::Error(ErrorWord::NoPassphrase));
     let file = folder.status().unwrap();
     assert_eq!(file.state, State::Error);
@@ -895,4 +896,257 @@ fn background_the_help_names_the_commands_and_hides_the_hidden_one() {
     assert!(text.contains("tgm background start|stop|status"), "{text}");
     assert!(text.contains("background start"), "{text}");
     assert!(!text.contains("background run"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// Watch mode (notifications)
+// ---------------------------------------------------------------------------
+
+/// A keyring folder whose focus view shows the fake's sender, and a place for
+/// the popups that is not inside it.
+fn watched_folder(name: &str) -> (Folder, PathBuf) {
+    let folder = keyring_folder(name);
+    let Keyring::Folder(slots) = &folder.keyring else {
+        unreachable!()
+    };
+    let hex = fs::read_to_string(slots.join("database-key")).unwrap();
+    struct Hex(String);
+    impl terminal_gmail::secrets::KeyStore for Hex {
+        fn load(&self) -> Result<Option<String>, terminal_gmail::secrets::SecretsError> {
+            Ok(Some(self.0.clone()))
+        }
+        fn save(&self, _: &str) -> Result<(), terminal_gmail::secrets::SecretsError> {
+            unreachable!()
+        }
+        fn delete(&self) -> Result<(), terminal_gmail::secrets::SecretsError> {
+            unreachable!()
+        }
+    }
+    let key = terminal_gmail::secrets::key_from_keyring(&Hex(hex)).unwrap();
+    let store = Store::open(&folder.dir.join("mail.db"), &key).unwrap();
+    let account = store.ensure_account(ADDRESS).unwrap();
+    store
+        .focus_add_address(account, "sender@example.test")
+        .unwrap();
+    drop(store);
+    let popups = temp_dir(&format!("{name}-popups")).join("popups");
+    (folder, popups)
+}
+
+fn start_watching(folder: &Folder, server: &Server, popups: &Path) -> Result<String, String> {
+    let mut settings = folder.settings(server, FREE);
+    settings.watch = true;
+    let file = popups.to_str().unwrap().to_string();
+    settings
+        .env
+        .push((terminal_gmail::notify::TEST_FILE_VAR.to_string(), file));
+    let mut ask = || Err("nothing to ask".to_string());
+    let mut input = StartInput {
+        has_terminal: false,
+        read_passphrase: &mut ask,
+    };
+    background::start(&settings, &mut input)
+}
+
+/// Waits until `count` popups are written, and gives their lines.
+fn wait_for_popups(popups: &Path, count: usize) -> Vec<String> {
+    let began = Instant::now();
+    loop {
+        let text = fs::read_to_string(popups).unwrap_or_default();
+        if text.matches('\n').count() >= count {
+            return text.lines().map(str::to_string).collect();
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(90),
+            "timed out waiting for {count} popups"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// One unread email arrives in the inbox, dated now.
+fn new_in_inbox(state: &mut GmailState) -> u64 {
+    let id = state.arrive(1)[0];
+    let mail = state.messages.iter_mut().find(|m| m.msg_id == id).unwrap();
+    mail.in_inbox = true;
+    mail.internal_date = chrono::Utc::now()
+        .format("%d-%b-%Y %H:%M:%S +0000")
+        .to_string();
+    id
+}
+
+#[test]
+fn background_watching_shows_one_popup_per_new_mail_also_after_a_cut_line() {
+    let (folder, popups) = watched_folder("watch");
+    let server = serve(0, Plan::Normal);
+    start_watching(&folder, &server, &popups).unwrap();
+    folder.wait_for_state(State::Watching);
+
+    let first = {
+        let mut state = server.state.lock().unwrap();
+        let id = new_in_inbox(&mut state);
+        let count = state.all_mail_count();
+        state.push_line(&format!("* {count} EXISTS"));
+        id
+    };
+    assert_eq!(
+        wait_for_popups(&popups, 1),
+        [format!("Sender\tSubject {first}")]
+    );
+
+    let second = {
+        let mut state = server.state.lock().unwrap();
+        state.drop_connections();
+        new_in_inbox(&mut state)
+    };
+    assert_eq!(
+        wait_for_popups(&popups, 2),
+        [
+            format!("Sender\tSubject {first}"),
+            format!("Sender\tSubject {second}")
+        ]
+    );
+    // It stays: the download being done does not end it.
+    folder.wait_for_state(State::Watching);
+    assert!(background::status(&folder.dir).starts_with("Watching for new mail"));
+
+    let began = Instant::now();
+    background::stop(&folder.dir, Duration::from_secs(30)).unwrap();
+    assert!(matches!(probe(&folder.dir), Ok(Probe::Free)));
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert_eq!(folder.status().unwrap().state, State::Stopped);
+    for (name, bytes) in folder.side_files() {
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("Subject "), "mail text in {name}");
+        assert!(!text.contains("sender@example.test"), "a sender in {name}");
+    }
+}
+
+#[test]
+fn background_watching_says_once_that_it_stopped_when_the_login_is_refused() {
+    let (folder, popups) = watched_folder("watchrefused");
+    let server = serve(0, Plan::RefuseLogin);
+    // `start` may or may not hear of it before it returns.
+    let _ = start_watching(&folder, &server, &popups);
+    let file = folder.wait_for_state(State::Error);
+    folder.wait_until_free();
+    assert_eq!(file.error, Some(ErrorWord::LoginRefused));
+    let lines = wait_for_popups(&popups, 1);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].starts_with("tgm stopped checking for mail\t"));
+}
+
+// ---------------------------------------------------------------------------
+// Handing over between the window and the watcher
+// ---------------------------------------------------------------------------
+
+fn holder(dir: &Path) -> Option<Who> {
+    match probe(dir) {
+        Ok(Probe::Busy(Some(holder))) => Some(holder.who),
+        _ => None,
+    }
+}
+
+fn quit_window(
+    folder: &Folder,
+    server: &Server,
+    key: &terminal_gmail::secrets::DbKey,
+    passphrase: Option<&str>,
+) -> background::AfterQuit {
+    let mut settings = folder.settings(server, FREE);
+    background::after_quit(&mut settings, key, passphrase)
+}
+
+#[test]
+fn background_quit_starts_the_watcher_and_opening_stops_it() {
+    let folder = keyring_folder("handover");
+    let Keyring::Folder(slots) = folder.keyring.clone() else {
+        unreachable!()
+    };
+    let server = serve(0, Plan::Normal);
+    // The key of `keyring_folder`, read the way the window reads it.
+    let hex = fs::read_to_string(slots.join("database-key")).unwrap();
+    struct Hex(String);
+    impl terminal_gmail::secrets::KeyStore for Hex {
+        fn load(&self) -> Result<Option<String>, terminal_gmail::secrets::SecretsError> {
+            Ok(Some(self.0.clone()))
+        }
+        fn save(&self, _: &str) -> Result<(), terminal_gmail::secrets::SecretsError> {
+            unreachable!()
+        }
+        fn delete(&self) -> Result<(), terminal_gmail::secrets::SecretsError> {
+            unreachable!()
+        }
+    }
+    let key = terminal_gmail::secrets::key_from_keyring(&Hex(hex)).unwrap();
+    assert_eq!(
+        quit_window(&folder, &server, &key, None),
+        background::AfterQuit::Watching(0)
+    );
+    folder.wait_for_state(State::Watching);
+    assert_eq!(holder(&folder.dir), Some(Who::Watcher));
+
+    background::stop_watcher(&folder.dir);
+    let _window = WriterLock::acquire(&folder.dir, Who::Sync).unwrap();
+}
+
+#[test]
+fn background_quit_hands_the_passphrase_to_the_watcher_by_pipe_only() {
+    let folder = passphrase_folder("handoverpass");
+    let server = serve(0, Plan::Normal);
+    assert_eq!(
+        quit_window(&folder, &server, &key(), Some(PASSPHRASE)),
+        background::AfterQuit::Watching(0)
+    );
+    let file = folder.wait_for_state(State::Watching);
+    #[cfg(target_os = "linux")]
+    {
+        let line = fs::read(format!("/proc/{}/cmdline", file.pid)).unwrap();
+        assert!(!String::from_utf8_lossy(&line).contains(PASSPHRASE));
+        // Refused to others since core dumps are off; checked if not.
+        if let Ok(env) = fs::read(format!("/proc/{}/environ", file.pid)) {
+            assert!(!String::from_utf8_lossy(&env).contains(PASSPHRASE));
+        }
+    }
+    let _ = file;
+    background::stop(&folder.dir, Duration::from_secs(30)).unwrap();
+    assert_no_secrets_in_files(&folder);
+}
+
+#[test]
+fn background_a_download_typed_by_hand_is_left_alone_until_quit_replaces_it() {
+    let folder = passphrase_folder("handoverplain");
+    let server = serve(40, Plan::Normal);
+    folder.start(&server, SLOW).unwrap();
+    folder.wait_for_state(State::Waiting);
+    background::stop_watcher(&folder.dir);
+    assert_eq!(holder(&folder.dir), Some(Who::Background));
+
+    assert_eq!(
+        quit_window(&folder, &server, &key(), Some(PASSPHRASE)),
+        background::AfterQuit::Watching(0)
+    );
+    assert_eq!(holder(&folder.dir), Some(Who::Watcher));
+}
+
+#[test]
+fn background_a_lock_change_stops_the_watcher() {
+    let folder = passphrase_folder("watchlock");
+    let server = serve(0, Plan::Normal);
+    quit_window(&folder, &server, &key(), Some(PASSPHRASE));
+    assert_eq!(holder(&folder.dir), Some(Who::Watcher));
+    assert!(background::stop_before_lock_change(&folder.dir));
+    let _window = WriterLock::acquire(&folder.dir, Who::Sync).unwrap();
+}
+
+#[test]
+fn background_deleting_the_local_copy_stops_the_watcher_first() {
+    let folder = passphrase_folder("watchdelete");
+    let server = serve(0, Plan::Normal);
+    quit_window(&folder, &server, &key(), Some(PASSPHRASE));
+    assert_eq!(holder(&folder.dir), Some(Who::Watcher));
+    terminal_gmail::passlock::delete_local_copy(&folder.dir).unwrap();
+    assert_eq!(holder(&folder.dir), None);
+    assert!(matches!(probe(&folder.dir), Ok(Probe::Free)));
+    assert!(!folder.dir.join("mail.db").exists());
 }

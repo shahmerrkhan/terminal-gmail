@@ -13,6 +13,7 @@ pub mod import;
 pub mod lock;
 pub mod logging;
 pub mod mime;
+pub mod notify;
 pub mod passlock;
 pub mod platform;
 pub mod render;

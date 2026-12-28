@@ -32,12 +32,15 @@ use async_imap::Session;
 use crate::imap::ImapError;
 use crate::imap::connect::{ByteCounter, GmailStream, Secure, connect_gmail_counted, logout};
 use crate::lock::{Holder, LockError, Probe, Who, WriterLock, probe};
+use crate::notify::{self, Picker, Popup};
 use crate::secrets::{self, AccountKey, AppPassword, DbKey, KeyStore, SecretsError, SystemKeyring};
 use crate::store::{Store, StoreError};
 use crate::sync::budget::{Limits, SystemClock, WaitReason, format_clock, format_wait};
 use crate::sync::outbox::{Settings as OutboxSettings, Worker as OutboxWorker};
 use crate::sync::runner::Control;
-use crate::sync::{self, Pacing, Progress, Reconnect, SyncError, Wait};
+use crate::sync::{
+    self, IdleConfig, Pacing, Progress, Reconnect, SyncError, Wait, WatchError, WatchEvent,
+};
 
 /// What the hidden copy is doing, for `status`.
 pub const STATUS_FILE: &str = "background.status";
@@ -57,6 +60,8 @@ const POLL: Duration = if cfg!(debug_assertions) {
 } else {
     Duration::from_secs(1)
 };
+/// In watch mode a check runs this often even if Gmail pushes nothing.
+const WATCH_TIMER: Duration = Duration::from_secs(30);
 /// Longest status or stop file that is read.
 const SMALL_FILE_MAX: u64 = 4096;
 /// Windows can refuse a rename over a file that is being scanned or read.
@@ -85,6 +90,8 @@ pub enum State {
     /// Sending the person's mail (the first download is done).
     Sending,
     Waiting,
+    /// Watch mode: connected (or trying to be), for notifications.
+    Watching,
     Finished,
     Stopped,
     Error,
@@ -97,6 +104,7 @@ impl State {
             Self::Downloading => "downloading",
             Self::Sending => "sending",
             Self::Waiting => "waiting",
+            Self::Watching => "watching",
             Self::Finished => "finished",
             Self::Stopped => "stopped",
             Self::Error => "error",
@@ -109,6 +117,7 @@ impl State {
             Self::Downloading,
             Self::Sending,
             Self::Waiting,
+            Self::Watching,
             Self::Finished,
             Self::Stopped,
             Self::Error,
@@ -121,7 +130,7 @@ impl State {
     fn is_active(self) -> bool {
         matches!(
             self,
-            Self::Starting | Self::Downloading | Self::Sending | Self::Waiting
+            Self::Starting | Self::Downloading | Self::Sending | Self::Waiting | Self::Watching
         )
     }
 }
@@ -427,7 +436,7 @@ fn holder_line(holder: Option<Holder>) -> String {
 pub fn status_text(file: Option<&StatusFile>, lock: &Probe, now: i64) -> String {
     let n = sync::format_count;
     match lock {
-        Probe::Busy(Some(holder)) if holder.who == Who::Background => {
+        Probe::Busy(Some(holder)) if holder.who.is_hidden_copy() => {
             let Some(file) = file.filter(|f| f.pid == holder.pid) else {
                 return format!("Running (process {}). No details yet.", holder.pid);
             };
@@ -446,6 +455,10 @@ pub fn status_text(file: Option<&StatusFile>, lock: &Probe, now: i64) -> String 
             let text = match (file.state, file.retry_at) {
                 (State::Starting, _) => format!("Starting (process {}).", holder.pid),
                 (State::Sending, _) => format!("Sending: {} unsent.", n(file.unsent)),
+                (State::Watching, _) => format!(
+                    "Watching for new mail (process {}). Stop it with `tgm background stop`.",
+                    holder.pid
+                ),
                 (State::Waiting, Some(until)) if until > now => {
                     let why = match file.why {
                         Some(WaitWhy::Offline) => "no connection to Gmail",
@@ -795,6 +808,9 @@ pub struct Settings {
     pub env: Vec<(String, String)>,
     /// How long to wait for the copy's first word.
     pub wait: Duration,
+    /// Stay after the download and show notifications (a closed window).
+    /// `tgm background start` typed by hand does not.
+    pub watch: bool,
 }
 
 impl Settings {
@@ -806,6 +822,7 @@ impl Settings {
             keyring: Keyring::from_environment(),
             env: Vec::new(),
             wait: START_WAIT,
+            watch: false,
         })
     }
 }
@@ -818,7 +835,7 @@ pub fn start(settings: &Settings, input: &mut StartInput<'_>) -> Result<String, 
     // something is already running.
     match probe(dir).map_err(|e| e.to_string())? {
         Probe::Free => {}
-        Probe::Busy(Some(holder)) if holder.who == Who::Background => {
+        Probe::Busy(Some(holder)) if holder.who.is_hidden_copy() => {
             return Ok(format!(
                 "The background download is already running (process {}).",
                 holder.pid
@@ -906,6 +923,7 @@ fn check_and_spawn(
     let mut command = Command::new(&settings.exe);
     command
         .args(["background", "run"])
+        .args(settings.watch.then_some("watch"))
         .env("TERMINAL_GMAIL_DATA_DIR", dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -954,7 +972,7 @@ fn check_and_spawn(
         if matches!(child.try_wait(), Ok(Some(_))) {
             // It ended without a word. The lock says why, if anyone has it.
             return Err(match probe(dir) {
-                Ok(Probe::Busy(Some(h))) if h.who == Who::Background => format!(
+                Ok(Probe::Busy(Some(h))) if h.who.is_hidden_copy() => format!(
                     "The background download is already running (process {}).",
                     h.pid
                 ),
@@ -995,7 +1013,7 @@ pub fn stop_old_copy_before_upgrade(dir: &Path, key: &DbKey) -> Option<String> {
         return None;
     }
     match probe(dir) {
-        Ok(Probe::Busy(Some(holder))) if holder.who == Who::Background => {
+        Ok(Probe::Busy(Some(holder))) if holder.who.is_hidden_copy() => {
             match stop(dir, default_stop_wait()) {
                 Ok(_) => {
                     Some("Stopped the background copy so the database can be upgraded.".into())
@@ -1013,7 +1031,7 @@ pub fn stop_old_copy_before_upgrade(dir: &Path, key: &DbKey) -> Option<String> {
 /// by the window that opens next. `true` when one was stopped.
 pub fn stop_before_lock_change(dir: &Path) -> bool {
     match probe(dir) {
-        Ok(Probe::Busy(Some(holder))) if holder.who == Who::Background => {
+        Ok(Probe::Busy(Some(holder))) if holder.who.is_hidden_copy() => {
             stop(dir, default_stop_wait()).is_ok()
         }
         _ => false,
@@ -1029,42 +1047,62 @@ pub fn unsent_count(dir: &Path, key: &DbKey) -> Option<u32> {
     store.outbox_counts(account).ok().map(|c| c.unsent)
 }
 
-/// What happened to mail still waiting when the window was closed.
+/// What happened when the window was closed. The number is the mail still
+/// waiting to be sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outgoing {
-    Nothing,
-    /// A background copy was started and will send it, then stop.
-    Started(u32),
-    /// It could not be started; it goes out next time tgm opens.
-    NextTime(u32),
+pub enum AfterQuit {
+    /// The hidden copy is checking for new mail, and sends what waits.
+    Watching(u32),
+    /// It could not be started; mail goes out next time tgm opens.
+    NotStarted(u32),
 }
 
-/// Called after the window has ended and let go of the writer lock: if mail is
-/// still waiting, starts the hidden copy (keyring mode only: with a
-/// passphrase there is no way to hand it over without asking again).
-pub fn after_quit(dir: &Path, key: &DbKey) -> Outgoing {
-    let Some(waiting) = unsent_count(dir, key).filter(|n| *n > 0) else {
-        return Outgoing::Nothing;
-    };
-    let Ok(settings) = Settings::from_environment(dir) else {
-        return Outgoing::NextTime(waiting);
-    };
-    let mut ask = || -> Result<Option<String>, String> { Err("no terminal".into()) };
+/// `start` in watch mode. A plain download (typed by hand) is ended first:
+/// the watcher goes on with it and then stays.
+pub fn start_watch(settings: &mut Settings, input: &mut StartInput<'_>) -> Result<String, String> {
+    settings.watch = true;
+    if let Ok(Probe::Busy(Some(holder))) = probe(&settings.dir)
+        && holder.who == Who::Background
+    {
+        stop(&settings.dir, default_stop_wait())?;
+    }
+    start(settings, input)
+}
+
+/// Called after the window has ended and let go of the writer lock: starts
+/// the hidden copy in watch mode. `passphrase` is the one of this session, if
+/// there is a lock; it goes to the copy through a pipe.
+pub fn after_quit(settings: &mut Settings, key: &DbKey, passphrase: Option<&str>) -> AfterQuit {
+    let dir = settings.dir.clone();
+    let waiting = unsent_count(&dir, key).unwrap_or(0);
+    let mut give = || Ok(passphrase.map(str::to_string));
     // The window's sync thread may take a moment to let the lock go.
     for _ in 0..10 {
         let mut input = StartInput {
-            has_terminal: false,
-            read_passphrase: &mut ask,
+            has_terminal: passphrase.is_some(),
+            read_passphrase: &mut give,
         };
-        match start(&settings, &mut input) {
-            Ok(_) => return Outgoing::Started(waiting),
-            Err(_) if matches!(probe(dir), Ok(Probe::Busy(Some(h))) if h.who == Who::Sync) => {
+        match start_watch(settings, &mut input) {
+            Ok(_) => return AfterQuit::Watching(waiting),
+            Err(_) if matches!(probe(&dir), Ok(Probe::Busy(Some(h))) if h.who == Who::Sync) => {
                 std::thread::sleep(Duration::from_millis(300));
             }
             Err(_) => break,
         }
     }
-    Outgoing::NextTime(waiting)
+    AfterQuit::NotStarted(waiting)
+}
+
+/// Called when the window opens: ends a watcher, which holds the writer lock.
+/// A download typed by hand is left to finish. If the watcher is slow to end,
+/// the window waits for the lock as it does for any other run.
+pub fn stop_watcher(dir: &Path) {
+    if let Ok(Probe::Busy(Some(holder))) = probe(dir)
+        && holder.who == Who::Watcher
+        && stop(dir, default_stop_wait()).is_err()
+    {
+        log::warn!("background: could not stop the watcher");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1079,7 +1117,7 @@ pub fn stop(dir: &Path, wait: Duration) -> Result<String, String> {
             let _ = fs::remove_file(dir.join(STOP_FILE));
             Ok("No background download is running.".to_string())
         }
-        Probe::Busy(Some(holder)) if holder.who == Who::Background => {
+        Probe::Busy(Some(holder)) if holder.who.is_hidden_copy() => {
             request_stop(dir, holder.pid)
                 .map_err(|_| "Could not write the stop request.".to_string())?;
             let began = Instant::now();
@@ -1179,6 +1217,8 @@ struct Reporter<'a> {
     total: Cell<u32>,
     unsent: Cell<u32>,
     held: Cell<u32>,
+    /// Watch mode, past the first download.
+    watching: Cell<bool>,
 }
 
 impl Reporter<'_> {
@@ -1228,7 +1268,9 @@ impl Reporter<'_> {
         let changed = self.unsent.get() != unsent || self.held.get() != held;
         self.unsent.set(unsent);
         self.held.set(held);
-        if alone && changed {
+        if self.watching.get() && changed {
+            self.write(State::Watching, None, None, None);
+        } else if alone && changed {
             self.write(State::Sending, None, None, None);
         }
     }
@@ -1486,14 +1528,20 @@ fn gmail_connector(
 /// `tgm background run`: the hidden copy. Takes the lock, opens the real
 /// database, downloads until the first download is complete, a stop is asked
 /// for, or something ends it. Writes its status as it goes and its last word
-/// before it lets go of the lock.
+/// before it lets go of the lock. With `watch` it does not end after the
+/// download: it keeps checking and shows notifications.
 ///
 /// `stdin` is where a passphrase arrives, in passphrase mode only.
-pub fn run(dir: &Path, keyring: &Keyring, stdin: impl Read + Send + 'static) -> End {
+pub fn run(dir: &Path, keyring: &Keyring, stdin: impl Read + Send + 'static, watch: bool) -> End {
+    // A copy that can live for days must not leave its memory in a file.
+    if watch {
+        crate::platform::no_core_dump();
+    }
     let pid = std::process::id();
     // The lock is the only truth. A copy that finds it taken says nothing in
     // the status file: that file belongs to the copy that holds it.
-    let lock = match WriterLock::acquire(dir, Who::Background) {
+    let who = if watch { Who::Watcher } else { Who::Background };
+    let lock = match WriterLock::acquire(dir, who) {
         Ok(lock) => lock,
         Err(_) => {
             log::warn!("background: the mailbox is in use, not starting");
@@ -1507,11 +1555,12 @@ pub fn run(dir: &Path, keyring: &Keyring, stdin: impl Read + Send + 'static) -> 
         total: Cell::new(0),
         unsent: Cell::new(0),
         held: Cell::new(0),
+        watching: Cell::new(false),
     };
     report.write(State::Starting, None, None, None);
     log::info!("background: started, process {pid}");
     let mut lock = Some(lock);
-    let end = run_locked(dir, keyring, stdin, &report, &mut lock);
+    let end = run_locked(dir, keyring, stdin, &report, &mut lock, watch);
     // The last word goes in before the lock is let go, so whoever sees the
     // lock free also sees how it ended.
     report.end(end);
@@ -1527,6 +1576,7 @@ fn run_locked(
     stdin: impl Read + Send + 'static,
     report: &Reporter<'_>,
     lock: &mut Option<WriterLock>,
+    watch: bool,
 ) -> End {
     let limits = match Limits::from_environment() {
         Ok(limits) => limits,
@@ -1627,6 +1677,7 @@ fn run_locked(
             login,
             download_done,
             lock,
+            watch,
         ));
     }
     let login = (address.clone(), password.clone());
@@ -1642,6 +1693,7 @@ fn run_locked(
         login,
         download_done,
         lock,
+        watch,
     ))
 }
 
@@ -1687,7 +1739,8 @@ fn may_exit(
 /// The first download (unless it is done) and the sending of the person's
 /// mail, side by side. The copy ends when the download has finished and
 /// nothing is left to send, when it is stopped, or after a day of mail that
-/// keeps failing (which stays queued).
+/// keeps failing (which stays queued). With `watch` it stays until it is
+/// stopped or cannot go on.
 #[allow(clippy::too_many_arguments)]
 async fn work<S: Secure>(
     dir: &Path,
@@ -1700,8 +1753,23 @@ async fn work<S: Secure>(
     login: (String, AppPassword),
     download_done: bool,
     lock: &mut Option<WriterLock>,
+    watch: bool,
 ) -> End {
     let pid = report.pid;
+    // Started before anything is fetched: what is stored now is old.
+    let notices = if watch {
+        let reader = Store::open_reader(&dir.join("mail.db"), key);
+        let picker = reader.and_then(|reader| {
+            let picker = Picker::start(&reader, account_id, unix_now())?;
+            Ok((reader, picker))
+        });
+        match picker {
+            Ok(found) => Some(found),
+            Err(_) => return End::Error(ErrorWord::Other),
+        }
+    } else {
+        None
+    };
     let sender_store = match Store::open(&dir.join("mail.db"), key) {
         Ok(store) => store,
         Err(_) => return End::Error(ErrorWord::Other),
@@ -1743,7 +1811,7 @@ async fn work<S: Secure>(
                 counts.held + counts.maybe_sent,
                 download_done,
             );
-            if worker.should_give_up() {
+            if !watch && worker.should_give_up() {
                 log::warn!("background: mail kept failing for a day, giving up");
                 return End::Error(ErrorWord::SendGaveUp);
             }
@@ -1751,6 +1819,27 @@ async fn work<S: Secure>(
         }
     };
     let finishing = async {
+        if let Some((reader, picker)) = notices {
+            let end = keep_watching(
+                dir,
+                store,
+                &reader,
+                picker,
+                account_id,
+                limits,
+                report,
+                connect,
+                download_done,
+            )
+            .await;
+            if end == End::Error(ErrorWord::LoginRefused) {
+                notify::show(&Popup {
+                    title: "tgm stopped checking for mail".into(),
+                    body: "Gmail refused the login. Open tgm to log in again.".into(),
+                });
+            }
+            return end;
+        }
         let end = if download_done {
             End::Finished
         } else {
@@ -1780,6 +1869,109 @@ async fn work<S: Secure>(
     tokio::select! {
         end = finishing => end,
         end = sending => end,
+    }
+}
+
+/// Watch mode: the first download if it is not done, then one connection in
+/// IDLE, with a popup for new mail in the focus view after each check.
+#[allow(clippy::too_many_arguments)]
+async fn keep_watching<S: Secure>(
+    dir: &Path,
+    store: &Store,
+    reader: &Store,
+    mut picker: Picker,
+    account_id: i64,
+    limits: Limits,
+    report: &Reporter<'_>,
+    connect: impl Fn(ByteCounter) -> Connecting<S> + Clone + 'static,
+    mut download_done: bool,
+) -> End {
+    let pid = report.pid;
+    let mut backoff = Backoff::new();
+    let never = Cell::new(false);
+    let config = IdleConfig::with_timer(WATCH_TIMER);
+    loop {
+        if !download_done {
+            let again = connect.clone();
+            let end = drive(dir, store, account_id, limits.clone(), report, again).await;
+            if end != End::Finished {
+                return end;
+            }
+            download_done = true;
+        }
+        report.watching.set(true);
+        report.write(State::Watching, None, None, None);
+        let counter = ByteCounter::new();
+        let budget =
+            sync::budget::Budget::new(store, account_id, limits.clone(), Arc::new(SystemClock));
+        let again = connect.clone();
+        let counted = counter.clone();
+        let mut pacing = Pacing::new(
+            budget,
+            counter.clone(),
+            |wait: &Wait| report.waiting(wait),
+            move || -> Reconnect<'_, S> {
+                let fresh = again(counted.clone());
+                Box::pin(async move { fresh.await.ok() })
+            },
+        );
+        let fresh = connect.clone();
+        let counted = counter.clone();
+        let passed = Cell::new(false);
+        let on_event = |event| match event {
+            WatchEvent::Pass { .. } => {
+                passed.set(true);
+                report.write(State::Watching, None, None, None);
+                match picker.pick(reader, unix_now()) {
+                    // On a thread of its own: a slow notification service
+                    // must not hold up the connection.
+                    Ok(Some(popup)) => drop(std::thread::spawn(move || notify::show(&popup))),
+                    Ok(None) => {}
+                    Err(_) => log::warn!("notify: could not look for new mail"),
+                }
+            }
+            WatchEvent::Idling => report.write(State::Watching, None, None, None),
+            WatchEvent::Retrying { after } => report.offline(after.as_secs()),
+            WatchEvent::ConnectionLost | WatchEvent::Reconnected => {}
+        };
+        let mut session = None;
+        let ended = tokio::select! {
+            result = sync::watch(
+                &mut session,
+                store,
+                account_id,
+                &mut pacing,
+                &config,
+                move || fresh(counted.clone()),
+                on_event,
+            ) => result,
+            _ = interrupted(dir, pid, &never) => return End::Stopped,
+        };
+        let error = match ended {
+            Ok(()) => return End::Error(ErrorWord::Other),
+            Err(WatchError::Login(_)) => return End::Error(ErrorWord::LoginRefused),
+            Err(WatchError::Sync(error)) => error,
+        };
+        let word = error_word_for(&error);
+        log::warn!("background: watching ended with {word:?}");
+        match error {
+            SyncError::Store(_) | SyncError::NoAllMail | SyncError::NoChangeNumber => {
+                return End::Error(word);
+            }
+            SyncError::FirstDownloadUnfinished => download_done = false,
+            SyncError::Connection
+            | SyncError::IncompleteListing
+            | SyncError::ServerStopped
+            | SyncError::MailboxReset => {}
+        }
+        if passed.get() {
+            backoff.reset();
+        }
+        let seconds = backoff.next_wait();
+        report.offline(seconds);
+        if pause(dir, pid, seconds).await {
+            return End::Stopped;
+        }
     }
 }
 
@@ -2254,8 +2446,15 @@ mod tests {
                 .unwrap();
             conn.pragma_update(None, "user_version", 12).unwrap();
         }
-        let lock = WriterLock::acquire(&dir, Who::Background).unwrap();
-        let watcher_dir = dir.clone();
+        for who in [Who::Background, Who::Watcher] {
+            an_old_copy_is_stopped(&dir, &key, who);
+        }
+    }
+
+    fn an_old_copy_is_stopped(dir: &Path, key: &DbKey, who: Who) {
+        let lock = WriterLock::acquire(dir, who).unwrap();
+        let _ = fs::remove_file(dir.join(STOP_FILE));
+        let watcher_dir = dir.to_path_buf();
         let watcher = std::thread::spawn(move || {
             // The "old copy": it ends when a stop request names its process.
             let pid = std::process::id();
@@ -2268,14 +2467,14 @@ mod tests {
             }
             false
         });
-        let said = stop_old_copy_before_upgrade(&dir, &key);
+        let said = stop_old_copy_before_upgrade(dir, key);
         assert_eq!(
             said.as_deref(),
             Some("Stopped the background copy so the database can be upgraded.")
         );
         assert!(watcher.join().unwrap());
         // `status` and `stop` work from the files and never open the database.
-        assert!(!status(&dir).is_empty());
+        assert!(!status(dir).is_empty());
     }
 
     #[test]
@@ -2297,12 +2496,11 @@ mod tests {
     }
 
     #[test]
-    fn background_after_quit_with_nothing_waiting_does_nothing() {
-        let (dir, store, account) = exit_env("after-quit");
+    fn background_unsent_mail_is_counted_without_writing() {
+        let (dir, store, account) = exit_env("unsent");
         let key = secrets::key_from_passphrase("k").unwrap();
         drop(store);
         assert_eq!(unsent_count(&dir, &key), Some(0));
-        assert_eq!(after_quit(&dir, &key), Outgoing::Nothing);
         let store = Store::open(&dir.join("mail.db"), &key).unwrap();
         queue_one(&store, account);
         assert_eq!(unsent_count(&dir, &key), Some(1));

@@ -87,6 +87,8 @@ pub fn assess(file: Option<&StatusFile>, lock: &Probe) -> Option<Kind> {
         // The hidden copy was sending mail (step 19). The window sends what is
         // left itself and the Outbox screen shows it: not a download problem.
         State::Sending => None,
+        // Only kept for notifications: nothing waits for it to run.
+        State::Watching => None,
         State::Starting | State::Downloading | State::Waiting => Some(Kind::NotRunning),
         State::Error => match file.error.unwrap_or(ErrorWord::Other) {
             ErrorWord::LoginRefused => Some(Kind::LoginRefused),
