@@ -31,7 +31,7 @@ https://github.com/user-attachments/assets/e5499f3b-7ae2-42a0-9477-337ad12b8f2b
 
 ## Not there yet
 
-Mail is not kept up to date while the app is closed after the first download. The background download ends when the first download is complete.
+Notifications only run after you have opened tgm once since the computer started: it does not start at login.
 
 ## Install
 
@@ -199,6 +199,22 @@ In the writing screen: `Tab` moves between the fields, `Ctrl-S` sends, `Esc` sav
 - **Bcc** addresses are only used to deliver the message; they are never written into the message itself.
 - Drafts stay on your computer. They are not saved to Gmail's Drafts folder and do not show on your phone.
 
+## Notifications
+
+When you close tgm (with `q`, with `b` on the loading page, or by closing the terminal), a hidden copy of it stays and checks for new mail. New mail that lands in the [Focus view](#focus-view) shows as a desktop popup with the sender and the subject. Several at once, for example after the computer slept, show as one "N new emails" popup. Other mail shows nothing.
+
+- Popups only come while tgm is closed. Opening tgm stops the hidden copy first.
+- `tgm background stop` turns it off until you next open and close tgm. `tgm background status` says what it is doing.
+- It does not start at login. After a restart, nothing checks until you have opened and closed tgm once.
+- Mail that was already saved when you closed tgm gets no popup.
+- With a passphrase lock, the passphrase is handed to the hidden copy through a private pipe. The copy can then run for days: another program running as you could read its memory on Mac and Windows. On Linux it is closed to other programs and writes no core dump.
+- It downloads new mail all day, within the same daily limit as the window.
+- If Gmail refuses the login, you get one "stopped checking" popup and it ends.
+- While it runs, `tgm watch`, `tgm import` and `tgm diagnose` are refused. Stop it first.
+- **Linux** needs a notification service (every common desktop has one; a bare window manager may not).
+- **Mac:** popups come from "Script Editor", which may need permission in System Settings, Notifications. Sender and subject are visible in the process list for the moment the popup is sent.
+- **Windows:** popups come from "Windows PowerShell". Some terminals end the hidden copy when they close. Stop it before replacing `tgm.exe` with a newer one.
+
 ## Download with the window closed
 
 A big mailbox takes days to download, because Gmail only lets about 2,000 MB through per day. You do not have to keep a tgm window open for that. Run:
@@ -220,7 +236,7 @@ Good to know:
 - **Closing the terminal does not end it. `tgm background stop` does.** Logging out, shutting down or restarting the computer does end it (it does not start by itself again): run `start` again and it carries on.
 - **Open `tgm` while it runs** and the window says so: it shows what is saved so far, and your changes (read, archive, trash) are saved and go out after the download ends. Only one program writes to your mail at a time. To use the window fully, run `tgm background stop` first.
 - **With a system keyring** (Mac, Windows, most Linux desktops) it needs nothing from you. **Without one** (for example a bare Linux server), `start` asks for your passphrase once, hidden, and hands it to the hidden copy through a private pipe. The passphrase never goes in the command line, an environment variable, a file or the log. It stays in the memory of the hidden copy until that copy ends, which can be days: the same as an open window today. It is never kept on disk. After it ends, the next `start` asks again.
-- It is not a service: it is not started after a login or a restart, and it is not the live watcher for new mail. Use the window or `tgm watch` for that.
+- It is not a service: it is not started after a login or a restart. A copy started by `start` shows no popups and ends when the download is complete. Closing the window replaces it with the one that does (see "Notifications").
 - If Gmail refuses the saved login, or the disk is full, it ends and `tgm background status` says why. It does not try again by itself in those cases. If the connection drops or the computer sleeps, it reconnects by itself, waiting a little longer each time.
 - **On Windows**, file permissions are not enforced the way they are on Linux and Mac: the small status files and the log rely on your Windows account's own protection of your user folder (the same as the attachment copies below). Also, some terminals and remote logins (Windows Terminal, ssh) can end the hidden copy when they close; if so, run `start` again.
 

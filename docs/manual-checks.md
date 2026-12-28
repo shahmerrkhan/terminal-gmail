@@ -2,6 +2,44 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## Desktop notifications (real Gmail, real machines)
+
+**None of these has been run.** The automated tests use a fake Gmail and write popups to a file. Write down counts and system wording only, never mail text, a password or a passphrase. Risky ones first; each says which part of the build it checks. Add the sender you use for testing to your Focus addresses first.
+
+### MN-1 (risky: a hidden copy logs in to your real Gmail and stays) Popup on a real mailbox
+
+- [ ] Not run. Open tgm, then quit with `q`. It says it keeps checking. `tgm background status` says it is watching.
+- [ ] Not run. From another account, send one mail that lands in Focus. One popup with the sender and subject comes within a minute. A mail that does not land in Focus gives none. *Affects: watch mode, picking new mail.*
+- [ ] Not run. Open tgm: the hidden copy is gone (`tgm background status`), the window syncs as usual, and no popup comes while it is open. *Affects: hand-over on open.*
+- [ ] Not run. Quit, then `tgm background stop`. No popup for the next mail.
+
+### MN-2 (risky: the passphrase stays in a hidden program for days) Passphrase lock
+
+- [ ] Not run. With the lock on, quit. It starts watching without asking again. `ps -ef` shows no passphrase. *Affects: hand-over on close.*
+- [ ] Not run. Linux: `cat /proc/<pid>/environ` of the hidden copy is refused. *Affects: no core dumps.*
+
+### MN-3 (risky: Gmail's daily limit and a real connection for a whole day) Sleep and wifi
+
+- [ ] Not run. Leave it watching. Close the laptop for an hour, get several Focus mails meanwhile, open it: one "N new emails" popup. Repeat with wifi off and on. On Windows note how late it is. *Affects: reconnecting.*
+- [ ] Not run. After a day, the log shows no errors in a loop and the download limit is not reached.
+
+### MN-4 (risky: changes the app password) Login refused
+
+- [ ] Not run. While it watches, revoke the app password. One "tgm stopped checking" popup, then `tgm background status` says why. *Affects: the stopped popup.*
+
+### MN-5 Closing the window in every way (each system)
+
+- [ ] Not run. `q`; `b` on the loading page; closing the terminal window. Each leaves a watching copy, and nothing crashes. *Affects: the window's own open and close code, which no automated test runs.*
+- [ ] Not run. At the passphrase prompt, cancel: an earlier watcher keeps running.
+
+### MN-6 The popups themselves (each system)
+
+- [ ] Not run. Linux (GNOME, KDE): a subject with `<b>`, `&`, quotes and `$(x)` shows as typed.
+- [ ] Not run. Mac: the popup shows (note any permission question from "Script Editor"). A sender starting with `-` shows.
+- [ ] Not run. Windows: the toast shows with non-English text intact, and no console window flashes.
+- [ ] Not run. Linux without a notification service: no popup, one log line, it keeps running.
+- [ ] Not run. Linux: log out and in. Note whether the copy still runs.
+
 ## Focus view (real Gmail, real machines)
 
 The focus view upgrades the real database to version 14. **None of these checks has been run.** Use the throwaway account and other addresses of yours that it has never replied to or starred (B, C, D, E and F here). Use each in one check only, or clear the app's data between checks. Write down counts only, never mail text, other people's addresses, a password or a passphrase. Risky ones first; each says which part of the build it checks.
