@@ -63,19 +63,50 @@ pub struct InboxMail {
     pub from: String,
 }
 
+/// One stored email, for the habits. Also those archived or deleted since.
+pub struct HistoryMail<'a> {
+    pub gm_msgid: u64,
+    pub gm_thrid: u64,
+    pub date: i64,
+    /// With the changes that are still queued.
+    pub flags: i64,
+    pub body_state: i64,
+    pub labels: &'a str,
+    /// As stored: `Name <address>`.
+    pub from: &'a str,
+    pub subject: &'a str,
+}
+
+/// The headers that say which email answers which.
+pub struct AnswerHeaders {
+    pub gm_msgid: u64,
+    pub message_id: String,
+    pub in_reply_to: String,
+}
+
 /// The number a [`Did`] is stored as. Never change one: they are on disk.
 fn number(did: Did) -> i64 {
     match did {
         Did::Opened => 1,
         Did::PutAway => 2,
         Did::Passed => 3,
+        Did::MarkedRead => 4,
+        Did::MarkedUnread => 5,
+        Did::Spam => 6,
     }
 }
 
 fn from_number(kind: i64) -> Option<Did> {
-    [Did::Opened, Did::PutAway, Did::Passed]
-        .into_iter()
-        .find(|did| number(*did) == kind)
+    [
+        Did::Opened,
+        Did::PutAway,
+        Did::Passed,
+        Did::MarkedRead,
+        Did::MarkedUnread,
+        Did::Spam,
+    ]
+    .into_iter()
+    .find(|did| number(*did) == kind)
 }
 
 /// A conversation whose row was looked at and not opened.
@@ -100,7 +131,7 @@ pub struct Waiting {
 
 impl Store {
     /// Writes down what was done with these emails. The first time of a day
-    /// is kept.
+    /// is kept, but the last one of marking read or unread.
     pub fn focus_record(
         &self,
         account_id: i64,
@@ -152,26 +183,33 @@ impl Store {
     /// The queued changes that `z` could take back now. Read it before the
     /// undo, for [`Store::focus_take_back`] after it.
     pub fn focus_waiting(&self, account_id: i64, now: i64) -> Result<Vec<Waiting>, StoreError> {
-        // Kinds: 1 read (opening queues it), 3 archive, 4 trash, 5 spam.
+        // Kinds: 1 read or unread, 3 archive, 4 trash, 5 spam. Marking read
+        // is queued by opening and by the key, so either is looked for.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, gm_msgid, kind, ready_at FROM actions
+            "SELECT id, gm_msgid, kind, ready_at, value FROM actions
               WHERE account_id = ?1 AND failed = 0
-                AND (kind IN (3, 4, 5) OR (kind = 1 AND value = 1))
+                AND kind IN (1, 3, 4, 5)
                 AND (ready_at >= ?2 OR held = 1 OR refusals >= ?3)",
         )?;
-        let rows = stmt.query_map(params![account_id, now, MARK_AFTER], |row| {
-            Ok(Waiting {
-                action: row.get(0)?,
-                gm_msgid: row.get(1)?,
-                did: if row.get::<_, i64>(2)? == 1 {
-                    Did::Opened
-                } else {
-                    Did::PutAway
-                },
-                at: row.get::<_, i64>(3)? - HOLD_SECS,
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut rows = stmt.query(params![account_id, now, MARK_AFTER])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let dids: &[Did] = match (row.get::<_, i64>(2)?, row.get::<_, i64>(4)?) {
+                (1, 1) => &[Did::Opened, Did::MarkedRead],
+                (1, _) => &[Did::MarkedUnread],
+                (5, _) => &[Did::Spam],
+                _ => &[Did::PutAway],
+            };
+            for &did in dids {
+                out.push(Waiting {
+                    action: row.get(0)?,
+                    gm_msgid: row.get(1)?,
+                    did,
+                    at: row.get::<_, i64>(3)? - HOLD_SECS,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Removes what was written down for the changes of `before` that are no
@@ -214,6 +252,80 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Gives every stored email to `each`, one conversation after another.
+    pub fn focus_history(
+        &self,
+        account_id: i64,
+        mut each: impl FnMut(HistoryMail<'_>),
+    ) -> Result<(), StoreError> {
+        // All of it is in the index, so no mail text is read.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT gm_msgid, gm_thrid, coalesce(internal_date, 0),
+                    (flags | pending_set) & ~pending_clear, body_state,
+                    labels, from_addr, subject
+               FROM messages INDEXED BY messages_for_threads
+              WHERE account_id = ?1 ORDER BY gm_thrid",
+        )?;
+        let mut rows = stmt.query([account_id])?;
+        while let Some(row) = rows.next()? {
+            let ids = (
+                gmail_id_from_i64(row.get(0)?),
+                gmail_id_from_i64(row.get(1)?),
+            );
+            let (Some(gm_msgid), Some(gm_thrid)) = ids else {
+                continue;
+            };
+            let text = |at| row.get_ref(at)?.as_str().map_err(rusqlite::Error::from);
+            each(HistoryMail {
+                gm_msgid,
+                gm_thrid,
+                date: row.get(2)?,
+                flags: row.get(3)?,
+                body_state: row.get(4)?,
+                labels: text(5)?,
+                from: text(6)?,
+                subject: text(7)?,
+            });
+        }
+        Ok(())
+    }
+
+    /// The headers of a conversation that say which email answers which.
+    pub fn focus_answer_headers(
+        &self,
+        account_id: i64,
+        gm_thrid: u64,
+    ) -> Result<Vec<AnswerHeaders>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT gm_msgid, message_id_header, in_reply_to FROM messages
+              WHERE account_id = ?1 AND gm_thrid = ?2",
+        )?;
+        let mut out = Vec::new();
+        let Ok(thread) = gmail_id_to_i64(gm_thrid) else {
+            return Ok(out);
+        };
+        let mut rows = stmt.query(params![account_id, thread])?;
+        while let Some(row) = rows.next()? {
+            if let Some(gm_msgid) = gmail_id_from_i64(row.get(0)?) {
+                out.push(AnswerHeaders {
+                    gm_msgid,
+                    message_id: row.get(1)?,
+                    in_reply_to: row.get(2)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The account's own address.
+    pub fn focus_own_address(&self, account_id: i64) -> Result<String, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT email FROM accounts WHERE id = ?1")?;
+        let email: String = stmt.query_row([account_id], |row| row.get(0))?;
+        Ok(clean_address(&email))
     }
 
     /// Every email shown in the inbox, newest first.
@@ -411,11 +523,17 @@ fn insert_action(
     day: i64,
     at: i64,
 ) -> Result<(), StoreError> {
-    tx.prepare_cached(
+    // Which of the two marks was last decides, so they keep the last time.
+    let sql = if matches!(did, Did::MarkedRead | Did::MarkedUnread) {
+        "INSERT INTO focus_actions (account_id, gm_msgid, kind, day, at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (account_id, gm_msgid, kind, day) DO UPDATE SET at = max(at, excluded.at)"
+    } else {
         "INSERT OR IGNORE INTO focus_actions (account_id, gm_msgid, kind, day, at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?
-    .execute(params![account_id, gm_msgid, number(did), day, at])?;
+         VALUES (?1, ?2, ?3, ?4, ?5)"
+    };
+    tx.prepare_cached(sql)?
+        .execute(params![account_id, gm_msgid, number(did), day, at])?;
     Ok(())
 }
 

@@ -1,7 +1,8 @@
 //! The focus view's list, worked out on a thread of its own so the screen
 //! never waits for it. The thread has its own read-only connection. It keeps
-//! what it decided for each email in memory, so only new or changed mail is
-//! read again, or everything when the rules change.
+//! what the rules say about each email in memory, so only new or changed mail
+//! is read again, or everything when the rules change. Habits are counted
+//! again at each look, from what the index holds (no mail text).
 //!
 //! The screen asks for a look ([`FocusHandle::look`]) whenever it reads its
 //! list again. A look at a database that did not change costs nothing. Rules
@@ -11,8 +12,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use crate::focus::{Decision, History, Mail, Reason, decide};
-use crate::store::focus::{InboxMail, SavedRules};
+use crate::focus::common::{Words, is_stop_word};
+use crate::focus::habits::{Did, Outcome, Record, Sender, outcome};
+use crate::focus::rules::Match;
+use crate::focus::{History, Mail, Reason, settle, stored_address};
+use crate::search::words::words;
+use crate::store::focus::{HistoryMail, InboxMail, SavedRules};
+use crate::store::messages::flag;
 use crate::store::{Store, StoreError};
 
 /// How many emails are read from the store at a time.
@@ -125,11 +131,13 @@ impl FocusHandle {
         Some(match *found.reasons.get(&thread)? {
             Reason::GoldAddress => "You added this address".into(),
             Reason::Set(at) => format!("Set: {}", found.sets.get(at)?),
-            Reason::SenderHabit => "You usually open this sender".into(),
-            Reason::SubjectHabit => "You usually open mail like this".into(),
+            Reason::Answered => "You replied to this sender or starred their mail".into(),
+            Reason::UsuallyOpened => "You usually open this sender".into(),
+            Reason::Words => "You usually open mail like this".into(),
             Reason::BlockedButUnclear => "A set matches, but so does its blocked word".into(),
+            Reason::Unclear => "You know this sender, and nothing says to hide them".into(),
             // These hide.
-            Reason::FirstTimeSender | Reason::NothingMatches => return None,
+            Reason::Spam | Reason::UsuallyPutAway | Reason::NewSender => return None,
         })
     }
 
@@ -140,7 +148,7 @@ impl FocusHandle {
             Some(found) if found.no_rules => {
                 "No focus rules yet. Press S, then f, to add your first one.".into()
             }
-            Some(_) => "Nothing in your inbox matches your focus rules.".into(),
+            Some(_) => "Nothing in your inbox matches your rules or habits.".into(),
             None if s.failed => "Could not work out the focus list.".into(),
             None => {
                 let (done, total) = s.progress;
@@ -180,19 +188,64 @@ impl From<StoreError> for Stop {
     }
 }
 
-/// One email's decision, and what it was made from.
-struct Decided {
+/// What the rules say about one email, and what that was made from.
+struct Checked {
     mark: (u64, i64, bool),
-    decision: Decision,
+    found: Match,
+}
+
+/// What the habits need of one email. Senders and words are kept as numbers.
+struct Known {
+    body_state: i64,
+    sender: u32,
+    /// The different words of the subject that can say something.
+    words: Box<[u32]>,
+}
+
+/// Gives each text a number of its own.
+#[derive(Default)]
+struct Numbers(HashMap<String, u32>);
+
+impl Numbers {
+    fn of(&mut self, text: String) -> u32 {
+        let next = u32::try_from(self.0.len()).unwrap_or(u32::MAX);
+        *self.0.entry(text).or_insert(next)
+    }
+}
+
+/// One email of a conversation, while the habits are counted.
+struct Entry {
+    id: u64,
+    date: i64,
+    flags: i64,
+    sender: u32,
+    own: bool,
+}
+
+/// The habits as of one look.
+#[derive(Default)]
+struct Habits {
+    senders: HashMap<u32, Sender>,
+    words: Words,
 }
 
 /// What the thread remembers between looks.
 #[derive(Default)]
 struct Engine {
-    /// The database's change counter at the last finished look.
-    seen: Option<i64>,
+    /// The database's change counter at the last finished look, and the day:
+    /// habits fade even when nothing changes.
+    seen: Option<(i64, i64)>,
     rules: SavedRules,
-    decided: HashMap<u64, Decided>,
+    checked: HashMap<u64, Checked>,
+    known: HashMap<u64, Known>,
+    numbers: Numbers,
+    /// For a conversation the owner wrote in: how many emails it had, and
+    /// which of them answer one of the owner's.
+    answers: HashMap<u64, (usize, Vec<u64>)>,
+}
+
+fn is_label(label: &str, name: &str) -> bool {
+    label.trim_start_matches('\\') == name && label.starts_with('\\')
 }
 
 fn mark(mail: &InboxMail) -> (u64, i64, bool) {
@@ -206,28 +259,27 @@ impl Engine {
         &mut self,
         store: &Store,
         account_id: i64,
+        now: i64,
         progress: &dyn Fn(usize, usize) -> bool,
     ) -> Result<Option<Found>, Stop> {
         // Read first: what changes during the look is seen at the next one.
-        let version = store.data_version()?;
+        let version = (store.data_version()?, now.div_euclid(86_400));
         if self.seen == Some(version) {
             return Ok(None);
         }
         let saved = store.focus_rules(account_id)?;
         if saved != self.rules {
-            self.decided.clear();
+            self.checked.clear();
             self.rules = saved;
         }
         let (rules, places) = self.rules.compile();
         let inbox = store.focus_inbox(account_id)?;
         let here: HashSet<u64> = inbox.iter().map(|m| m.gm_msgid).collect();
-        self.decided.retain(|id, _| here.contains(id));
+        self.checked.retain(|id, _| here.contains(id));
 
-        // Habits are recorded but not used yet, so nothing is known here.
-        let history = History::default();
         let mut to_read: Vec<&InboxMail> = Vec::new();
         for mail in &inbox {
-            let known = self.decided.get(&mail.gm_msgid);
+            let known = self.checked.get(&mail.gm_msgid);
             if known.is_some_and(|d| d.mark == mark(mail)) {
                 continue;
             }
@@ -236,10 +288,8 @@ impl Engine {
                 to_read.push(mail);
                 continue;
             }
-            let decision = decide(&rules, &short, &history);
-            let mark = mark(mail);
-            self.decided
-                .insert(mail.gm_msgid, Decided { mark, decision });
+            let (mark, found) = (mark(mail), rules.check(&short));
+            self.checked.insert(mail.gm_msgid, Checked { mark, found });
         }
         for (at, chunk) in to_read.chunks(CHUNK).enumerate() {
             if !progress(at * CHUNK, to_read.len()) {
@@ -255,20 +305,31 @@ impl Engine {
                     &text.body_html,
                 );
                 if let Some(&mark) = marks.get(&text.gm_msgid) {
-                    let decision = decide(&rules, &mail, &history);
-                    self.decided
-                        .insert(text.gm_msgid, Decided { mark, decision });
+                    let found = rules.check(&mail);
+                    self.checked.insert(text.gm_msgid, Checked { mark, found });
                 }
             }
         }
 
+        let habits = self.learn(store, account_id, now)?;
         let mut reasons = HashMap::new();
         // Oldest first, so the newest email that shows has the last word.
         for mail in inbox.iter().rev() {
-            if let Some(d) = self.decided.get(&mail.gm_msgid)
-                && d.decision.show
-            {
-                reasons.insert(mail.gm_thrid, d.decision.reason);
+            let Some(checked) = self.checked.get(&mail.gm_msgid) else {
+                continue;
+            };
+            let mut history = History {
+                now,
+                ..History::default()
+            };
+            if let Some(known) = self.known.get(&mail.gm_msgid) {
+                let sender = habits.senders.get(&known.sender);
+                history.sender = sender.copied().unwrap_or_default();
+                history.words = habits.words.lean(&known.words);
+            }
+            let decision = settle(checked.found, &history);
+            if decision.show {
+                reasons.insert(mail.gm_thrid, decision.reason);
             }
         }
         let sets = places
@@ -282,6 +343,134 @@ impl Engine {
             no_rules: self.rules.is_empty(),
         }))
     }
+
+    /// Counts what was done with all stored mail, old mail too: replies,
+    /// stars and read marks come from the mail, the rest was written down.
+    fn learn(&mut self, store: &Store, account_id: i64, now: i64) -> Result<Habits, StoreError> {
+        let own_address = store.focus_own_address(account_id)?;
+        let records = store.focus_records(account_id)?;
+        let mut threads: Vec<(u64, Vec<Entry>)> = Vec::new();
+        store.focus_history(account_id, |mail| {
+            let draft = mail.labels.lines().any(|l| is_label(l, "Draft"));
+            if draft || mail.flags & flag::DRAFT != 0 {
+                return;
+            }
+            let sender = self.know(&mail);
+            let own_label = mail.labels.lines().any(|l| is_label(l, "Sent"));
+            let entry = Entry {
+                id: mail.gm_msgid,
+                date: mail.date,
+                flags: mail.flags,
+                sender,
+                own: own_label || stored_address(mail.from) == own_address,
+            };
+            match threads.last_mut() {
+                Some((thread, entries)) if *thread == mail.gm_thrid => entries.push(entry),
+                _ => threads.push((mail.gm_thrid, vec![entry])),
+            }
+        })?;
+
+        let mut habits = Habits::default();
+        for (thread, entries) in &mut threads {
+            entries.sort_unstable_by_key(|e| (e.date, e.id));
+            // Whom the owner replied to: the last to write before them.
+            let mut before = None;
+            for entry in entries.iter() {
+                if !entry.own {
+                    before = Some(entry.sender);
+                    let records = records.get(&entry.id).map_or(&[][..], Vec::as_slice);
+                    self.count(entry, records, now, &mut habits);
+                } else if let Some(sender) = before {
+                    let sender = habits.senders.entry(sender).or_default();
+                    sender.add_answer(entry.date);
+                }
+            }
+            // Who answered an email of the owner's.
+            let mixed = before.is_some() && entries.iter().any(|e| e.own);
+            if !mixed {
+                continue;
+            }
+            let answers = match self.answers.get(thread) {
+                Some((count, answers)) if *count == entries.len() => answers,
+                _ => {
+                    let found = answers_in(store, account_id, *thread, entries)?;
+                    self.answers.insert(*thread, (entries.len(), found));
+                    &self.answers[thread].1
+                }
+            };
+            for entry in entries.iter().filter(|e| answers.contains(&e.id)) {
+                let sender = habits.senders.entry(entry.sender).or_default();
+                sender.add_answer(entry.date);
+            }
+        }
+        Ok(habits)
+    }
+
+    /// Keeps the sender and the words of an email. Gives the sender.
+    fn know(&mut self, mail: &HistoryMail<'_>) -> u32 {
+        if let Some(known) = self.known.get(&mail.gm_msgid)
+            && known.body_state == mail.body_state
+        {
+            return known.sender;
+        }
+        let sender = self.numbers.of(stored_address(mail.from));
+        let mut subject: Vec<u32> = words(mail.subject)
+            .into_iter()
+            .filter(|word| !is_stop_word(word))
+            .map(|word| self.numbers.of(word))
+            .collect();
+        subject.sort_unstable();
+        subject.dedup();
+        let known = Known {
+            body_state: mail.body_state,
+            sender,
+            words: subject.into(),
+        };
+        self.known.insert(mail.gm_msgid, known);
+        sender
+    }
+
+    /// Counts one received email for its sender and its words.
+    fn count(&self, entry: &Entry, records: &[Record], now: i64, habits: &mut Habits) {
+        let read = (entry.flags & flag::SEEN != 0).then_some(entry.date);
+        let done: Option<(Outcome, i64)> = outcome(records, read);
+        if let Some(known) = self.known.get(&entry.id) {
+            habits.words.add(&known.words, done, now);
+        }
+        let sender = habits.senders.entry(entry.sender).or_default();
+        if let Some((outcome, at)) = done {
+            sender.add(outcome, at, now);
+        }
+        if entry.flags & flag::FLAGGED != 0 {
+            sender.add_answer(entry.date);
+        }
+        if records.iter().any(|r| r.did == Did::Spam) {
+            sender.mark_spam();
+        }
+    }
+}
+
+/// The received emails that answer one of the owner's.
+fn answers_in(
+    store: &Store,
+    account_id: i64,
+    thread: u64,
+    entries: &[Entry],
+) -> Result<Vec<u64>, StoreError> {
+    let own: HashSet<u64> = entries.iter().filter(|e| e.own).map(|e| e.id).collect();
+    let headers = store.focus_answer_headers(account_id, thread)?;
+    let sent: HashSet<&str> = headers
+        .iter()
+        .filter(|h| own.contains(&h.gm_msgid))
+        .map(|h| h.message_id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    Ok(headers
+        .iter()
+        .filter(|h| !own.contains(&h.gm_msgid))
+        .filter(|h| h.in_reply_to.split_whitespace().any(|id| sent.contains(id)))
+        .map(|h| h.gm_msgid)
+        .collect())
 }
 
 /// The thread. Dropping it ends the thread and waits for it, so its database
@@ -353,7 +542,8 @@ fn work(shared: &FocusHandle, store: &Store, account_id: i64) {
             s.progress = (done, total);
             !s.quit
         };
-        let result = engine.look(store, account_id, &progress);
+        let now = chrono::Utc::now().timestamp();
+        let result = engine.look(store, account_id, now, &progress);
         let mut s = shared.lock();
         match result {
             Ok(Some(found)) => {
@@ -385,6 +575,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
+    const NOW: i64 = 1_800_000_000;
     const INBOX: &str = "\\\\Inbox";
 
     struct World {
@@ -451,7 +642,7 @@ mod tests {
                 true
             };
             let found = engine
-                .look(&self.reader, self.account, &progress)
+                .look(&self.reader, self.account, NOW, &progress)
                 .unwrap()?;
             let mut shown: Vec<u64> = found.reasons.into_keys().collect();
             shown.sort_unstable();
@@ -536,12 +727,34 @@ mod tests {
     }
 
     #[test]
+    fn focus_a_new_day_is_worked_out_again() {
+        let w = world("day");
+        // Answered 60 days before `NOW`, and put away three times since.
+        let mut mails = vec![mail(1, 10, "sam@example.test", "one", "")];
+        mails[0].internal_date = Some(NOW - 60 * 86_400);
+        mails[0].flags = flag::FLAGGED;
+        mails.extend((2..=4).map(|id| mail(id, id, "sam@example.test", "two", "")));
+        w.save(&mails);
+        w.writer
+            .focus_record(w.account, Did::PutAway, &[2, 3, 4], 1, NOW)
+            .unwrap();
+        let mut engine = Engine::default();
+        let mut shown = |now| {
+            let found = engine.look(&w.reader, w.account, now, &|_, _| true);
+            found.unwrap().map(|found| found.reasons.len())
+        };
+        assert_eq!(shown(NOW), Some(4));
+        assert_eq!(shown(NOW), None);
+        assert_eq!(shown(NOW + 86_400), Some(0));
+    }
+
+    #[test]
     fn focus_a_look_stops_when_the_screen_ends() {
         let w = world("stop");
         w.add_set(&["invoice"], &[]);
         w.save(&[mail(1, 10, "a@example.test", "invoice", "")]);
         let mut engine = Engine::default();
-        let stopped = engine.look(&w.reader, w.account, &|_, _| false);
+        let stopped = engine.look(&w.reader, w.account, NOW, &|_, _| false);
         assert!(matches!(stopped, Err(Stop::Quit)));
         // A look that was cut short is done again.
         assert_eq!(w.look(&mut engine), Some((vec![10], 1)));

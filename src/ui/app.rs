@@ -1673,45 +1673,42 @@ impl App {
         }
     }
 
-    /// Queues what a key or button asks for. `false`: nothing to change.
+    /// Queues what a key or button asks for, and gives the messages it is
+    /// for. `None`: nothing to change.
     fn queue_change(
         &mut self,
         thread: u64,
         command: Command,
         now: i64,
         src: &dyn RowSource,
-    ) -> bool {
+    ) -> Option<Vec<u64>> {
         let result = src.conversation(thread).and_then(|heads| {
             let (change, messages) = actions::targets(command, &heads);
             if messages.is_empty() {
                 return Ok(None);
             }
             src.queue(&messages, change.clone(), now, !self.can_send)?;
-            // The same time as the queued change, so an undo finds it.
-            if matches!(change, Change::Archive | Change::Trash | Change::Spam) {
-                Self::record(Did::PutAway, &messages, now, src);
-            }
-            Ok(Some(change))
+            Ok(Some((change, messages)))
         });
         match result {
-            Ok(Some(change)) => {
+            Ok(Some((change, messages))) => {
                 self.hint = Some(if self.can_send {
                     actions::done_words(&change).into()
                 } else {
                     actions::SAVED_FOR_LATER.into()
                 });
-                true
+                Some(messages)
             }
             Ok(None) => {
                 if command == Command::Archive {
                     self.hint = Some(actions::NOT_IN_INBOX.into());
                 }
-                false
+                None
             }
             Err(error) => {
                 log::error!("ui: could not queue a change: {error}");
                 self.hint = Some(actions::NOT_QUEUED.into());
-                false
+                None
             }
         }
     }
@@ -1724,8 +1721,21 @@ impl App {
         let Some(thread) = self.target_thread() else {
             return;
         };
-        if !self.queue_change(thread, command, self.clock.now(), src) {
+        let now = self.clock.now();
+        let Some(messages) = self.queue_change(thread, command, now, src) else {
             return;
+        };
+        let did = match command {
+            Command::Archive | Command::Trash => Some(Did::PutAway),
+            Command::Spam => Some(Did::Spam),
+            // So it is not taken for a read on another device.
+            Command::Read => Some(Did::MarkedRead),
+            Command::Unread => Some(Did::MarkedUnread),
+            Command::Star | Command::Restore => None,
+        };
+        if let Some(did) = did {
+            // The same time as the queued change, so an undo finds it.
+            Self::record(did, &messages, now, src);
         }
         // Back to the list, on the next conversation.
         let leaves = self.reader.is_some()
@@ -2230,7 +2240,7 @@ impl App {
                 } else {
                     Self::record(Did::Opened, &opened, now, src);
                     // Opening marks the whole conversation read.
-                    if self.queue_change(id, Command::Read, now, src) {
+                    if self.queue_change(id, Command::Read, now, src).is_some() {
                         self.refresh(src);
                     }
                 }

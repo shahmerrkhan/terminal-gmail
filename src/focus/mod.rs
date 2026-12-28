@@ -1,12 +1,14 @@
-//! Focus view: which inbox mail matters while coding. This step holds only the
-//! decision for one email, from the owner's rules and habits. No screen or
-//! database code, and nothing here logs: rules, habits and mail are private.
+//! Focus view: which inbox mail matters while coding. The decision for one
+//! email, from the owner's rules and habits. No screen or database code, and
+//! nothing here logs: rules, habits and mail are private.
 
+pub mod common;
 pub mod habits;
 pub mod rules;
 
 use crate::search::words::{body_words, words};
-use habits::{Lean, Tally};
+use common::Lean;
+use habits::{Says, Sender};
 use rules::{Match, Rules, clean_address};
 
 /// One email, with its text already split into words.
@@ -32,10 +34,7 @@ impl Mail {
 
     /// `from` is a sender as stored: `Name <address>`, or only an address.
     pub fn from_stored(from: &str, subject: &str, text: &str, html: &str) -> Mail {
-        let (name, address) = match (from.rfind('<'), from.rfind('>')) {
-            (Some(l), Some(r)) if l < r => (&from[..l], &from[l + 1..r]),
-            _ => ("", from),
-        };
+        let (name, address) = split_sender(from);
         Mail::new(address, name, subject, text, html)
     }
 
@@ -49,35 +48,54 @@ impl Mail {
     }
 }
 
-/// What is known about the sender and subject from earlier mail.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct History {
-    /// This is the first email from this address.
-    pub first_time: bool,
-    /// What the owner did with this sender's emails.
-    pub sender: Tally,
-    /// What the owner did with emails that have the same subject words.
-    pub subject: Tally,
+fn split_sender(from: &str) -> (&str, &str) {
+    match (from.rfind('<'), from.rfind('>')) {
+        (Some(l), Some(r)) if l < r => (&from[..l], &from[l + 1..r]),
+        _ => ("", from),
+    }
 }
 
-/// Why an email is shown or hidden.
+/// The address of a sender as stored, ready to compare.
+pub fn stored_address(from: &str) -> String {
+    clean_address(split_sender(from).1)
+}
+
+/// What is known from earlier mail.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct History {
+    /// What the owner did with this sender's emails.
+    pub sender: Sender,
+    /// What the words of the subject say.
+    pub words: Lean,
+    /// Unix seconds.
+    pub now: i64,
+}
+
+/// Why an email is shown or hidden, strongest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     /// The sender's address was added on its own.
     GoldAddress,
+    /// The owner reported this sender's mail as spam.
+    Spam,
     /// This set matches (its place in [`Rules::sets`]).
     Set(usize),
-    /// What the owner usually does with this sender's mail.
-    SenderHabit,
-    /// What the owner usually does with mail that has these subject words.
-    SubjectHabit,
+    /// The owner replied to this sender, starred their mail, or got an
+    /// answer from them.
+    Answered,
+    /// The sender's mail is archived, deleted or ignored more than opened.
+    UsuallyPutAway,
+    UsuallyOpened,
+    /// No set matches, and the owner never did anything with this sender's
+    /// mail but put it away.
+    NewSender,
+    /// What the owner does with mail that has these subject words.
+    Words,
     /// Only sets that also hit their own blocked word match, and habits say
     /// nothing clear.
     BlockedButUnclear,
-    /// No set matches and the sender is new.
-    FirstTimeSender,
-    /// No set matches and habits say nothing clear.
-    NothingMatches,
+    /// Habits say nothing clear.
+    Unclear,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,29 +106,31 @@ pub struct Decision {
 
 /// Decides one email. The first line that fits wins.
 pub fn decide(rules: &Rules, mail: &Mail, history: &History) -> Decision {
-    let (unclear_shows, unclear) = match rules.check(mail) {
-        Match::Gold => return decision(true, Reason::GoldAddress),
-        Match::Set(at) => return decision(true, Reason::Set(at)),
-        Match::OnlyBlocked => (true, Reason::BlockedButUnclear),
-        Match::Nothing if history.first_time => {
-            return decision(false, Reason::FirstTimeSender);
-        }
-        Match::Nothing => (false, Reason::NothingMatches),
-    };
-    // The sender first; subject words only when the sender settles nothing.
-    for (tally, reason) in [
-        (&history.sender, Reason::SenderHabit),
-        (&history.subject, Reason::SubjectHabit),
-    ] {
-        match tally.lean() {
-            Lean::Show => return decision(true, reason),
-            Lean::Hide => return decision(false, reason),
-            Lean::Unclear => {}
-        }
-    }
-    decision(unclear_shows, unclear)
+    settle(rules.check(mail), history)
 }
 
-fn decision(show: bool, reason: Reason) -> Decision {
+/// The same, when what the rules say is already known.
+pub fn settle(found: Match, history: &History) -> Decision {
+    let sender = &history.sender;
+    let (show, reason) = match found {
+        Match::Gold => (true, Reason::GoldAddress),
+        _ if sender.is_spam() => (false, Reason::Spam),
+        Match::Set(at) => (true, Reason::Set(at)),
+        Match::OnlyBlocked | Match::Nothing => match sender.says(history.now) {
+            Says::Answered => (true, Reason::Answered),
+            Says::UsuallyPutAway => (false, Reason::UsuallyPutAway),
+            Says::UsuallyOpened => (true, Reason::UsuallyOpened),
+            // Only a set lets a new sender in, never words.
+            Says::Unclear if found == Match::Nothing && sender.is_new() => {
+                (false, Reason::NewSender)
+            }
+            Says::Unclear => match history.words {
+                Lean::Show => (true, Reason::Words),
+                Lean::Hide => (false, Reason::Words),
+                Lean::Unclear if found == Match::OnlyBlocked => (true, Reason::BlockedButUnclear),
+                Lean::Unclear => (true, Reason::Unclear),
+            },
+        },
+    };
     Decision { show, reason }
 }

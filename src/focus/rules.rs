@@ -108,7 +108,7 @@ pub struct Rules {
 
 /// What the rules alone say about an email.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Match {
+pub enum Match {
     Gold,
     /// The first matching set that is not blocked.
     Set(usize),
@@ -134,7 +134,7 @@ impl Rules {
                 .any(|set| set.address.as_ref().is_none_or(|a| *a == mail.address))
     }
 
-    pub(super) fn check(&self, mail: &Mail) -> Match {
+    pub fn check(&self, mail: &Mail) -> Match {
         if self.gold.contains(&mail.address) {
             return Match::Gold;
         }

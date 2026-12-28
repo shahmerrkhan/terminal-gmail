@@ -1,6 +1,7 @@
 //! The focus view decision, on the examples it was designed from. All made up.
 
-use terminal_gmail::focus::habits::{Action, Tally};
+use terminal_gmail::focus::common::Lean;
+use terminal_gmail::focus::habits::{Outcome, Sender};
 use terminal_gmail::focus::rules::{Rules, WordSet};
 use terminal_gmail::focus::{Decision, History, Mail, Reason, decide};
 
@@ -22,28 +23,32 @@ fn rules(sets: Vec<WordSet>) -> Rules {
     rules
 }
 
-/// One email per entry: what was done, and how many days ago.
-fn tally(emails: &[(Action, i64)]) -> Tally {
-    let mut tally = Tally::default();
-    for &(action, days) in emails {
-        tally.add_email(&[(action, NOW - days * DAY)], NOW);
+/// A sender with emails opened and put away, this many days ago.
+fn sender(opened: usize, put_away: usize, days: i64) -> Sender {
+    let mut sender = Sender::default();
+    for (outcome, count) in [(Outcome::Opened, opened), (Outcome::PutAway, put_away)] {
+        for _ in 0..count {
+            sender.add(outcome, NOW - days * DAY, NOW);
+        }
     }
-    tally
+    sender
 }
 
-/// A sender with earlier mail and these habits.
-fn known(emails: &[(Action, i64)]) -> History {
+fn history(sender: Sender, words: Lean) -> History {
     History {
-        sender: tally(emails),
-        ..History::default()
+        sender,
+        words,
+        now: NOW,
     }
+}
+
+/// A sender with these habits, and words that say nothing.
+fn known(opened: usize, put_away: usize) -> History {
+    history(sender(opened, put_away, 1), Lean::Unclear)
 }
 
 fn stranger() -> History {
-    History {
-        first_time: true,
-        ..History::default()
-    }
+    known(0, 0)
 }
 
 fn shown(reason: Reason) -> Decision {
@@ -69,15 +74,15 @@ fn focus_only_the_failed_build_shows_of_the_three_github_emails() {
         "the run failed again, can you look?",
         "",
     );
-    let history = known(&[]);
+    let history = stranger();
     assert_eq!(decide(&rules, &failed, &history), shown(Reason::Set(0)));
     assert_eq!(
         decide(&rules, &comment, &history),
-        hidden(Reason::NothingMatches)
+        hidden(Reason::NewSender)
     );
     assert_eq!(
         decide(&rules, &teammate, &history),
-        hidden(Reason::NothingMatches)
+        hidden(Reason::NewSender)
     );
 }
 
@@ -100,7 +105,9 @@ fn focus_sarahs_webinar_shows_because_her_address_is_gold() {
     rules.add_gold("sarah@example.com");
     let webinar = mail("Sarah@Example.com", "Internship webinar");
     // Even when her mail is always ignored.
-    let ignored = known(&[(Action::Ignored, 1); 10]);
+    let mut always = sender(0, 10, 1);
+    always.mark_spam();
+    let ignored = history(always, Lean::Hide);
     assert_eq!(
         decide(&rules, &webinar, &ignored),
         shown(Reason::GoldAddress)
@@ -108,47 +115,82 @@ fn focus_sarahs_webinar_shows_because_her_address_is_gold() {
 }
 
 #[test]
-fn focus_linkedin_job_alerts_are_hidden_after_being_passed_over() {
-    let mut habits = vec![(Action::PutAway, 5); 3];
-    habits.extend([(Action::Ignored, 3); 7]);
-    let alert = mail("jobs@linkedin.com", "10 new jobs for you");
+fn focus_spam_hides_the_sender_whatever_else_is_known() {
+    let mut spammer = sender(20, 0, 1);
+    spammer.add_answer(NOW);
+    spammer.mark_spam();
+    let offer = mail("offers@example.com", "Summer internship");
+    let rules = rules(vec![set(&[], &["internship"], &[])]);
     assert_eq!(
-        decide(&Rules::default(), &alert, &known(&habits)),
-        hidden(Reason::SenderHabit)
+        decide(&rules, &offer, &history(spammer, Lean::Show)),
+        hidden(Reason::Spam)
     );
 }
 
 #[test]
-fn focus_a_stranger_shows_only_through_a_set() {
+fn focus_a_set_shows_mail_from_a_sender_that_is_always_put_away() {
     let rules = rules(vec![set(&[], &["internship"], &[])]);
-    // Words from mail that is usually read don't let a stranger in.
-    let history = History {
-        subject: tally(&[(Action::Opened, 1); 10]),
-        ..stranger()
-    };
-    let other = mail("recruiter@example.com", "A role on our team");
+    let wanted = mail("jobs@linkedin.com", "Summer internship");
+    let away = history(sender(0, 9, 1), Lean::Hide);
+    assert_eq!(decide(&rules, &wanted, &away), shown(Reason::Set(0)));
+}
+
+#[test]
+fn focus_linkedin_job_alerts_are_hidden_after_being_passed_over() {
+    let alert = mail("jobs@linkedin.com", "10 new jobs for you");
     assert_eq!(
-        decide(&rules, &other, &history),
-        hidden(Reason::FirstTimeSender)
+        decide(&Rules::default(), &alert, &known(1, 10)),
+        hidden(Reason::UsuallyPutAway)
     );
+}
+
+#[test]
+fn focus_a_new_sender_shows_only_through_a_set() {
+    let rules = rules(vec![set(&[], &["internship"], &[])]);
+    let other = mail("recruiter@example.com", "A role on our team");
     let wanted = mail("recruiter@example.com", "Summer internship");
-    assert_eq!(decide(&rules, &wanted, &history), shown(Reason::Set(0)));
+    // Words from mail that is usually opened don't let one in, and putting
+    // mail away does not make somebody known.
+    for put_away in [0, 1, 2] {
+        let new = history(sender(0, put_away, 1), Lean::Show);
+        assert_eq!(decide(&rules, &other, &new), hidden(Reason::NewSender));
+        assert_eq!(decide(&rules, &wanted, &new), shown(Reason::Set(0)));
+    }
+    assert_eq!(
+        decide(&rules, &other, &known(1, 0)),
+        shown(Reason::Unclear),
+        "one was opened"
+    );
 }
 
 #[test]
 fn focus_sams_eight_archived_emails_beat_a_reply_from_spring() {
-    let mut habits = vec![(Action::Replied, 240)];
     let sam = mail("sam@example.com", "Checking in");
-    let rules = Rules::default();
-    assert_eq!(
-        decide(&rules, &sam, &known(&habits)),
-        shown(Reason::SenderHabit)
-    );
-    habits.extend([(Action::PutAway, 10); 8]);
-    assert_eq!(
-        decide(&rules, &sam, &known(&habits)),
-        hidden(Reason::SenderHabit)
-    );
+    let decided = |put_away, replied_days_ago: i64| {
+        let mut habits = sender(0, put_away, 10);
+        habits.add_answer(NOW - replied_days_ago * DAY);
+        decide(&Rules::default(), &sam, &history(habits, Lean::Hide))
+    };
+    assert_eq!(decided(0, 240), shown(Reason::Answered));
+    assert_eq!(decided(2, 240), shown(Reason::Answered));
+    assert_eq!(decided(8, 240), hidden(Reason::UsuallyPutAway));
+    // A reply wins for 60 days.
+    assert_eq!(decided(8, 60), shown(Reason::Answered));
+    assert_eq!(decided(8, 61), hidden(Reason::UsuallyPutAway));
+}
+
+#[test]
+fn focus_half_opened_of_three_or_more_shows_before_the_words() {
+    let report = mail("team@example.com", "Weekly report");
+    let decided = |opened, put_away| {
+        let history = history(sender(opened, put_away, 1), Lean::Hide);
+        decide(&Rules::default(), &report, &history)
+    };
+    assert_eq!(decided(2, 2), shown(Reason::UsuallyOpened));
+    assert_eq!(decided(3, 0), shown(Reason::UsuallyOpened));
+    assert_eq!(decided(2, 0), hidden(Reason::Words), "only two emails");
+    assert_eq!(decided(1, 2), hidden(Reason::Words), "less than half");
+    assert_eq!(decided(1, 3), hidden(Reason::UsuallyPutAway));
 }
 
 #[test]
@@ -156,7 +198,7 @@ fn focus_one_sets_block_does_not_stop_another_set() {
     let blocking = set(&[], &["internship"], &["webinar"]);
     let wanting = set(&[], &["webinar"], &[]);
     let webinar = mail("events@example.com", "Internship webinar");
-    let ignored = known(&[(Action::Ignored, 1); 5]);
+    let ignored = known(0, 5);
     for (sets, at) in [
         (vec![blocking.clone(), wanting.clone()], 1),
         (vec![wanting, blocking], 0),
@@ -174,14 +216,18 @@ fn focus_a_match_with_its_own_blocked_word_goes_to_the_habits() {
     let webinar = mail("events@example.com", "Internship webinar");
     let unclear = shown(Reason::BlockedButUnclear);
     assert_eq!(decide(&rules, &webinar, &stranger()), unclear);
-    assert_eq!(decide(&rules, &webinar, &known(&[])), unclear);
+    assert_eq!(decide(&rules, &webinar, &known(1, 1)), unclear);
     assert_eq!(
-        decide(&rules, &webinar, &known(&[(Action::Ignored, 1); 3])),
-        hidden(Reason::SenderHabit)
+        decide(&rules, &webinar, &known(0, 3)),
+        hidden(Reason::UsuallyPutAway)
     );
     assert_eq!(
-        decide(&rules, &webinar, &known(&[(Action::Opened, 1); 3])),
-        shown(Reason::SenderHabit)
+        decide(&rules, &webinar, &known(3, 0)),
+        shown(Reason::UsuallyOpened)
+    );
+    assert_eq!(
+        decide(&rules, &webinar, &history(Sender::default(), Lean::Hide)),
+        hidden(Reason::Words)
     );
 }
 
@@ -189,28 +235,25 @@ fn focus_a_match_with_its_own_blocked_word_goes_to_the_habits() {
 fn focus_a_block_does_nothing_when_its_set_does_not_match() {
     let rules = rules(vec![set(&[], &["internship"], &["webinar"])]);
     let friday = mail("friend@example.com", "Webinar on Friday");
-    let replied = known(&[(Action::Replied, 2); 4]);
+    let mut replied = sender(0, 0, 1);
+    replied.add_answer(NOW - 2 * DAY);
     assert_eq!(
-        decide(&rules, &friday, &replied),
-        shown(Reason::SenderHabit)
+        decide(&rules, &friday, &history(replied, Lean::Unclear)),
+        shown(Reason::Answered)
     );
 }
 
 #[test]
 fn focus_subject_words_count_only_when_the_sender_is_unclear() {
     let report = mail("team@example.com", "Weekly report");
-    let mut history = known(&[(Action::Opened, 1)]);
-    history.subject = tally(&[(Action::Opened, 1); 3]);
-    let rules = Rules::default();
-    assert_eq!(
-        decide(&rules, &report, &history),
-        shown(Reason::SubjectHabit)
-    );
-    history.sender = tally(&[(Action::PutAway, 1); 3]);
-    assert_eq!(
-        decide(&rules, &report, &history),
-        hidden(Reason::SenderHabit)
-    );
+    let decided = |opened, put_away, words| {
+        let history = history(sender(opened, put_away, 1), words);
+        decide(&Rules::default(), &report, &history)
+    };
+    assert_eq!(decided(1, 0, Lean::Show), shown(Reason::Words));
+    assert_eq!(decided(1, 0, Lean::Hide), hidden(Reason::Words));
+    assert_eq!(decided(1, 0, Lean::Unclear), shown(Reason::Unclear));
+    assert_eq!(decided(0, 3, Lean::Show), hidden(Reason::UsuallyPutAway));
 }
 
 // ---- the view on screen ----------------------------------------------------
@@ -224,7 +267,7 @@ mod screen {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
-    use terminal_gmail::focus::habits::{Action, Did, actions};
+    use terminal_gmail::focus::habits::{Did, Outcome, outcome};
     use terminal_gmail::focus::rules::SetText;
     use terminal_gmail::secrets::key_from_passphrase;
     use terminal_gmail::store::Store;
@@ -233,7 +276,7 @@ mod screen {
     use terminal_gmail::sync::budget::ManualClock;
     use terminal_gmail::ui::app::{App, Input, StoreSource};
     use terminal_gmail::ui::focus::Worker;
-    use terminal_gmail::ui::focus_rules::{FocusRules, Outcome};
+    use terminal_gmail::ui::focus_rules::{FocusRules, Outcome as PageOutcome};
     use terminal_gmail::ui::list::{Zone, render};
     use terminal_gmail::ui::trash::TrashSource;
 
@@ -482,7 +525,7 @@ mod screen {
         let mut page = FocusRules::open(&e.store, e.account).unwrap();
         let mut press = |e: &mut Env, code| {
             let key = KeyEvent::new(code, KeyModifiers::NONE);
-            if page.handle_key(key, &e.store, e.account) == Outcome::Changed {
+            if page.handle_key(key, &e.store, e.account) == PageOutcome::Changed {
                 e.changed();
             }
         };
@@ -573,6 +616,24 @@ mod screen {
             self.pass_time(10);
         }
 
+        fn wrote(&self, id: u64, did: Did) -> bool {
+            let all = self.e.store.focus_records(self.e.account).unwrap();
+            all.get(&id)
+                .is_some_and(|records| records.iter().any(|r| r.did == did))
+        }
+
+        /// What the focus view has now.
+        fn focus(&mut self) -> Vec<u64> {
+            self.e.changed();
+            if self.e.app.view() != &View::Focus {
+                self.char('f');
+                self.e.settle();
+            }
+            let listed = self.e.listed();
+            self.key(KeyCode::Esc);
+            listed
+        }
+
         /// How often each kind was written down for an email.
         fn did(&self, id: u64) -> (usize, usize, usize) {
             let all = self.e.store.focus_records(self.e.account).unwrap();
@@ -585,11 +646,8 @@ mod screen {
 
         fn ignored(&self, id: u64) -> bool {
             let all = self.e.store.focus_records(self.e.account).unwrap();
-            all.get(&id).is_some_and(|records| {
-                actions(records)
-                    .iter()
-                    .any(|(action, _)| *action == Action::Ignored)
-            })
+            let done = all.get(&id).and_then(|records| outcome(records, None));
+            done.is_some_and(|(outcome, _)| outcome == Outcome::PutAway)
         }
     }
 
@@ -714,9 +772,10 @@ mod screen {
         assert_eq!(d.did(4), (0, 1, 0));
         d.pass_time(6);
         d.char('!');
-        assert_eq!(d.did(3), (0, 1, 0));
+        assert!(d.wrote(3, Did::Spam));
+        assert_eq!(d.did(3), (0, 0, 0), "not an archive");
         d.char('z');
-        assert_eq!(d.did(3), (0, 0, 0));
+        assert!(!d.wrote(3, Did::Spam));
         assert_eq!(d.did(4), (0, 1, 0), "too late to undo");
         d.char('s');
         assert_eq!(d.did(3), (0, 0, 0), "a star is read from the mail");
@@ -745,5 +804,190 @@ mod screen {
         assert_eq!(d.e.app.selected(), 0);
         d.char('z');
         assert_eq!(d.did(4), (0, 0, 0));
+    }
+
+    // ---- the habits, on screen ----------------------------------------------
+
+    const SHOP: &str = "Shop <shop@example.test>";
+    const SEEN: i64 = 1;
+    const STARRED: i64 = 4;
+
+    /// A new sender's emails have words of their own, so words say nothing.
+    fn shop(count: u64) -> Vec<NewMessage> {
+        (1..=count)
+            .map(|id| mail(id, SHOP, &format!("word{id}")))
+            .collect()
+    }
+
+    fn read(mut mail: NewMessage) -> NewMessage {
+        mail.flags |= SEEN;
+        mail
+    }
+
+    #[test]
+    fn focus_a_new_senders_second_email_stays_hidden_until_one_is_opened() {
+        let mut d = Days::new("new-sender", &shop(1));
+        assert_eq!(d.focus(), []);
+        d.e.writer
+            .save_batch(d.e.account, &[mail(2, SHOP, "word2")])
+            .unwrap();
+        assert_eq!(d.focus(), [], "how many they send does not matter");
+        // Archiving unopened is not getting to know somebody.
+        d.char('e');
+        assert!(d.wrote(2, Did::PutAway));
+        assert_eq!(d.focus(), []);
+        d.char('z');
+        d.key(KeyCode::Enter);
+        d.key(KeyCode::Esc);
+        assert_eq!(d.focus(), [2, 1]);
+    }
+
+    #[test]
+    fn focus_the_mark_read_key_is_nothing_and_a_phone_read_is_an_open() {
+        let mut d = Days::new("mark-read", &shop(2));
+        d.char('I');
+        assert!(d.wrote(2, Did::MarkedRead) && !d.wrote(2, Did::Opened));
+        assert_eq!(d.focus(), [], "still a new sender");
+        // Sync brings the same read mark back from Gmail.
+        d.e.writer
+            .save_batch(d.e.account, &[read(mail(2, SHOP, "word2"))])
+            .unwrap();
+        assert_eq!(d.focus(), []);
+        // The other one is read on the phone.
+        d.e.writer
+            .save_batch(d.e.account, &[read(mail(1, SHOP, "word1"))])
+            .unwrap();
+        assert_eq!(d.focus(), [2, 1]);
+    }
+
+    #[test]
+    fn focus_opening_after_the_mark_read_key_counts() {
+        let mut d = Days::new("mark-open", &shop(2));
+        d.char('I');
+        d.pass_time(20);
+        assert_eq!(d.focus(), []);
+        d.key(KeyCode::Enter);
+        d.key(KeyCode::Esc);
+        assert_eq!(d.did(2), (1, 0, 0));
+        assert_eq!(d.focus(), [2, 1]);
+    }
+
+    #[test]
+    fn focus_undo_and_mark_unread_take_the_mark_read_key_back() {
+        let mut d = Days::new("mark-undo", &shop(2));
+        d.char('I');
+        d.char('z');
+        assert!(!d.wrote(2, Did::MarkedRead));
+        d.char('I');
+        d.pass_time(20);
+        d.char('U');
+        assert!(d.wrote(2, Did::MarkedUnread));
+        d.char('z');
+        assert!(!d.wrote(2, Did::MarkedUnread) && d.wrote(2, Did::MarkedRead));
+        assert_eq!(d.focus(), [], "read by the key, as before");
+        d.pass_time(20);
+        d.char('U');
+        assert_eq!(d.focus(), []);
+    }
+
+    #[test]
+    fn focus_one_spam_report_hides_the_sender_and_undo_brings_them_back() {
+        let mails: Vec<_> = shop(5).into_iter().map(read).collect();
+        let mut d = Days::new("spam", &mails);
+        assert_eq!(d.focus(), [5, 4, 3, 2, 1]);
+        d.char('!');
+        assert_eq!(d.focus(), []);
+        d.char('z');
+        assert_eq!(d.focus(), [5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn focus_three_ignored_emails_hide_a_sender() {
+        // One of theirs was read before, so they are not new.
+        let mut mails = shop(4);
+        mails[0].flags = SEEN;
+        let mut d = Days::new("ignored", &mails);
+        for day in 1..=3 {
+            assert_eq!(d.focus(), [4, 3, 2, 1], "before day {day}");
+            d.look();
+            d.pass_time(DAY - 13);
+        }
+        assert_eq!(d.focus(), []);
+    }
+
+    #[test]
+    fn focus_old_replies_stars_and_read_mail_count_from_the_start() {
+        let in_thread = |id, thread, from: &str, inbox: bool| {
+            let mut m = mail(id, from, &format!("word{id}"));
+            m.gm_thrid = thread;
+            m.message_id_header = format!("<{id}@example.test>");
+            if !inbox {
+                m.labels = "Work".into();
+            }
+            m
+        };
+        let me = "Me <ME@example.test>";
+        let mut answer = in_thread(4, 30, "cold@example.test", true);
+        answer.in_reply_to = "<3@example.test>".into();
+        let mut starred = in_thread(6, 60, "star@example.test", false);
+        starred.flags = STARRED;
+        let mut draft = in_thread(11, 90, me, false);
+        draft.labels = "\\\\Draft".into();
+        let mails = [
+            // Replied to, and a new email from them.
+            in_thread(1, 10, "ann@example.test", false),
+            in_thread(2, 10, me, false),
+            in_thread(20, 20, "Ann <Ann@Example.test>", true),
+            // The owner wrote first. A third person writes there too.
+            in_thread(3, 30, me, false),
+            answer,
+            in_thread(5, 30, "other@example.test", false),
+            in_thread(21, 21, "other@example.test", true),
+            // Starred, then archived.
+            starred,
+            in_thread(22, 22, "star@example.test", true),
+            // Read long ago.
+            read(in_thread(7, 70, "read@example.test", false)),
+            in_thread(23, 23, "read@example.test", true),
+            // Only a draft was written to them.
+            in_thread(10, 90, "drafted@example.test", true),
+            draft,
+        ];
+        let mut d = Days::new("old", &mails);
+        assert_eq!(d.focus(), [23, 22, 20, 30]);
+    }
+
+    #[test]
+    fn focus_words_of_the_subject_decide_for_a_sender_known_a_little() {
+        let mut mails = Vec::new();
+        // Three senders whose sales were archived, three whose reports were
+        // opened. "Weekly" is in all of it.
+        for id in 1..=6 {
+            let topic = if id <= 3 { "sale" } else { "report" };
+            let from = format!("s{id}@example.test");
+            let mut m = mail(id, &from, &format!("Your weekly {topic}"));
+            m.labels = "Work".into();
+            if id > 3 {
+                m.flags = SEEN;
+            }
+            mails.push(m);
+        }
+        let mut known = read(mail(10, "team@example.test", "hello"));
+        known.labels = "Work".into();
+        mails.push(known);
+        mails.push(mail(11, "team@example.test", "Weekly sale"));
+        mails.push(mail(12, "team@example.test", "Weekly report"));
+        let mut d = Days::new("words", &mails);
+        d.e.store
+            .focus_record(d.e.account, Did::PutAway, &[1, 2, 3], 1, NOW)
+            .unwrap();
+        assert_eq!(d.focus(), [12]);
+        d.char('f');
+        d.e.settle();
+        let status = d.e.status();
+        assert!(
+            status.contains("You usually open mail like this"),
+            "{status}"
+        );
     }
 }
