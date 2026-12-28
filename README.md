@@ -6,7 +6,7 @@ https://github.com/user-attachments/assets/e5499f3b-7ae2-42a0-9477-337ad12b8f2b
 
 <sub>Music: "Floating Cities" by Kevin MacLeod (incompetech.com), <a href="http://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a></sub>
 
-> **Early software (0.1.0).** It has only been tried on a throwaway Gmail account, and sending has not been checked on a real one. Use a throwaway or test account first, not your main mail. Nothing is sent anywhere except to Gmail. Real-account checks are listed in `docs/manual-checks.md`.
+> **Early software (0.1.0).** It has only been tried on a throwaway Gmail account, and sending has not been checked on a real one. Desktop notifications have not been checked on real Gmail or real machines either. Use a throwaway or test account first, not your main mail. Nothing is sent anywhere except to Gmail. Real-account checks are listed in `docs/manual-checks.md`.
 
 ## What works today
 
@@ -23,7 +23,8 @@ https://github.com/user-attachments/assets/e5499f3b-7ae2-42a0-9477-337ad12b8f2b
 - Keeps up to date (it listens for changes from Gmail)
 - Stays within Gmail's daily download limit and carries on later
 - Keeps the first download going with the window closed (`tgm background start`)
-- Imports a Google Takeout export, so mail you already have does not need downloading again
+- Shows a desktop popup for new mail in the focus view while tgm is closed (see "Notifications")
+- Imports a Google Takeout export, so mail you already have does not need downloading again (see "Import a Google Takeout export")
 - Searches your stored mail offline: press `/` and type. It looks in subject, people and the full text, and understands `from:`, `to:`, `subject:`, `label:`, `is:`, `has:`, `after:`, `before:` and quotes, `OR` and `-`. Searches that need Gmail itself (`size:`, `larger:`, `smaller:`, `in:trash`, `in:spam`, `has:drive`, Important, Muted, Snoozed) say "not available offline". The first start builds a search index in the background (the bar shows `indexing`), and results marked `partial` come from mail that is still downloading. The index is a separate encrypted file, `search.idx`, next to the database; it is rebuilt if it is missing or stale. With 100,000 synthetic emails, the latest tests of each kind of search meet the 2 ms goal (p95), but the first search of a kind after the index loads can be slower; the measured numbers are in `docs/speed.md`.
 - Fast: with 20,000 made-up emails the inbox shows in about 17 ms and scrolling takes 1 to 2 ms. These numbers are from `docs/speed.md`. They were measured on made-up mail, not yet on a real account.
 - Search uses less memory than it did: with 100,000 synthetic (made-up) emails, the index holds 112 MB once loaded, down from 447 MB, and peaks at 178 MB during the first build, down from 576 MB. Some index updates and searches got slower in exchange.
@@ -31,7 +32,8 @@ https://github.com/user-attachments/assets/e5499f3b-7ae2-42a0-9477-337ad12b8f2b
 
 ## Not there yet
 
-Notifications only run after you have opened tgm once since the computer started: it does not start at login.
+- There is no release to download yet: you build it from source.
+- It does not start at login, so notifications only run after you have opened and closed tgm once since the computer started.
 
 ## Install
 
@@ -210,7 +212,7 @@ When you close tgm (with `q`, with `b` on the loading page, or by closing the te
 - With a passphrase lock, the passphrase is handed to the hidden copy through a private pipe. The copy can then run for days: another program running as you could read its memory on Mac and Windows. On Linux it is closed to other programs and writes no core dump.
 - It downloads new mail all day, within the same daily limit as the window.
 - If Gmail refuses the login, you get one "stopped checking" popup and it ends.
-- While it runs, `tgm watch`, `tgm import` and `tgm diagnose` are refused. Stop it first.
+- While it runs, `tgm watch` and `tgm import --apply` are refused. Stop it first.
 - **Linux** needs a notification service (every common desktop has one; a bare window manager may not).
 - **Mac:** popups come from "Script Editor", which may need permission in System Settings, Notifications. Sender and subject are visible in the process list for the moment the popup is sent.
 - **Windows:** popups come from "Windows PowerShell". Some terminals end the hidden copy when they close. Stop it before replacing `tgm.exe` with a newer one.
@@ -240,6 +242,17 @@ Good to know:
 - If Gmail refuses the saved login, or the disk is full, it ends and `tgm background status` says why. It does not try again by itself in those cases. If the connection drops or the computer sleeps, it reconnects by itself, waiting a little longer each time.
 - **On Windows**, file permissions are not enforced the way they are on Linux and Mac: the small status files and the log rely on your Windows account's own protection of your user folder (the same as the attachment copies below). Also, some terminals and remote logins (Windows Terminal, ssh) can end the hidden copy when they close; if so, run `start` again.
 
+## Import a Google Takeout export
+
+If you already have an export of your mail from <https://takeout.google.com> (an `.mbox` file), tgm can load the mail from that file instead of downloading it. Run tgm once and log in first.
+
+```bash
+tgm import path/to/mail.mbox           # compare with your Gmail: prints counts, saves no mail
+tgm import path/to/mail.mbox --apply   # also save the mail that matches exactly
+```
+
+Both read header lines from Gmail, which counts against the daily limit, and neither marks anything read. Before `--apply`, stop any running download (`tgm background stop`) and close the tgm window. Mail that does not match is downloaded normally later.
+
 ## Where your files are
 
 | | Place |
@@ -248,7 +261,7 @@ Good to know:
 | Mac | `~/Library/Application Support/terminal-gmail/` |
 | Windows | `%LOCALAPPDATA%\terminal-gmail\data\` |
 
-There you find the encrypted database, a log file (`terminal-gmail.log`) and, while a background download exists, two tiny status files (`background.status`, `background.stop`) that hold only a word, a process number and counts. The log holds errors, counts and internal numbers, never the text of your mail. If you ask for help, send only the log, and look through it first.
+There you find the encrypted database, a log file (`terminal-gmail.log`) and, once a hidden copy has run, two tiny status files (`background.status`, `background.stop`) that hold only a word, a process number and counts. The log holds errors, counts and internal numbers, never the text of your mail. If you ask for help, send only the log, and look through it first.
 
 When you open an attachment, a plain copy is written to a private folder so your other app can read it. It is removed when you quit tgm (and cleaned at the next start if tgm was killed). On Linux the folder is in your runtime folder (`/run/user/<number>/terminal-gmail`) when there is one; otherwise, and on Mac and Windows, it is a folder called `open-tmp` inside the folder above.
 
@@ -256,7 +269,7 @@ When you open an attachment, a plain copy is written to a private folder so your
 
 ## Remove everything
 
-1. Delete the `tgm` program: `cargo uninstall terminal-gmail` (or delete the file yourself).
+1. Run `tgm background stop`, so no hidden copy is left checking for mail. Then delete the `tgm` program: `cargo uninstall terminal-gmail` (or delete the file yourself).
 2. Delete the data folder from the table above.
 3. Delete the keyring entry named `terminal-gmail`: Keychain Access on Mac, Credential Manager on Windows, "Passwords and Keys" or KWallet on Linux.
 4. Delete the app password on <https://myaccount.google.com/apppasswords>.
