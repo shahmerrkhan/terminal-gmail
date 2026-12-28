@@ -85,6 +85,168 @@ impl Picker {
     }
 }
 
+/// Debug builds only: popups are written to this file instead of being shown.
+pub const TEST_FILE_VAR: &str = "TGM_TEST_NOTIFY";
+
+/// Shows a popup, and waits for the system to take it. Mail text is handed
+/// over as data and is never part of a script. A failure is logged without
+/// any of the text.
+pub fn show(popup: &Popup) {
+    let popup = Popup {
+        title: plain(&popup.title, TITLE_CHARS),
+        body: plain(&popup.body, BODY_CHARS),
+    };
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os(TEST_FILE_VAR) {
+        if record(std::path::Path::new(&path), &popup).is_err() {
+            log::warn!("notify: the popup could not be shown");
+        }
+        return;
+    }
+    if system::show(&popup).is_err() {
+        log::warn!("notify: the popup could not be shown");
+    }
+}
+
+/// One line per popup: title, a tab, body. Neither can hold either.
+#[cfg(debug_assertions)]
+fn record(path: &std::path::Path, popup: &Popup) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(format!("{}\t{}\n", popup.title, popup.body).as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+mod system {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use zbus::blocking::connection::Builder;
+    use zbus::zvariant::Value;
+
+    use super::Popup;
+
+    const NAME: &str = "org.freedesktop.Notifications";
+    const PATH: &str = "/org/freedesktop/Notifications";
+
+    pub fn show(popup: &Popup) -> zbus::Result<()> {
+        let bus = Builder::session()?
+            .method_timeout(Duration::from_secs(10))
+            .build()?;
+        let abilities: Vec<String> = bus
+            .call_method(Some(NAME), PATH, Some(NAME), "GetCapabilities", &())?
+            .body()
+            .deserialize()?;
+        // Some services read tags in the body: the mail must not make any.
+        let body = if abilities.iter().any(|a| a == "body-markup") {
+            super::escape_markup(&popup.body)
+        } else {
+            popup.body.clone()
+        };
+        let content = (
+            "tgm",
+            0u32,
+            "",
+            popup.title.as_str(),
+            body.as_str(),
+            Vec::<&str>::new(),
+            HashMap::<&str, Value<'_>>::new(),
+            -1i32,
+        );
+        bus.call_method(Some(NAME), PATH, Some(NAME), "Notify", &content)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system {
+    use std::io;
+    use std::process::{Command, Stdio};
+
+    use super::Popup;
+
+    /// The text arrives as arguments of the script, never inside it.
+    const SCRIPT: &str = "on run argv
+display notification (item 3 of argv) with title (item 2 of argv)
+end run";
+
+    pub fn show(popup: &Popup) -> io::Result<()> {
+        // The first argument ends option reading, so a sender that starts
+        // with a dash stays text.
+        let status = Command::new("/usr/bin/osascript")
+            .args(["-e", SCRIPT, "tgm", &popup.title, &popup.body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other("osascript failed"))
+        }
+    }
+}
+
+#[cfg(windows)]
+mod system {
+    use std::io;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    use super::Popup;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// The text is read from the environment, never put into the script.
+    const SCRIPT: &str = r"$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$text = $xml.GetElementsByTagName('text')
+$text.Item(0).AppendChild($xml.CreateTextNode($env:TGM_POPUP_TITLE)) > $null
+$text.Item(1).AppendChild($xml.CreateTextNode($env:TGM_POPUP_BODY)) > $null
+$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show($toast)";
+
+    pub fn show(popup: &Popup) -> io::Result<()> {
+        // By full path, so no other "powershell" is picked up.
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let program = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let status = Command::new(program)
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env("TGM_POPUP_TITLE", &popup.title)
+            .env("TGM_POPUP_BODY", &popup.body)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other("powershell failed"))
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+mod system {
+    pub fn show(_: &super::Popup) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// One line without control or direction-changing characters, cut to `max`.
 fn plain(text: &str, max: usize) -> String {
     let turns = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
@@ -207,6 +369,38 @@ mod tests {
         w.save(&five);
         let popup = picker.pick(&w.reader, NOW + 20).unwrap().unwrap();
         assert_eq!(popup.body, "5 new emails");
+    }
+
+    #[test]
+    fn notify_hostile_text_arrives_as_plain_text() {
+        let w = World::new("hostile");
+        let mut picker = Picker::start(&w.reader, w.account, NOW).unwrap();
+        w.save(&[NewMessage {
+            subject: "\"a\" 'b' $(touch x) `y`\r\nsecond\u{1b}]0;z\u{7}".into(),
+            ..mail(1, SARA)
+        }]);
+        let popup = picker.pick(&w.reader, NOW + 20).unwrap().unwrap();
+        let file = w.dir.join("popups");
+        record(&file, &popup).unwrap();
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(written, "Sara\t\"a\" 'b' $(touch x) `y`second]0;z\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notify_markup_is_escaped() {
+        assert_eq!(escape_markup("<b>&</b>"), "&lt;b&gt;&amp;&lt;/b&gt;");
+    }
+
+    /// Shows a real popup, so it only runs when asked for.
+    #[test]
+    #[ignore = "shows a real popup"]
+    fn notify_real_popup() {
+        let popup = Popup {
+            title: "tgm test".into(),
+            body: "<b>a & b</b> \"quotes\" $(x)".into(),
+        };
+        system::show(&popup).unwrap();
     }
 
     #[test]
