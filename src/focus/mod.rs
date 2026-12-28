@@ -1,8 +1,10 @@
 //! Focus view: which inbox mail matters while coding. The decision for one
-//! email, from the owner's rules and habits. No screen or database code, and
-//! nothing here logs: rules, habits and mail are private.
+//! email, from the owner's rules and habits. No screen code, and only
+//! [`engine`] reads the database. Nothing here logs: rules, habits and mail are
+//! private.
 
 pub mod common;
+pub mod engine;
 pub mod habits;
 pub mod rules;
 
