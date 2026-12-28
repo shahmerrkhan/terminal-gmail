@@ -32,6 +32,20 @@ pub fn default_runtime_dir() -> Option<PathBuf> {
     }
 }
 
+/// Asks the system not to write this program's memory to a core file (and,
+/// on Linux, not to let other programs of this user read it). Only Linux.
+pub fn no_core_dump() {
+    #[cfg(target_os = "linux")]
+    {
+        let zero: libc::c_ulong = 0;
+        // SAFETY: sets one flag of this process; no pointers are passed.
+        let done = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, zero, zero, zero, zero) };
+        if done != 0 {
+            log::warn!("platform: could not turn core dumps off");
+        }
+    }
+}
+
 /// Is this a folder (not a link) of this user's?
 pub fn is_our_folder(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {

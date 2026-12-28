@@ -117,7 +117,8 @@ fn main() -> ExitCode {
         ["background", "stop"] => run(Command::BackgroundStop),
         ["background", "status"] => run(Command::BackgroundStatus),
         // Not in `--help`: only `background start` runs it.
-        ["background", "run"] => run(Command::BackgroundRun),
+        ["background", "run"] => run(Command::BackgroundRun { watch: false }),
+        ["background", "run", "watch"] => run(Command::BackgroundRun { watch: true }),
         ["watch"] => run(Command::Watch { seconds: None }),
         ["watch", seconds] => match seconds.parse::<u64>() {
             Ok(n) if (10..=600).contains(&n) => run(Command::Watch { seconds: Some(n) }),
@@ -172,7 +173,7 @@ enum Command {
     BackgroundStart,
     BackgroundStop,
     BackgroundStatus,
-    BackgroundRun,
+    BackgroundRun { watch: bool },
 }
 
 /// Prints an error. `eprintln!` would panic if the terminal is gone.
@@ -229,10 +230,11 @@ fn run(command: Command) -> ExitCode {
             println!("{}", background::status(&dir));
             Ok(())
         }
-        Command::BackgroundRun => match background::run(
+        Command::BackgroundRun { watch } => match background::run(
             &dir,
             &background::Keyring::from_environment(),
             std::io::stdin(),
+            watch,
         ) {
             background::End::Finished | background::End::Stopped => Ok(()),
             background::End::Error(word) => Err(word.explain().to_string()),
