@@ -1021,6 +1021,36 @@ const MIGRATIONS: &[&str] = &[
          position      INTEGER NOT NULL DEFAULT 0
      );
      CREATE INDEX outbox_files_by_outbox ON outbox_files (outbox_id, position);",
+    // 14: the focus view. The owner's rules, as they typed them, and what they
+    // did with an email: its ID, never its sender or words. `kind` is a number
+    // from `store/focus.rs`; `day` is the local day, so several looks in one
+    // day are one row. Nothing that exists is changed.
+    "CREATE TABLE focus_addresses (
+         account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+         address    TEXT NOT NULL,
+         PRIMARY KEY (account_id, address)
+     ) WITHOUT ROWID;
+     CREATE TABLE focus_sets (
+         id         INTEGER PRIMARY KEY AUTOINCREMENT,
+         account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+         address    TEXT
+     );
+     CREATE INDEX focus_sets_by_account ON focus_sets (account_id, id);
+     CREATE TABLE focus_words (
+         id      INTEGER PRIMARY KEY AUTOINCREMENT,
+         set_id  INTEGER NOT NULL REFERENCES focus_sets (id) ON DELETE CASCADE,
+         blocked INTEGER NOT NULL,
+         words   TEXT NOT NULL
+     );
+     CREATE INDEX focus_words_by_set ON focus_words (set_id, id);
+     CREATE TABLE focus_actions (
+         account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+         gm_msgid   INTEGER NOT NULL,
+         kind       INTEGER NOT NULL,
+         day        INTEGER NOT NULL,
+         at         INTEGER NOT NULL,
+         PRIMARY KEY (account_id, gm_msgid, kind, day)
+     ) WITHOUT ROWID;",
 ];
 
 pub fn latest_version() -> u32 {
@@ -1442,7 +1472,7 @@ mod tests {
                 .collect()
         };
         let tables_before = tables(&conn);
-        migrate(&mut conn).unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..13]).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 13);
         assert_eq!(dump(&conn, ALL_OLD_ROWS), before);
         let added: Vec<String> = tables(&conn)
@@ -1476,7 +1506,7 @@ mod tests {
             ),
         );
         assert_eq!(after, before, "no half-made outbox table is left");
-        migrate(&mut conn).unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..13]).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 13);
         assert_eq!(dump(&conn, ALL_OLD_ROWS), before.0);
     }
@@ -1484,7 +1514,7 @@ mod tests {
     #[test]
     fn outbox_migration_13_older_code_refuses_the_database_and_changes_nothing() {
         let mut conn = Connection::open_in_memory().unwrap();
-        migrate(&mut conn).unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..13]).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 13);
         conn.execute("INSERT INTO accounts (email) VALUES ('a@example.test')", [])
             .unwrap();
@@ -1511,6 +1541,71 @@ mod tests {
         );
         let message = result.unwrap_err().to_string();
         assert!(message.contains("update tgm"), "{message}");
+    }
+
+    /// Every row of every table, with the table's name.
+    fn every_row(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        names
+            .iter()
+            .flat_map(|name| {
+                dump(conn, &format!("SELECT * FROM {name}"))
+                    .into_iter()
+                    .map(move |row| format!("{name}: {row}"))
+            })
+            .collect()
+    }
+
+    /// Everything that was there before version 14, made the same way.
+    const OLD_LAYOUT: &str = "SELECT type, name, sql FROM sqlite_master \
+        WHERE tbl_name NOT LIKE 'focus_%' ORDER BY type, name";
+
+    fn version_13_with_mail() -> Connection {
+        let mut conn = version_11_with_changes();
+        migrate_with(&mut conn, &MIGRATIONS[..13]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO outbox (account_id, subject, created_at, updated_at)
+             VALUES (1, 'waiting', 5, 5);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn focus_migration_14_keeps_every_old_row_and_adds_empty_tables() {
+        let mut conn = version_13_with_mail();
+        let before = (every_row(&conn), dump(&conn, OLD_LAYOUT));
+        assert!(before.0.iter().any(|r| r.starts_with("messages: ")));
+        assert!(before.0.iter().any(|r| r.starts_with("outbox: ")));
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 14);
+        // The new tables are empty, so they add no row here.
+        assert_eq!((every_row(&conn), dump(&conn, OLD_LAYOUT)), before);
+        let added = "SELECT name FROM sqlite_master \
+            WHERE type = 'table' AND name LIKE 'focus_%'";
+        assert_eq!(dump(&conn, added).len(), 4);
+    }
+
+    #[test]
+    fn focus_migration_14_a_broken_upgrade_leaves_version_13_and_every_row() {
+        let mut conn = version_13_with_mail();
+        let layout = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name";
+        let before = (every_row(&conn), dump(&conn, layout));
+        let broken = format!("{} THIS IS NOT SQL;", MIGRATIONS[13]);
+        let mut bad = MIGRATIONS.to_vec();
+        bad[13] = &broken;
+        assert!(migrate_with(&mut conn, &bad).is_err());
+        assert_eq!(current_version(&conn).unwrap(), 13);
+        assert_eq!((every_row(&conn), dump(&conn, layout)), before);
+        migrate(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 14);
     }
 
     #[test]

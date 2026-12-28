@@ -23,13 +23,16 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
+use crate::focus::rules::SetText;
 use crate::secrets::{self, DbKey, KeyStore, SecretsError, SystemKeyring};
 use crate::store::Store;
 use crate::store::labels::Category;
 use crate::store::messages::{NewMessage, body_state, flag};
 use crate::sync::runner::SyncStatus;
-use crate::ui::app::{App, Input, StoreSource};
+use crate::ui::app::{App, Input, RowSource, StoreSource};
+use crate::ui::focus::{FocusHandle, Worker};
 use crate::ui::list::{self, Zone};
+use crate::ui::trash::TrashSource;
 
 pub const DEFAULT_COUNT: u32 = 20_000;
 const SCREEN: (u16, u16) = (120, 40);
@@ -48,6 +51,8 @@ pub const HELP: &str = "\
                                            fake lives in the tests, so this prints the command.
        tgm bench search [N]     Search: build, load, add one mail, 14 query shapes, cold and
                                            warm, at 2,000, 20,000 and 100,000 mails (or just N).
+       tgm bench focus [N]      Focus view: work the list out, open it, and scroll it
+                                           while it is worked out again. N emails, all in the inbox.
        tgm bench all [N]        generate, startup and inbox, then a verdict against the
                                            targets. Not sync: see `bench sync`.";
 
@@ -180,6 +185,8 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         ["sync", n] => sync_howto(parse_count(n)?),
         ["search"] => search_report(&SEARCH_SIZES),
         ["search", n] => search_report(&[parse_count(n)?]),
+        ["focus"] => focus_report(DEFAULT_COUNT),
+        ["focus", n] => focus_report(parse_count(n)?),
         ["all"] => all(DEFAULT_COUNT),
         ["all", n] => all(parse_count(n)?),
         _ => Err(format!("Usage:\n{HELP}")),
@@ -204,11 +211,12 @@ use generate::{Rng, SENDERS, WORDS, Zipf, hostile_subject, lorem, thread_size};
 /// in the Inbox, 5% of messages are partly stored, 3% removed, 8% have a
 /// hostile subject.
 fn fill(store: &Store, account: i64, total: u32, seed: u64, first_id: u64) -> Result<u64, String> {
-    fill_with(store, account, total, seed, first_id, None)
+    fill_with(store, account, total, seed, first_id, None, 3)
 }
 
 /// Like `fill`. With a vocabulary, words follow a Zipf-like spread and about
-/// a third of the mails have only an HTML body, as real mail does.
+/// a third of the mails have only an HTML body, as real mail does. One
+/// conversation in `inbox_one_in` is in the Inbox.
 fn fill_with(
     store: &Store,
     account: i64,
@@ -216,6 +224,7 @@ fn fill_with(
     seed: u64,
     first_id: u64,
     zipf: Option<&Zipf>,
+    inbox_one_in: u64,
 ) -> Result<u64, String> {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
     let now = 1_796_999_400i64;
@@ -227,7 +236,7 @@ fn fill_with(
     while made < total {
         thread += 1;
         let size = thread_size(&mut rng).min(total - made);
-        let in_inbox = rng.below(3) == 0;
+        let in_inbox = rng.below(inbox_one_in) == 0;
         let start = now - (rng.below(5 * 365 * 86_400) as i64);
         let subject = if rng.below(100) < 8 {
             hostile_subject(&mut rng)
@@ -499,6 +508,14 @@ struct Run {
 }
 
 fn scroll_script(o: &mut Opened, refresh_every: Option<Duration>) -> Run {
+    let src = StoreSource {
+        store: &o.reader,
+        account_id: o.account,
+    };
+    scroll_script_in(&mut o.app, &src, refresh_every)
+}
+
+fn scroll_script_in(app: &mut App, src: &dyn RowSource, refresh_every: Option<Duration>) -> Run {
     let mut terminal = sink_terminal();
     let now = chrono::Local::now().timestamp();
     let mut script: Vec<Input> = Vec::new();
@@ -516,18 +533,14 @@ fn scroll_script(o: &mut Opened, refresh_every: Option<Duration>) -> Run {
         refresh: Vec::new(),
     };
     let mut last_refresh = Instant::now();
-    let src = StoreSource {
-        store: &o.reader,
-        account_id: o.account,
-    };
     // A few rounds, so there are enough samples for the high percentiles.
     for _ in 0..3 {
         for input in &script {
             let began = Instant::now();
-            o.app.handle(*input, began, &src);
+            app.handle(*input, began, src);
             let handled = began.elapsed();
             let t = Instant::now();
-            draw(&mut terminal, &o.app, now);
+            draw(&mut terminal, app, now);
             let drawn = t.elapsed();
             run.handle.push(handled);
             run.draw.push(drawn);
@@ -537,8 +550,8 @@ fn scroll_script(o: &mut Opened, refresh_every: Option<Duration>) -> Run {
             {
                 // What the screen does when sync says "changed".
                 let t = Instant::now();
-                o.app.refresh(&src);
-                draw(&mut terminal, &o.app, now);
+                app.refresh(src);
+                draw(&mut terminal, app, now);
                 run.refresh.push(t.elapsed());
                 last_refresh = Instant::now();
             }
@@ -687,6 +700,126 @@ fn inbox_report(total: u32) -> Result<(), String> {
     let (key, _) = bench_key(&work)?;
     let numbers = inbox_numbers(&work, &key, total)?;
     verdict(Some(&numbers), None);
+    Ok(())
+}
+
+// ---- the focus view ----------------------------------------------------------
+
+/// Waits until the focus thread has answered.
+fn focus_settled(focus: &FocusHandle) -> Result<(), String> {
+    let began = Instant::now();
+    while focus.is_busy() {
+        if began.elapsed() > Duration::from_secs(120) {
+            return Err("the focus list was not worked out in 2 minutes".into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// Times the focus view with every email in the inbox and three sets that
+/// need the full text of each one (the worst case). A start of the program
+/// works the list out from nothing, so the first number is the cost of one.
+fn focus_report(total: u32) -> Result<(), String> {
+    let work = Work::new()?;
+    guard_against_signals(work.dir.clone(), work.used_keyring.clone());
+    let (key, _) = bench_key(&work)?;
+    let text = |e: crate::store::StoreError| e.to_string();
+    let store = Store::open(&work.db(), &key).map_err(text)?;
+    let account = store.ensure_account(ADDRESS).map_err(text)?;
+    fill_with(&store, account, total, 1, 0, None, 1)?;
+    let set = |words: &[&str], blocked: &[&str]| SetText {
+        address: String::new(),
+        words: words.iter().map(ToString::to_string).collect(),
+        blocked: blocked.iter().map(ToString::to_string).collect(),
+    };
+    store
+        .focus_add_address(account, "sana@example.test")
+        .map_err(text)?;
+    for rule in [
+        set(&[&format!("{} {}", WORDS[0], WORDS[1])], &[WORDS[2]]),
+        set(&[WORDS[3], WORDS[4]], &[WORDS[5], WORDS[6]]),
+        set(&["not in any mail"], &[]),
+    ] {
+        store.focus_save_set(account, None, &rule).map_err(text)?;
+    }
+    let mails = store.focus_inbox(account).map_err(text)?.len();
+    println!("{total} emails, {mails} of them in the inbox.");
+
+    let mut terminal = sink_terminal();
+    let mut o = open_like_the_program(&work.db(), &key, &mut terminal)?;
+    let focus = o.app.focus();
+    let base = StoreSource {
+        store: &o.reader,
+        account_id: o.account,
+    };
+    let src = TrashSource::new(&base, o.app.trash()).with_focus(focus.clone());
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let (db, db_key) = (work.db(), key.clone());
+    let _worker = Worker::start(&focus, account, move || Store::open_reader(&db, &db_key));
+    focus_settled(&focus)?;
+    println!("  work out the list from nothing      {:>8.1} ms", ms(t));
+
+    fill_with(&store, account, 1, 2, 50_000_000, None, 1)?;
+    let t = Instant::now();
+    focus.look();
+    focus_settled(&focus)?;
+    println!("  after one new email                 {:>8.1} ms", ms(t));
+
+    // Open it 20 times from the inbox: read the rows and draw them.
+    let now = chrono::Local::now().timestamp();
+    let mut opens = Vec::new();
+    for _ in 0..20 {
+        o.app.handle(key_event(KeyCode::Esc), Instant::now(), &src);
+        focus_settled(&focus)?;
+        let t = Instant::now();
+        o.app.open_focus(&src);
+        draw(&mut terminal, &o.app, now);
+        opens.push(t.elapsed());
+    }
+    println!("  conversations in the focus view: {}", o.app.total());
+    if o.app.total() == 0 {
+        return Err("the made-up rules match nothing".into());
+    }
+    let open = stats(opens);
+    show("open the focus view", open);
+
+    // Scroll while the rules keep changing, so the thread never rests.
+    let stop = AtomicBool::new(false);
+    let rounds = AtomicU64::new(0);
+    let run = std::thread::scope(|scope| {
+        let (stop, rounds, focus) = (&stop, &rounds, &focus);
+        scope.spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let round = rounds.fetch_add(1, Ordering::SeqCst);
+                let extra = set(&[&format!("round {round}")], &[]);
+                if let Err(error) = store.focus_save_set(account, Some(3), &extra) {
+                    eprintln!("could not change a rule: {error}");
+                    return;
+                }
+                focus.look();
+                let _ = focus_settled(focus);
+            }
+        });
+        let run = scroll_script_in(&mut o.app, &src, Some(Duration::from_millis(100)));
+        stop.store(true, Ordering::SeqCst);
+        run
+    });
+    println!(
+        "While the list is worked out again and again ({} times):",
+        rounds.load(Ordering::SeqCst)
+    );
+    let scroll = stats(run.total);
+    show("scroll step, total", scroll);
+    show("refresh + draw", stats(run.refresh));
+    let word = |ok: bool| if ok { "met" } else { "MISSED" };
+    println!(
+        "Targets: open under 100 ms: {}. Scroll under 50 ms: {}.",
+        word(open.p95 < 100.0),
+        word(scroll.p99 < 50.0)
+    );
     Ok(())
 }
 
@@ -934,7 +1067,7 @@ fn search_numbers(total: u32) -> Result<SearchNumbers, String> {
     let store = Store::open(&work.db(), &key).map_err(|e| e.to_string())?;
     let account = store.ensure_account(ADDRESS).map_err(|e| e.to_string())?;
     let began = Instant::now();
-    fill_with(&store, account, total, 1, 0, Some(&zipf))?;
+    fill_with(&store, account, total, 1, 0, Some(&zipf), 3)?;
     println!(
         "\n== {total} mails (made in {:.1} s, file {:.0} MB) ==",
         began.elapsed().as_secs_f64(),
@@ -1159,7 +1292,7 @@ mod search_tests {
         let store = Store::open(&dir.join("t.db"), &key).unwrap();
         let account = store.ensure_account(ADDRESS).unwrap();
         let z = Zipf::new();
-        fill_with(&store, account, 300, 1, 0, Some(&z)).unwrap();
+        fill_with(&store, account, 300, 1, 0, Some(&z), 3).unwrap();
         let built = crate::search::build::load_or_build(
             &store,
             account,

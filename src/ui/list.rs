@@ -230,7 +230,7 @@ fn draw_list(app: &App, area: Rect, buf: &mut Buffer, now: i64, zone: Zone) {
         buf.set_stringn(
             area.x + 2,
             top + 1,
-            cut(message, room),
+            cut(&message, room),
             room,
             Style::new().add_modifier(Modifier::DIM),
         );
@@ -282,6 +282,9 @@ fn draw_status(app: &App, line: Rect, buf: &mut Buffer) {
         Some(hint) => hint.clone(),
         None => {
             let mut text = status_text(&app.status, app.error.as_deref());
+            if let Some(reason) = app.focus_reason() {
+                text = format!("{reason}  |  {text}");
+            }
             let counts = app.unsent();
             if counts.unsent > 0 {
                 text.push_str(&format!("  |  {} unsent (O)", counts.unsent));
@@ -414,7 +417,7 @@ const HELP: [&str; 17] = [
     "  z, m          undo, restore (Trash)",
     "  C R A F O  write, reply, reply all, forward, outbox",
     "  Tab, S-Tab    next, previous tab",
-    "  h, l          to the sidebar and back",
+    "  f, h, l       focus view, sidebar, back",
     "  Esc, S        back to the Inbox, Settings (S: Shift)",
     "  /, r, ?, q    search, connect now, help, quit",
     "Mouse: the wheel scrolls, a click selects.",

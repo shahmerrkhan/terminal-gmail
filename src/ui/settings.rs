@@ -37,6 +37,8 @@ pub enum Effect {
     /// Close the window and let the background copy take over the download.
     StartBackground,
     StopBackground,
+    /// Show the focus rules page.
+    FocusRules,
 }
 
 /// What the page knows about this installation.
@@ -363,6 +365,10 @@ impl Settings {
             }
             K::Char('s') => return Effect::StartBackground,
             K::Char('t') => return Effect::StopBackground,
+            K::Char('f') => {
+                self.revealed = None;
+                return Effect::FocusRules;
+            }
             _ => {}
         }
         let _ = now;
@@ -421,6 +427,7 @@ impl Settings {
             dim,
         )));
         lines.push(Line::from(""));
+        lines.push(row("Focus view", "f choose the mail that shows".into()));
         lines.push(row(
             "Your data is in",
             self.facts.folder.display().to_string(),
@@ -684,6 +691,26 @@ mod tests {
         assert!(!page.is_busy());
         // The screen never showed what was typed.
         assert!(!text(&page).contains("wxyz"));
+    }
+
+    #[test]
+    fn settings_f_opens_the_focus_rules_but_is_a_letter_in_a_field() {
+        let now = Instant::now();
+        let mut page = Settings::new(facts(None, true), "none".into());
+        assert!(text(&page).contains("Focus view"));
+        press(&mut page, KeyCode::Char('l'), now);
+        assert!(matches!(
+            press(&mut page, KeyCode::Char('f'), now),
+            Effect::None
+        ));
+        press(&mut page, KeyCode::Esc, now);
+        press(&mut page, KeyCode::Char('v'), now);
+        press(&mut page, KeyCode::Enter, now);
+        assert!(matches!(
+            press(&mut page, KeyCode::Char('f'), now),
+            Effect::FocusRules
+        ));
+        assert!(!page.is_revealing(), "a shown secret is hidden first");
     }
 
     #[test]

@@ -11,12 +11,15 @@ pub mod attention;
 pub mod compose;
 pub mod edit;
 pub mod filepick;
+pub mod focus;
+pub mod focus_rules;
 pub mod held_index;
 pub mod labels;
 pub mod list;
 pub mod loading;
 pub mod onboarding;
 pub mod outbox;
+pub mod passes;
 pub mod reader;
 pub mod search;
 pub mod settings;
@@ -66,6 +69,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 const ATTENTION_EVERY: Duration = Duration::from_secs(5);
 /// How often a running index build is looked at.
 const INDEX_LOOK_EVERY: Duration = Duration::from_millis(250);
+/// How often the focus list is looked at while it is being worked out.
+const FOCUS_LOOK_EVERY: Duration = Duration::from_millis(100);
 /// The screen wakes up once a minute anyway, so dates stay right.
 const IDLE_WAKE: Duration = Duration::from_secs(60);
 
@@ -426,6 +431,7 @@ enum Front {
     Loading(loading::Loading),
     Welcome,
     Settings(Box<settings::Settings>),
+    FocusRules(focus_rules::FocusRules),
     Attention(attention::Kind),
 }
 
@@ -508,9 +514,13 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             }
         }
     };
-    // Answers for the Trash list and the search results while they are open,
-    // and for the database otherwise.
-    let src = TrashSource::new(&base, app.trash()).with_search(app.results(), &find);
+    // Answers for the Trash list, the search results and the focus list, and
+    // for the database otherwise.
+    let src = TrashSource::new(&base, app.trash())
+        .with_search(app.results(), &find)
+        .with_focus(app.focus());
+    // Works out the focus list; started with the search index.
+    let mut _focus_worker: Option<focus::Worker> = None;
     app.set_status(status);
     app.refresh(&src);
     let mut screen =
@@ -540,6 +550,12 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                     crate::search::file::STRETCH_ROUNDS,
                     &reader,
                 )
+            });
+            _focus_worker = extras.search.as_ref().map(|setup| {
+                let (path, key) = (setup.db_path.clone(), setup.key.clone());
+                focus::Worker::start(&app.focus(), account_id, move || {
+                    Store::open_reader(&path, &key)
+                })
             });
         }
         // The background download's files, now and then. The lock is the
@@ -576,12 +592,19 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                     Front::Loading(page) => page.render(area, frame.buffer_mut()),
                     Front::Welcome => loading::render_welcome(area, frame.buffer_mut()),
                     Front::Settings(page) => page.render(area, frame.buffer_mut()),
+                    Front::FocusRules(page) => page.render(area, frame.buffer_mut()),
                     Front::Attention(kind) => {
                         attention::render_dialog(*kind, area, frame.buffer_mut());
                     }
                 }
             })
             .map_err(|e| format!("Could not draw the screen: {e}"))?;
+        // What is looked at and passed over, for the focus view's habits.
+        let drawn = matches!(front, Front::Inbox).then(|| {
+            let line = u16::from(banner.is_some() && size.height > 3);
+            size.height - line
+        });
+        app.tick_habits(Instant::now(), drawn, &src);
         if first_frame {
             first_frame = false;
             log::info!(
@@ -622,6 +645,14 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
         } else {
             wait
         };
+        let wait = if app.focus().is_busy() {
+            wait.min(FOCUS_LOOK_EVERY)
+        } else {
+            wait
+        };
+        let wait = app
+            .habits_wait(Instant::now())
+            .map_or(wait, |habits| wait.min(habits));
         let first = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
             Err(RecvTimeoutError::Timeout) => None,
@@ -637,6 +668,7 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             held.tick(&reader);
         }
         app.tick_search(&src);
+        app.tick_focus(&src);
         app.set_can_send(control.has_writer() && !control.is_refused());
         // Everything that is already waiting is handled before the next draw.
         for msg in first
@@ -645,6 +677,7 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
         {
             match msg {
                 Msg::Quit => {
+                    app.save_passes(Instant::now(), &src);
                     control.quit();
                     return Ok(Exit::Quit);
                 }
@@ -706,6 +739,16 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                                 control.quit();
                                 return Ok(Exit::Background);
                             }
+                            settings::Effect::FocusRules => {
+                                match focus_rules::FocusRules::open(&reader, account_id) {
+                                    Ok(page) => front = Front::FocusRules(page),
+                                    Err(error) => {
+                                        log::error!("ui: could not read the rules: {error}");
+                                        app.hint = Some("Could not read the focus rules.".into());
+                                        front = Front::Inbox;
+                                    }
+                                }
+                            }
                             settings::Effect::StopBackground => {
                                 let line = crate::background::stop(
                                     &data_dir,
@@ -732,6 +775,23 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
                                 )),
                             },
                         },
+                        Front::FocusRules(page) => {
+                            match page.handle_key(key, &reader, account_id) {
+                                focus_rules::Outcome::Nothing => {}
+                                // The focus list is worked out again.
+                                focus_rules::Outcome::Changed => app.refresh(&src),
+                                focus_rules::Outcome::Close => {
+                                    front = match extras.settings.clone() {
+                                        Some(facts) => {
+                                            let line = crate::background::status(&data_dir);
+                                            let page = settings::Settings::new(facts, line);
+                                            Front::Settings(Box::new(page))
+                                        }
+                                        None => Front::Inbox,
+                                    };
+                                }
+                            }
+                        }
                         Front::Attention(kind) => match code {
                             crossterm::event::KeyCode::Char('p') if kind.offers_new_password() => {
                                 if let Some(facts) = extras.settings.clone() {
@@ -874,6 +934,7 @@ pub fn run_with(args: ScreenArgs, extras: Extras, rx: &Receiver<Msg>) -> Result<
             }
         }
     }
+    app.save_passes(Instant::now(), &src);
     control.quit();
     Ok(Exit::Quit)
 }

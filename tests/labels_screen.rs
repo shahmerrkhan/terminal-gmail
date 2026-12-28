@@ -187,9 +187,9 @@ fn labels_keys_and_clicks_open_views_and_an_empty_label_opens_empty() {
     let mut e = env("keys", 80, 12);
     let side: Vec<String> = e.lines(12).iter().map(|l| l[..19].trim().into()).collect();
     assert_eq!(
-        side[..7],
+        side[..8],
         [
-            "Inbox", "Starred", "Sent", "All Mail", "Trash", "Empty", "Work"
+            "Inbox", "Focus", "Starred", "Sent", "All Mail", "Trash", "Empty", "Work"
         ]
     );
     // Down to `Work` and open it.
@@ -200,7 +200,7 @@ fn labels_keys_and_clicks_open_views_and_an_empty_label_opens_empty() {
     assert_eq!(e.listed(), [3]);
     assert!(!e.app.sidebar_focused());
     // `Empty` by clicking it.
-    e.click(2, 5);
+    e.click(2, 6);
     assert_eq!(e.app.view(), &View::Label("Empty".into()));
     assert_eq!(e.app.total(), 0);
     assert!(
@@ -208,11 +208,11 @@ fn labels_keys_and_clicks_open_views_and_an_empty_label_opens_empty() {
             .iter()
             .any(|l| l.contains("No conversations with this label."))
     );
-    e.click(2, 3);
+    e.click(2, 4);
     assert_eq!(e.listed(), [3, 2, 1]);
     e.keys(&[KeyCode::Esc]);
     assert_eq!(e.app.view(), &PRIMARY);
-    e.keys(&[KeyCode::Left, KeyCode::Down, KeyCode::Right]);
+    e.keys(&[KeyCode::Left, KeyCode::Down, KeyCode::Down, KeyCode::Right]);
     assert_eq!(e.app.view(), &View::Starred);
     assert_eq!(e.app.total(), 0);
 }
@@ -247,7 +247,7 @@ fn labels_narrow_and_tiny_screens_show_the_sidebar_only_when_asked() {
     assert!(!e.lines(8).iter().any(|l| l.contains("All Mail")));
     e.keys(&[KeyCode::Char('h')]);
     assert!(e.lines(8).iter().any(|l| l.contains("All Mail")));
-    e.click(30, 3);
+    e.click(30, 4);
     assert_eq!(e.app.view(), &View::AllMail);
     assert!(!e.app.sidebar_focused());
     // More labels than lines: the sidebar scrolls with its cursor.

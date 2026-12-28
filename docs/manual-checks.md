@@ -2,6 +2,47 @@
 
 Run these in one batch after the whole app is built. Use the throwaway account. Risky checks are first: they are guesses about how Gmail behaves, change mail, or upgrade the database. Write results into `gmail-notes.md` (counts and wording only).
 
+## Focus view (real Gmail, real machines)
+
+The focus view upgrades the real database to version 14. **None of these checks has been run.** Use the throwaway account and other addresses of yours that it has never replied to or starred (B, C, D, E and F here). Use each in one check only, or clear the app's data between checks. Write down counts only, never mail text, other people's addresses, a password or a passphrase. Risky ones first; each says which part of the build it checks.
+
+### MF-0 (risky: upgrades your real database to version 14) Back up first
+
+- [ ] Not run. Close every tgm window, run `tgm background stop`, then copy the whole data folder somewhere safe. Do this once, before anything else.
+- [ ] Not run. Start the new build. Old mail, labels, drafts, waiting changes and Trash are all still there. If a background copy of the old build was running, the new build says it stopped it.
+- [ ] Not run. Start the **old** build on a copy of the upgraded folder: it refuses, names the database version and changes nothing. *Affects: migration 14.*
+
+### MF-1 (risky: archives real mail) Archiving unopened hides a sender
+
+- [ ] **Not run.** From B, send one mail. Open it in tgm.
+- [ ] **Not run.** From B, send three more. Do not open them, here or on any other device. Archive each with `e`.
+- [ ] **Not run.** From B, send one more. It is in the Inbox and not in Focus. *Affects: recording what you do, and sender habits.*
+
+### MF-2 (risky: reports real mail as spam, which also teaches Gmail) Adding an address brings a sender back after spam
+
+- [ ] **Not run.** From C and from D, send one mail each. Open both. Then make one conversation where both C and D wrote. Both senders' mail is in Focus. Report that conversation with `!` and wait 10 seconds.
+- [ ] **Not run.** Send a new mail from C and one from D. If Gmail puts them in Spam, mark them "Not spam" on the Gmail website. Both are in the Inbox and neither is in Focus, because a report hides everyone who wrote there.
+- [ ] **Not run.** Press `S`, `f`, `a` and add C's address. C's new mail is back in Focus and says "You added this address". D's is still hidden. *Affects: spam reports and gold addresses.*
+
+### MF-3 Undo takes a count back
+
+- [ ] Not run. From E, send a mail and open it. Report it with `!` and press `z` at once. The next mail from E is still in Focus.
+
+### MF-4 Passing over (takes three days)
+
+- [ ] Not run. From F, send one mail and open it. Send three more and leave them unread. On three different days, have their rows on screen for a few seconds while using tgm. The next mail from F is not in Focus.
+- [ ] Not run. Leave tgm open and untouched overnight: that day does not count. *Affects: noticing passed-over mail.*
+
+### MF-5 Read on another device
+
+- [ ] Not run. From an address used in no other check, send three mails. Read them on your phone, let tgm sync, then archive them. The next mail from it is still in Focus.
+
+### MF-6 Rules, speed and privacy
+
+- [ ] Not run. Add an address and a word set, restart tgm: they are still there, and the view follows them.
+- [ ] Not run. With a large mailbox, note how long the percentage takes to finish after a start, and that scrolling stays smooth meanwhile.
+- [ ] Not run. `terminal-gmail.log` holds no rule, address or mail text.
+
 ## One window at a time (each system, no Gmail needed)
 
 ### MW-1 A second `tgm` is refused

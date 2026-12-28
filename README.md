@@ -18,6 +18,7 @@ https://github.com/user-attachments/assets/e5499f3b-7ae2-42a0-9477-337ad12b8f2b
 - Opens attachments in your usual app (only safe file types)
 - Mark read or unread, star, archive, trash, report spam and change labels, each with undo
 - A Trash view where you can restore mail
+- A focus view that shows only the inbox mail that matters, from your own rules and habits (see "Focus view")
 - Writes new mail, replies, replies to all and forwards (with files). Drafts are saved on every key. Sending goes through Gmail with a 10 second undo.
 - Keeps up to date (it listens for changes from Gmail)
 - Stays within Gmail's daily download limit and carries on later
@@ -28,13 +29,9 @@ https://github.com/user-attachments/assets/e5499f3b-7ae2-42a0-9477-337ad12b8f2b
 - Search uses less memory than it did: with 100,000 synthetic (made-up) emails, the index holds 112 MB once loaded, down from 447 MB, and peaks at 178 MB during the first build, down from 576 MB. Some index updates and searches got slower in exchange.
   [`docs/speed.md`](docs/speed.md#search-memory-before-and-after-2026-12-26) has the full numbers, the missed speed limits and a [diagram of how data moves through the app](docs/speed.md#where-the-data-goes).
 
-## Planned (not in the program yet)
+## Not there yet
 
-- A focus view for coding, with your own rules
-
-This does not work today. There is no focus view in this version.
-
-One more thing that is missing: mail is not kept up to date while the app is closed after the first download. The background download ends when the first download is complete.
+Mail is not kept up to date while the app is closed after the first download. The background download ends when the first download is complete.
 
 ## Install
 
@@ -99,6 +96,7 @@ Press `?` in the app for the full list. The main ones:
 | List | `/` | Search (`Enter` goes to the results, `Esc` closes) |
 | List | `Tab`, `Shift-Tab` | Next, previous tab |
 | List | `h` | Go to the sidebar (`l` there goes back) |
+| List | `f` | Focus view (`Esc` goes back to the Inbox) |
 | List or conversation | `e` `#` `!` | Archive, trash, report spam |
 | List or conversation | `s` `l` | Star, change labels |
 | List or conversation | `I` `U` | Mark read, unread (Shift) |
@@ -120,6 +118,7 @@ Press `S` (Shift-s) in the inbox.
 - **Passphrase lock:** turn it on (`l`), change it (`c`) or remove it (`x`). `w` shows the passphrase for this session.
 - **Background download:** its status; `s` starts it (this closes the window, because only one program writes to your mail), `t` stops it.
 - **Where your data is:** the folder to back up or delete.
+- **Focus view:** `f` opens your focus rules.
 
 If the background download stopped for a reason you can fix, a line above the list says so (for example "Gmail refused the saved login") and `A` opens a small box with the fix: a new app password (tested first) or a restart.
 
@@ -139,6 +138,51 @@ tgm keeps the key to your database (and your app password) in your system's keyr
 - **Mac:** the Keychain. Because the program is not signed, macOS may ask for permission again after you install a new version. Choose to allow it.
 - **Windows:** Credential Manager. No prompt.
 - **Linux:** the Secret Service (GNOME Keyring or KWallet). If there is none running, for example on a bare server, tgm says so and asks for a **passphrase** each time it starts. If you forget that passphrase, the saved mail cannot be opened again (it can be downloaded again).
+
+## Focus view
+
+The focus view shows only the inbox mail that matters while you code, newest first. Press `f` on the list, or pick **Focus** under Inbox in the sidebar. When you select a conversation, the bottom line says why it is there. There is no AI model, and nothing about your rules or habits leaves your computer.
+
+It looks at inbox mail from every tab. A conversation shows if any of its inbox emails shows. Archived mail leaves the view. Right after tgm starts, the view may show a percentage while it reads your mail.
+
+### Your rules
+
+Press `S`, then `f`.
+
+| Key | What it does |
+|---|---|
+| `a` | Add an address |
+| `s` | Add a word set |
+| `Enter` | Edit the selected rule, or save what you typed |
+| `d` or `Delete` | Remove the selected rule (press it again to confirm) |
+| `j` `k` | Next, previous rule |
+| `Tab`, `Shift-Tab` | Next, previous field of a set |
+| `Esc` | Cancel, or go back to Settings |
+
+- **Address:** mail from it always shows, whatever your habits or blocked words say.
+- **Word set:** all of its words must be in the same email, and any one matching set is enough. **Words** and **But not** take a comma between items. **Only from** limits the set to one address. **But not** stops only its own set. If a set's words and its **But not** word are both in an email, that set does not count and your habits decide. If they say nothing, the mail shows.
+
+A word matches a whole word in the subject, the sender's name or the text. Capitals, accents and punctuation do not matter. An item with several words, such as `run failed`, must appear in that order. Addresses are compared with the real sender address, not the display name. A forged sender would pass too.
+
+### What tgm learns
+
+Your rules come first. For other mail, tgm looks at what you did with mail from that sender. The first line that fits wins:
+
+- You replied to them, they answered an email of yours, or you starred their mail: it shows. After 60 days, mail you put away unopened can outweigh this.
+- At least 3 of their emails were put away unopened, and you opened less than half: it is hidden.
+- You opened at least half, out of 3 or more: it shows.
+- You never opened, answered or starred anything of theirs: it is hidden. This does not apply if all the words of one of your sets are in the email.
+- Still not clear: the words in the subject decide. If they do not, it shows.
+
+"Put away" means you archived or deleted it in tgm, or you saw it unread in a list on 3 different days and never opened it. A look counts after the row is on screen for 2 seconds while you are using the keyboard or mouse. An email you open once counts as opened. So does mail you read on another device. Marking it read with `I` does not. Archiving or deleting on your phone is not counted. Recent mail counts for more than old mail. Replies, stars and read mail you already have count from the start.
+
+A word set that matches beats these habits. It does not beat a spam report.
+
+### Spam
+
+**Reporting spam (`!`) hides everyone who wrote in that conversation, not only the spammer.** This is on purpose. It applies even when a word set matches, and it does not wear off. To bring someone back, add their address with `a`. `z` also takes a report back, but only right away, before it is sent to Gmail. Marking a mail as not spam on the Gmail website does not undo it here.
+
+**Upgrading:** the first start with the focus view upgrades your database. Older versions of tgm cannot open it afterwards, so back up your data folder first.
 
 ## Writing mail
 

@@ -1,4 +1,4 @@
-//! The sidebar: Inbox, Starred, Sent, All Mail, Trash and the user's labels. Label
+//! The sidebar: Inbox, Focus, Starred, Sent, All Mail, Trash and the user's labels. Label
 //! names are untrusted text, so they are cleaned and cut like mail text.
 
 use ratatui::buffer::Buffer;
@@ -28,6 +28,7 @@ pub struct Entry {
 pub fn entries(labels: &[Label]) -> Vec<Entry> {
     let fixed = [
         (View::Inbox(Some(Category::Primary)), "Inbox"),
+        (View::Focus, "Focus"),
         (View::Starred, "Starred"),
         (View::Sent, "Sent"),
         (View::AllMail, "All Mail"),
@@ -139,7 +140,7 @@ mod tests {
             label("Tom &- Jerry", true),
             label("Lone/Child", true),
         ]);
-        let shown: Vec<(usize, &str, bool)> = list[5..]
+        let shown: Vec<(usize, &str, bool)> = list[6..]
             .iter()
             .map(|e| (e.depth, e.text.as_str(), e.view.is_some()))
             .collect();
@@ -154,7 +155,7 @@ mod tests {
                 (0, "Work-archive", true),
             ]
         );
-        assert_eq!(list[6].view, Some(View::Label("Tom &- Jerry".into())));
-        assert_eq!(list[4].view, Some(View::Trash));
+        assert_eq!(list[7].view, Some(View::Label("Tom &- Jerry".into())));
+        assert_eq!(list[5].view, Some(View::Trash));
     }
 }

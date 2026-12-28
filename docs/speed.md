@@ -389,3 +389,16 @@ The limit was 10% slower for every check, on the median of the runs' p50 (packed
 - Most date changes got faster. On the normal set, a middle conversation moving to newest went from 0.104 to 0.037 ms, a reply from 0.604 to 0.302 ms, and catching up 50 changes from 17.7 to 11.8 ms.
 
 **Slow runs (p95).** The limit was not judged on p95, but these p95 medians also rose by more than 10% where the p50 did not: with packed records, a common word without another (normal, 1.553 to 2.390 ms), a rare phrase search (normal, 0.180 to 0.268 ms), adding a mail to a new conversation (normal, 0.067 to 0.074 ms) and an update with new words (heavy, 0.114 to 0.147 ms); with short thread numbers, removing a mail from the newest conversation (heavy, 0.023 to 0.026 ms).
+
+## Focus view (2026-12-27)
+
+Measured with `tgm bench focus 20000`: 20,000 made-up emails, 10,826 of them in the inbox, one gold address and three word sets that need the full text of every email (the worst case). Same machine as above, throwaway passphrase, one run.
+
+| Measure | Target | Result |
+|---|---|---|
+| Open the focus view once it is ready, p95 | under 100 ms | 1.3 ms |
+| Scroll one step while the list is worked out again, p95 / p99 | under 50 ms | 1.2 ms / 2.1 ms |
+| Work the list out from nothing (every start, and when a rule changes) | record only | 1.14 s, in the background |
+| After one new email | record only | 0.11 s, in the background |
+
+A start takes about a second in the background, so what was decided for each email is not saved in the database.

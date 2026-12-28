@@ -527,7 +527,7 @@ async fn trash_sidebar_has_trash_and_opens_it_and_rows_show_sender_subject_and_d
         .iter()
         .map(|s| s.text.as_str())
         .collect();
-    assert_eq!(entries[3..5], ["All Mail", "Trash"]);
+    assert_eq!(entries[4..6], ["All Mail", "Trash"]);
     e.open_trash(&mut reader).await;
     assert_eq!(e.app.view(), &View::Trash);
     assert_eq!(e.listed(), [3_000_002, 3_000_001], "newest first");

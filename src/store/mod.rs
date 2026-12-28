@@ -7,6 +7,7 @@
 pub mod attachments;
 pub mod budget;
 pub mod conversation;
+pub mod focus;
 pub mod labels;
 pub mod messages;
 pub mod outbox;

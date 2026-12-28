@@ -247,6 +247,17 @@ impl Reader {
         Ok(Some(reader))
     }
 
+    /// The messages that opening this conversation reads: the unread ones and
+    /// the newest.
+    pub(super) fn opened(&self) -> Vec<u64> {
+        let mail: Vec<&MessageHead> = self.heads.iter().filter(|h| !is_draft(h)).collect();
+        let newest = mail.last().map(|h| h.gm_msgid);
+        mail.iter()
+            .filter(|h| h.flags & flag::SEEN == 0 || Some(h.gm_msgid) == newest)
+            .map(|h| h.gm_msgid)
+            .collect()
+    }
+
     pub fn resize(&mut self, size: (usize, usize), src: &dyn RowSource) -> Result<(), StoreError> {
         if size != (self.width, self.height) {
             let anchor = self.anchor();

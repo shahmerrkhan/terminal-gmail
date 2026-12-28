@@ -7,6 +7,7 @@ pub mod compose;
 pub mod diagnose;
 pub mod diagnose_changes;
 pub mod diagnose_labels;
+pub mod focus;
 pub mod imap;
 pub mod import;
 pub mod lock;
