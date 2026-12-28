@@ -50,7 +50,7 @@ impl Mail {
     }
 }
 
-fn split_sender(from: &str) -> (&str, &str) {
+pub(crate) fn split_sender(from: &str) -> (&str, &str) {
     match (from.rfind('<'), from.rfind('>')) {
         (Some(l), Some(r)) if l < r => (&from[..l], &from[l + 1..r]),
         _ => ("", from),

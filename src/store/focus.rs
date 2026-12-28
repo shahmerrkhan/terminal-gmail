@@ -63,6 +63,17 @@ pub struct InboxMail {
     pub from: String,
 }
 
+/// One unread email in the inbox, for notifications.
+pub struct UnreadMail {
+    pub gm_msgid: u64,
+    pub date: i64,
+    /// As stored: `Name <address>`.
+    pub from: String,
+    pub subject: String,
+    /// Has the Sent label.
+    pub sent: bool,
+}
+
 /// One stored email, for the habits. Also those archived or deleted since.
 pub struct HistoryMail<'a> {
     pub gm_msgid: u64,
@@ -326,6 +337,40 @@ impl Store {
             .prepare_cached("SELECT email FROM accounts WHERE id = ?1")?;
         let email: String = stmt.query_row([account_id], |row| row.get(0))?;
         Ok(clean_address(&email))
+    }
+
+    /// The unread emails in the inbox that are not drafts, with the changes
+    /// that are still queued. For notifications; it only reads.
+    pub fn focus_unread(&self, account_id: i64) -> Result<Vec<UnreadMail>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.gm_msgid, coalesce(m.internal_date, 0), m.from_addr, m.subject,
+                    m.labels
+               FROM threads t
+               JOIN messages m INDEXED BY messages_for_threads
+                 ON m.account_id = t.account_id AND m.gm_thrid = t.gm_thrid
+              WHERE t.account_id = ?1 AND t.in_inbox = 1 AND m.removed_at IS NULL
+                AND m.pending_trashed = 0 AND m.pending_archived = 0
+                AND ((m.flags | m.pending_set) & ~m.pending_clear) & ?2 = 0",
+        )?;
+        let not = flag::SEEN | flag::DRAFT;
+        let mut rows = stmt.query(params![account_id, not])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let labels: String = row.get(4)?;
+            let Some(gm_msgid) = gmail_id_from_i64(row.get(0)?) else {
+                continue;
+            };
+            if labels.lines().any(is_inbox) {
+                out.push(UnreadMail {
+                    gm_msgid,
+                    date: row.get(1)?,
+                    from: row.get(2)?,
+                    subject: row.get(3)?,
+                    sent: labels.lines().any(|l| l.trim_start_matches('\\') == "Sent"),
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Every email shown in the inbox, newest first.
